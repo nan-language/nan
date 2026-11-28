@@ -392,6 +392,19 @@ impl Body<'_, '_> {
                         self.name_member(member.token, Member::Variant(item, member.text.clone()));
                         (item, Some(variant))
                     }
+                    SigKind::Protocol { variants, .. } => {
+                        let Some(variant) = variants
+                            .iter()
+                            .position(|variant| variant.name == member.text)
+                        else {
+                            self.report(member.token, Code::NameUnknown);
+                            return failed(self, fields);
+                        };
+                        if !self.ck.operation_visible(self.module, item, variant) {
+                            self.report(member.token, Code::NamePrivate);
+                        }
+                        (item, Some(variant))
+                    }
                     SigKind::Layout { tags, .. }
                         if tags.contains(&member.text) && fields.is_none() =>
                     {
@@ -427,38 +440,40 @@ impl Body<'_, '_> {
         let subst = Subst::of(sig.generics.iter().map(|def| def.param), ty.args());
         let consumer = self.ck.db.package_of(item) != self.ck.db.module(self.module).package;
         let (declared, labelled): (Vec<(String, Ty)>, bool) = match (&sig.kind, variant) {
-            (SigKind::Enum { variants }, Some(index)) => match &variants[index].payload {
-                Payload::None => {
-                    if fields.is_some() {
-                        self.report(token, Code::TypePayloadShape);
-                        return failed(self, fields);
-                    }
-                    (Vec::new(), false)
-                }
-                Payload::Single(payload) => {
-                    match fields {
-                        Some([single]) if single.label.is_none() => {}
-                        _ => {
+            (SigKind::Enum { variants } | SigKind::Protocol { variants, .. }, Some(index)) => {
+                match &variants[index].payload {
+                    Payload::None => {
+                        if fields.is_some() {
                             self.report(token, Code::TypePayloadShape);
                             return failed(self, fields);
                         }
+                        (Vec::new(), false)
                     }
-                    (vec![(String::new(), subst.ty(payload))], false)
-                }
-                Payload::Labelled(payload) => {
-                    if fields.is_none_or(|fields| fields.is_empty()) {
-                        self.report(token, Code::TypePayloadShape);
-                        return failed(self, fields);
+                    Payload::Single(payload) => {
+                        match fields {
+                            Some([single]) if single.label.is_none() => {}
+                            _ => {
+                                self.report(token, Code::TypePayloadShape);
+                                return failed(self, fields);
+                            }
+                        }
+                        (vec![(String::new(), subst.ty(payload))], false)
                     }
-                    (
-                        payload
-                            .iter()
-                            .map(|(name, ty)| (name.clone(), subst.ty(ty)))
-                            .collect(),
-                        true,
-                    )
+                    Payload::Labelled(payload) => {
+                        if fields.is_none_or(|fields| fields.is_empty()) {
+                            self.report(token, Code::TypePayloadShape);
+                            return failed(self, fields);
+                        }
+                        (
+                            payload
+                                .iter()
+                                .map(|(name, ty)| (name.clone(), subst.ty(ty)))
+                                .collect(),
+                            true,
+                        )
+                    }
                 }
-            },
+            }
             (SigKind::Struct { fields: declared }, None) => {
                 if consumer && self.ck.db.ast(item).is_open() {
                     self.report(token, Code::PatternOpenStruct);
@@ -844,9 +859,10 @@ impl Body<'_, '_> {
                         fields: tags.iter().map(|_| Vec::new()).collect(),
                         open: false,
                     },
-                    SigKind::Enum { variants } => {
+                    SigKind::Enum { variants } | SigKind::Protocol { variants, .. } => {
                         let open = !self.closed.get()
-                            && self.ck.db.ast(*item).is_open()
+                            && (self.ck.db.ast(*item).is_open()
+                                || matches!(sig.kind, SigKind::Protocol { .. }))
                             && self.ck.db.package_of(*item)
                                 != self.ck.db.module(self.module).package;
                         Shape::Ctors {

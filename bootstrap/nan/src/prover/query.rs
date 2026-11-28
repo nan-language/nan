@@ -697,7 +697,7 @@ impl<'w, 'a> Walk<'w, 'a> {
                 .iter()
                 .find(|field| field.name == step)
                 .map_or(Ty::Error, |field| subst.ty(&field.ty)),
-            SigKind::Enum { variants } => {
+            SigKind::Enum { variants } | SigKind::Protocol { variants, .. } => {
                 match variants.iter().find(|variant| variant.name == step) {
                     Some(variant) => match &variant.payload {
                         PayloadSig::Single(ty) => subst.ty(ty),

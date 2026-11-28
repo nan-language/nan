@@ -1069,7 +1069,9 @@ impl<'c, 'a> Interpreter<'c, 'a> {
         match value {
             Val::Struct(item, _) => Ok((Some(self.field_index(*item, step)), false)),
             Val::Variant(item, variant, _) if labelled => {
-                let SigKind::Enum { variants } = &self.ck.sig(*item).kind else {
+                let (SigKind::Enum { variants } | SigKind::Protocol { variants, .. }) =
+                    &self.ck.sig(*item).kind
+                else {
                     panic!("a payload of no enum");
                 };
                 let PayloadSig::Labelled(fields) = &variants[*variant as usize].payload else {
@@ -1082,7 +1084,9 @@ impl<'c, 'a> Interpreter<'c, 'a> {
                 Ok((Some(index), false))
             }
             Val::Variant(item, variant, _) => {
-                let SigKind::Enum { variants } = &self.ck.sig(*item).kind else {
+                let (SigKind::Enum { variants } | SigKind::Protocol { variants, .. }) =
+                    &self.ck.sig(*item).kind
+                else {
                     panic!("a variant step of no enum");
                 };
                 let current = &variants[*variant as usize];

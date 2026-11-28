@@ -93,7 +93,7 @@ impl Body<'_, '_, '_, '_> {
         while index < place.steps.len() {
             let step = &place.steps[index];
             index += 1;
-            if is_variant_step(step) {
+            if is_variant_step(step) || self.holds_message(&location) {
                 let labels = self.payload_labelled(&location, step);
                 let label = match labels {
                     true => {
@@ -108,6 +108,11 @@ impl Body<'_, '_, '_, '_> {
             }
         }
         location
+    }
+
+    /// Whether the value at a location is a protocol's message, whose steps name its operations.
+    fn holds_message(&self, location: &Location) -> bool {
+        matches!(self.location_type(location), Ty::Item(item, _) if self.lo.ck.is_protocol(item))
     }
 
     /// Whether a variant's payload of the enum at a location is labelled.

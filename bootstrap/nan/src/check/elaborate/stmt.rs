@@ -633,6 +633,25 @@ impl Elab<'_, '_> {
         Ok(())
     }
 
+    /// A place up to its first variant step: the enum value or protocol message holding a
+    /// payload part.
+    fn before_variant(&self, place: &Place) -> Place {
+        let mut ty = self.b.ty(place.root).ty().clone();
+        let mut steps = Vec::new();
+        for step in &place.steps {
+            let message = matches!(ty, Ty::Item(item, _) if self.ck.is_protocol(item));
+            if is_variant_step(step) || message {
+                break;
+            }
+            ty = self.ck.field_type(&ty, step).unwrap_or(Ty::Error);
+            steps.push(step.clone());
+        }
+        Place {
+            root: place.root,
+            steps,
+        }
+    }
+
     /// The type of the value at a place of struct fields.
     fn place_ty(&self, place: &Place) -> Ty {
         place
@@ -696,7 +715,7 @@ impl Elab<'_, '_> {
                     .map(|field| (place.step(&field.name), subst.ty(&field.ty)))
                     .collect(),
             ),
-            SigKind::Enum { variants } => {
+            SigKind::Enum { variants } | SigKind::Protocol { variants, .. } => {
                 let step = &moved.steps[place.steps.len()];
                 let variant = variants.iter().find(|variant| variant.name == *step)?;
                 let payload = place.step(step);
@@ -1005,7 +1024,7 @@ impl Elab<'_, '_> {
                         .iter()
                         .any(|arm| !arm.moved.iter().any(|moved| is_prefix(moved, place)))
             })
-            .map(before_variant)
+            .map(|place| self.before_variant(place))
             .collect();
         let join = self.b.block();
         let yields = !matches!(ty, Ty::Unit | Ty::Never);
@@ -1094,15 +1113,6 @@ enum Target<'t> {
 /// Whether `prefix` is a place `place` lies within.
 pub fn is_prefix(prefix: &Place, place: &Place) -> bool {
     prefix.root == place.root && place.steps.starts_with(&prefix.steps)
-}
-
-/// A place up to its first variant step: the enum value holding a payload part.
-fn before_variant(place: &Place) -> Place {
-    let kept = place.steps.iter().take_while(|step| !is_variant_step(step));
-    Place {
-        root: place.root,
-        steps: kept.cloned().collect(),
-    }
 }
 
 /// Whether an expression is a part or wrapped part: a projection's result, a path of fields

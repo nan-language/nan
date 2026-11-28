@@ -412,7 +412,9 @@ impl Elab<'_, '_> {
             ));
         };
         match &self.ck.sig(*item).kind {
-            SigKind::Enum { variants } => Ok(variants[index].name.clone()),
+            SigKind::Enum { variants } | SigKind::Protocol { variants, .. } => {
+                Ok(variants[index].name.clone())
+            }
             SigKind::Layout { tags, .. } => Ok(tags[index].clone()),
             _ => Err(Fault::Unsupported(
                 "a variant pattern of no enum".to_owned(),

@@ -757,7 +757,7 @@ fn Elab.parts(
             }
             return Some(take found)
         }
-        SigKind.Enum(variants: variants) => {
+        SigKind.Enum(variants: variants) or SigKind.Protocol(operations: _, variants: variants, summary: _) => {
             expect place.steps.len() < moved.steps.len()
             let step = moved.steps[place.steps.len()]
             let Some(position) = variants.position(fn(variant: VariantSig) => variant.name == step) else {
@@ -1203,7 +1203,7 @@ fn Elab.released_parts(self, union: mem::Set[nir::Place], live: Slice[ArmEnd]) -
             }
         }
         if held {
-            discard mut released.insert(before_variant(place, alloc))
+            discard mut released.insert(self.before_variant(place, alloc))
         }
     }
     return released
@@ -1265,17 +1265,32 @@ fn is_prefix(prefix: nir::Place, place: nir::Place) -> bool {
     return true
 } is_prefix
 
-/// A place up to its first variant step: the enum value holding a payload part.
-fn before_variant(place: nir::Place, alloc: mem::Alloc) -> nir::Place {
+/// A place up to its first variant step: the enum value or protocol message holding a
+/// payload part.
+fn Elab.before_variant(self, place: nir::Place, alloc: mem::Alloc) -> nir::Place {
     var steps = mem::List[text::String].empty(alloc)
+    var held: Option[ty::Ty] = Some(self.b.ty(place.root).ty())
     for step in place.steps {
-        if nir::is_variant_step(step.as_str()) {
+        var message = false
+        match held {
+            Some(current) => {
+                match self.ck.types().kind(current) {
+                    ty::TyKind.Item(item: item, args: _) => {
+                        message = self.ck.is_protocol(item)
+                    }
+                    else => {}
+                }
+                held = self.ck.field_type(current, name: step.as_str())
+            }
+            None => {}
+        }
+        if nir::is_variant_step(step.as_str()) or message {
             break
         }
         mut steps.push(text::String.of(step.as_str(), alloc))
     }
     return nir::Place(root: place.root, steps: take steps)
-} before_variant
+} Elab.before_variant
 
 /// Whether an expression is a part or wrapped part: a projection's result, a path of fields
 /// from one, or a construction of a wrapped part.

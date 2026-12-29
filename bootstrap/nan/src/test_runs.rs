@@ -702,7 +702,7 @@ fn token(target: Target, test: &str, index: u64, seed: u64) -> String {
 }
 
 /// The cause of a failing run, the first that applies of a trap, an escaped failure, a target
-/// that did not run, a stall, a timeout and a crash; none for a passing run.
+/// that did not run, a stall, a timeout and a halt or crash; none for a passing run.
 fn cause(run: &Run) -> Option<String> {
     Some(match &run.ended {
         Ended::Passed { ran: true } => return None,
@@ -717,15 +717,15 @@ fn cause(run: &Run) -> Option<String> {
         Ended::Escaped { .. } => "test.escaped-failure".to_owned(),
         Ended::Stalled { ran: true } => "test.stalled".to_owned(),
         Ended::TimedOut => "test.timeout".to_owned(),
-        Ended::Crashed { .. } => "test.crashed".to_owned(),
+        Ended::Halted { .. } | Ended::Crashed { .. } => "test.crashed".to_owned(),
     })
 }
 
-/// How a run failed, for keeping a candidate that fails the same way: its trap kind and the
-/// location of the trapping operation, its escaped failure's variant, or its outcome code.
+/// How a run failed, for keeping a candidate that fails the same way: its trap kind or halt cause
+/// and the location of the operation it is located at, its escaped failure's variant, or its outcome code.
 fn signature(run: &Run) -> Option<String> {
     match &run.ended {
-        Ended::Trapped { report } => report
+        Ended::Trapped { report } | Ended::Halted { report } => report
             .split_once(" in ")
             .map(|(kind_and_location, _)| kind_and_location.to_owned()),
         Ended::Escaped { path, .. } => Some(path.clone()),
@@ -767,12 +767,14 @@ fn regression(checker: &Checker, workspace: &Workspace, test: ItemId, shrunk: &R
     lines
 }
 
-/// What the record of a failing run holds: its trap report or escaped failure, its test trace
+/// What the record of a failing run holds: its trap or halt report or escaped failure, its test trace
 /// and its replay token.
 fn record_lines(run: &Run, token: &str) -> Vec<String> {
     let mut lines = Vec::new();
     match &run.ended {
-        Ended::Trapped { report } => lines.extend(report.lines().map(str::to_owned)),
+        Ended::Trapped { report } | Ended::Halted { report } => {
+            lines.extend(report.lines().map(str::to_owned))
+        }
         Ended::Escaped { path, rendering } => {
             lines.push(format!("failure {path}"));
             lines.extend(

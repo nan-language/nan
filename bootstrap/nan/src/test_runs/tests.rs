@@ -82,3 +82,30 @@ fn a_current_pass_stands_for_the_runs_of_a_target_the_machine_cannot_run() {
         assert_eq!(failed(), failures);
     }
 }
+
+#[test]
+fn a_kernel_halt_is_reported_as_it_wrote_it() {
+    let scratch = Scratch::new(&[
+        (
+            "twice/package.nan",
+            "//! A lock taken twice.\n\npackage twice {\n    language 1\n    targets any\n} twice\n",
+        ),
+        (
+            "twice/twice.nan",
+            "//! A lock taken twice.\n\npub fn clear(count: hw::SpinLock[u32]) {\n    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {\n        count.with(t, body: fn(mut held: u32) limits notrap, terminates, noalloc {\n            count.with(t, body: fn(mut again: u32) limits notrap, terminates, noalloc {\n                again = 0\n            })\n        })\n    })\n} clear\n\ntest counts_clear for clear {\n    clear(hw::SpinLock.of(1u32))\n} counts_clear\n",
+        ),
+    ]);
+    let workspace = Workspace::load(scratch.0.clone(), &mut Vec::new()).expect("a workspace");
+    let Ok(Ok(cache)) = Cache::open() else {
+        panic!("no build cache");
+    };
+    let Ok(Ok(report)) = run(&workspace, &Scope::Workspace, &Runs::All, &cache, None) else {
+        panic!("no runs");
+    };
+    let failure = &report.failures[0];
+    assert_eq!(failure.cause, "test.crashed");
+    assert_eq!(
+        failure.lines[0],
+        "halt lock-reacquired at twice/twice.nan:6 in twice::clear"
+    );
+}

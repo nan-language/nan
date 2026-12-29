@@ -67,6 +67,10 @@ pub enum Ended {
         ran: bool,
     },
     TimedOut,
+    /// A kernel halt for another cause than a trap ended the run, with its report.
+    Halted {
+        report: String,
+    },
     /// The process or the emulator ended without the run's outcome: by the signal or with the
     /// exit status it states.
     Crashed {
@@ -198,6 +202,7 @@ fn decode(payload: &[u8]) -> (Ended, bool) {
     let ended = match code {
         outcome::PASSED => Ended::Passed { ran },
         outcome::TRAPPED => Ended::Trapped { report: text },
+        outcome::HALTED => Ended::Halted { report: text },
         outcome::ESCAPED => {
             let (path, rendering) = text.split_once('\0').unwrap_or((&text, ""));
             Ended::Escaped {

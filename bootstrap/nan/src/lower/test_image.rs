@@ -78,6 +78,7 @@ pub mod outcome {
     pub const TRAPPED: u8 = 1;
     pub const ESCAPED: u8 = 2;
     pub const STALLED: u8 = 3;
+    pub const HALTED: u8 = 4;
 }
 
 /// The offsets of the test state's fields: the test and run the seam read, the replay token,
@@ -566,6 +567,17 @@ fn finish(lo: &mut Lowering, fx: &mut Fx, code: u8, ran: Value, parts: &[(Value,
     lo.call_routine(fx, Routine::Exit, &[status]);
     fx.b.ins()
         .trap(cranelift_codegen::ir::TrapCode::user(1).expect("a trap code"));
+}
+
+/// Ends a run with the report, `len` bytes at `bytes`, of the trap or, when `halted`, of the kernel
+/// halt that ends its process domain.
+pub fn report_ended(lo: &mut Lowering, fx: &mut Fx, halted: bool, bytes: Value, len: Value) {
+    let code = match halted {
+        true => outcome::HALTED,
+        false => outcome::TRAPPED,
+    };
+    let ran = fx.int(types::I8, 1);
+    finish(lo, fx, code, ran, &[(bytes, len)]);
 }
 
 /// Ends a run in which no task is ready and no deadline is pending.

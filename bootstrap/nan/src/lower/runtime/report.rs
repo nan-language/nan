@@ -639,7 +639,7 @@ fn raise(lo: &mut Lowering, fx: &mut Fx) {
         let length = fx.load(PTR, report.out, 0);
         return super::space::end_trapped(lo, fx, kind, bytes, length);
     }
-    end_with(lo, fx, report);
+    end_with(lo, fx, report, false);
 }
 
 /// The buffer of the image's final report, for a trap or halt ending the run: on a kernel once
@@ -873,14 +873,18 @@ fn write(
     report
 }
 
-/// Ends the process, or halts a machine's kernel, with the final report written: on a machine
-/// target the serial port is programmed again, as code may have reprogrammed it.
-fn end_with(lo: &mut Lowering, fx: &mut Fx, report: Report) {
+/// Ends the process, or halts a machine's kernel, with the final report written, of a kernel halt
+/// for another cause than a trap when `halted`: on a machine target the serial port is programmed
+/// again, as code may have reprogrammed it. The report of a test image is its run's outcome.
+fn end_with(lo: &mut Lowering, fx: &mut Fx, report: Report, halted: bool) {
     if lo.machine() && !lo.user() {
         lo.serial_init(fx);
     }
     let bytes = fx.b.ins().iadd_imm_s(report.out, 8);
     let length = fx.load(PTR, report.out, 0);
+    if lo.seeded() {
+        return super::super::test_image::report_ended(lo, fx, halted, bytes, length);
+    }
     lo.call_routine(fx, Routine::WriteErr, &[bytes, length]);
     let status = fx.ptr(70);
     lo.call_routine(fx, Routine::Exit, &[status]);
@@ -936,7 +940,7 @@ pub fn halt(
         report.decimal(fx, lo, value);
         report.text(fx, lo, "\n");
     }
-    end_with(lo, fx, report);
+    end_with(lo, fx, report, true);
 }
 
 /// Abandons the `sys::Domain` body domain of a trapping task, whose first trap wrote its report

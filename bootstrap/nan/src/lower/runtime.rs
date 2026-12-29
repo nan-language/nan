@@ -536,7 +536,9 @@ pub mod state {
     /// The lock of the turns and waiting tasks of serial executors, which a thread holding any
     /// other lock of the runtime may take, as it takes none while holding it.
     pub const SERIAL_LOCK: u64 = 568;
-    pub const SIZE: u64 = 576;
+    /// On the seeded scheduler, how many calls of `hw::without_irqs` the running task is inside.
+    pub const IRQS_OFF: u64 = 576;
+    pub const SIZE: u64 = 584;
 }
 
 impl Lowering<'_, '_> {

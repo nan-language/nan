@@ -379,7 +379,7 @@ pub fn average(total: u32, count: u32) -> u32 {
 
 The **seeded scheduler** is the executor of every run ([executors](16-concurrency.md#executors)). It runs one task at a time on one processor.
 
-- Its scheduling points are [suspension points](17-suspension-io.md#stackful-tasks), atomic operations, spawns and task ends. At each, it chooses uniformly among the ready tasks, in the order they became ready.
+- Its scheduling points are [suspension points](17-suspension-io.md#stackful-tasks), atomic operations, spawns and task ends, except inside the body of a [`hw::without_irqs`](24-kernel.md#interrupt-state), whose caller runs on until it returns. At each, it chooses uniformly among the ready tasks, in the order they became ready.
 - A **pending deadline** is the end of a `sys::Clock` sleep, of a `task::within` or `task::within_ns` deadline or of a `sys::Cx.after` or `after_ns` delay that has not yet been reached.
 - The **virtual clock** starts at 0 nanoseconds and advances only when no task is ready, to the earliest pending deadline. The **virtual wall clock** reads the virtual clock's nanoseconds as the time since the Unix epoch.
 - A run's **seed** is the first 8 bytes, little-endian, of the BLAKE3-256 hash of the 33 bytes of the test's [item hash](29-identity-versioning.md#hashes), the run target's UTF-8 name and the run's index as 8 bytes little-endian.
@@ -410,6 +410,32 @@ test both_tasks_count for count_twice {
     let hits = await when counter => counter.hits
     expect hits == 2
 } both_tasks_count
+```
+
+```nan
+/// Adds what `step` holds to `count`.
+pub fn add_step(count: hw::SpinLock[u32], step: core::atomic::AtomicU32) {
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
+        count.with(t, body: fn(mut held: u32) limits notrap, terminates, noalloc {
+            held = held.wrapping_add(step.load())
+        })
+    })
+} add_step
+
+test no_task_runs_while_another_holds_the_lock for add_step {
+    let world = testing::world()
+    let count = mem::Shared.of(hw::SpinLock.of(0u32), alloc: world.alloc)
+    let step = mem::Shared.of(core::atomic::AtomicU32.of(1), alloc: world.alloc)
+    try await task::scope(world.exec, body: fn(s: task::Scope) {
+        for _ in 0..<2u32 {
+            discard s.spawn(fn() limits stack 4_096 {
+                add_step(count.contents(), step: step.contents())
+            })
+        }
+    })
+    let total = hw::without_irqs(fn(t: hw::IrqsDisabled) => count.contents().with(t, body: fn(mut held: u32) => held))
+    expect total == 2
+} no_task_runs_while_another_holds_the_lock
 ```
 
 ### Replay tokens

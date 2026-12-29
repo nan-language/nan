@@ -310,11 +310,16 @@ fn requeue(lo: &mut Lowering, fx: &mut Fx, record: Value) {
 
 /// A scheduling point of the running task, which stays ready: the completions due are
 /// delivered, then, when another task is ready, the task goes back among the ready ones and the
-/// scheduler chooses; otherwise the choice of the one ready task is made in place.
+/// scheduler chooses; otherwise the choice of the one ready task is made in place. Nothing happens
+/// inside `hw::without_irqs`, whose caller keeps its CPU.
 fn yield_point(lo: &mut Lowering, fx: &mut Fx) {
     let record = tasks::current_task(lo, fx);
     let inside = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
-    fx.when(inside, |fx| {
+    let state_address = lo.state(fx);
+    let irqs_off = fx.load(PTR, state_address, state::IRQS_OFF);
+    let preemptible = fx.b.ins().icmp_imm_s(IntCC::Equal, irqs_off, 0);
+    let yields = fx.b.ins().band(inside, preemptible);
+    fx.when(yields, |fx| {
         reap(lo, fx);
         let others = ready_count(lo, fx);
         let alone = fx.b.ins().icmp_imm_s(IntCC::Equal, others, 0);
@@ -346,6 +351,16 @@ fn yield_point(lo: &mut Lowering, fx: &mut Fx) {
 pub fn scheduling_point(lo: &mut Lowering, fx: &mut Fx) {
     if lo.seeded() {
         lo.call_routine(fx, Routine::Yield, &[]);
+    }
+}
+
+/// Adds `change` to how many calls of `hw::without_irqs` the running task is inside.
+pub fn irqs_off_changed(lo: &mut Lowering, fx: &mut Fx, change: i64) {
+    if lo.seeded() {
+        let state_address = lo.state(fx);
+        let inside = fx.load(PTR, state_address, state::IRQS_OFF);
+        let inside = fx.b.ins().iadd_imm_s(inside, change);
+        fx.store(inside, state_address, state::IRQS_OFF);
     }
 }
 

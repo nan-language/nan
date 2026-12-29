@@ -14,7 +14,7 @@ use super::super::super::fx::{Fx, PTR};
 use super::super::super::machine::{Stub, device, msi};
 use super::super::super::runtime::regions::WAITING;
 use super::super::super::runtime::tasks::{self, thread};
-use super::super::super::runtime::{Routine, holdings, report, settle, state};
+use super::super::super::runtime::{Routine, holdings, report, seeded, settle, state};
 use super::super::super::{Glue, Lowering};
 use super::super::{Supply, tasks as task_ops};
 use super::forward;
@@ -24,8 +24,10 @@ use crate::check::ty::{FnTy, Ty};
 /// where they can be and their state restored after.
 pub fn without_irqs(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let flags = irq_save(lo, fx);
+    seeded::irqs_off_changed(lo, fx, 1);
     let body_ty = super::super::mem::lists::fn_param(supply, 0);
     let called = lo.call_value(fx, &body_ty, supply.param(0).address(), &[Held::Empty]);
+    seeded::irqs_off_changed(lo, fx, -1);
     irq_restore(lo, fx, flags);
     forward(lo, fx, supply, called);
 }

@@ -339,11 +339,16 @@ fn requeue(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
 
 /// A scheduling point of the running task, which stays ready: the completions due are
 /// delivered, then, when another task is ready, the task goes back among the ready ones and the
-/// scheduler chooses; otherwise the choice of the one ready task is made in place.
+/// scheduler chooses; otherwise the choice of the one ready task is made in place. Nothing happens
+/// inside `hw::without_irqs`, whose caller keeps its CPU.
 fn yield_point(mut lo: Lowering, mut fx: Fx) {
     let record = current_task(mut lo, mut fx)
     let inside = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
-    mut fx.if_true(inside, then: fn[mut lo](mut fx1: Fx) {
+    let state_address = mut lo.state(mut fx)
+    let irqs_off = mut fx.load(PTR, addr: state_address, offset: STATE_IRQS_OFF)
+    let preemptible = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: irqs_off, y: 0)
+    let yields = mut fx.b.band(inside, y: preemptible)
+    mut fx.if_true(yields, then: fn[mut lo](mut fx1: Fx) {
         seeded_reap(mut lo, fx: mut fx1)
         let others = ready_count(mut lo, fx: mut fx1)
         let alone = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: others, y: 0)
@@ -371,6 +376,16 @@ fn scheduling_point(mut lo: Lowering, mut fx: Fx) {
         discard mut lo.call_routine(mut fx, routine: Routine.Yield, args: mem::List[clif::Value].empty(fx.alloc).view())
     }
 } scheduling_point
+
+/// Adds `change` to how many calls of `hw::without_irqs` the running task is inside.
+fn irqs_off_changed(mut lo: Lowering, mut fx: Fx, change: i64) {
+    if lo.seeded() {
+        let state_address = mut lo.state(mut fx)
+        let inside = mut fx.load(PTR, addr: state_address, offset: STATE_IRQS_OFF)
+        let changed = mut fx.b.iadd_imm_s(inside, y: change)
+        mut fx.store(changed, addr: state_address, offset: STATE_IRQS_OFF)
+    }
+} irqs_off_changed
 
 /// The virtual clock's nanoseconds.
 fn seeded_now(mut lo: Lowering, mut fx: Fx) -> clif::Value {

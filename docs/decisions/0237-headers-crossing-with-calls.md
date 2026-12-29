@@ -1,6 +1,6 @@
 # 0237. Headers crossing with calls
 
-Status: accepted
+Status: accepted; log lines crossing without a header superseded by 0249
 
 ## Context
 

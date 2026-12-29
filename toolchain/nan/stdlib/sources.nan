@@ -22047,8 +22047,9 @@ const TEXT_NANOS_ISOLATED: Str =
     \\
     \\impl Remote: sys::Crossing
     \\
-    \\/// The arguments of a log line.
+    \\/// The arguments of a log line, and the bytes of the header of the space's task writing it.
     \\struct LogLine derives Encode {
+    \\    header: Option[Array[u8, 32]]
     \\    level: u8
     \\    message: text::String
     \\    value: text::String
@@ -23418,7 +23419,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        }
     \\        Holding.Log(log) => {
     \\            if operation == LOG_LINE {
-    \\                return logged(log, args, alloc)
+    \\                return try await logged(log, args, alloc)
     \\            }
     \\        }
     \\        Holding.Stdio(stdio) => return try await streamed(mut space, stdio, operation, args, target, capacity, alloc)
@@ -24674,17 +24675,19 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    return raw.inspect().u64_le(0)
     \\} leading_word
     \\
-    \\/// Logs a line whose arguments a call encodes, giving 0, or `INVALID` for arguments that do not
-    \\/// decode.
-    \\fn logged(log: sys::Log, args: Untrusted[mem::Bytes], alloc: mem::Alloc) -> u64 {
+    \\/// Logs a line whose arguments a call encodes under the header of the space's task writing it,
+    \\/// giving 0, or `INVALID` for arguments that do not decode.
+    \\fn logged(log: sys::Log, args: Untrusted[mem::Bytes], alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
     \\    let Ok(line) = attempt mem::wire::Codec[LogLine].decode(args.view(), alloc) else {
     \\        return INVALID
     \\    }
-    \\    match line.level {
-    \\        0 => log.info(line.message.as_str(), value: line.value.as_str())
-    \\        1 => log.warn(line.message.as_str(), value: line.value.as_str())
-    \\        else => log.error(line.message.as_str(), value: line.value.as_str())
-    \\    }
+    \\    try await under_header(header_of(line.header), body: fn() {
+    \\        match line.level {
+    \\            0 => log.info(line.message.as_str(), value: line.value.as_str())
+    \\            1 => log.warn(line.message.as_str(), value: line.value.as_str())
+    \\            else => log.error(line.message.as_str(), value: line.value.as_str())
+    \\        }
+    \\    })
     \\    return 0
     \\} logged
     \\
@@ -25339,7 +25342,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        sys::LogLevel.Warn => 1
     \\        sys::LogLevel.Error => 2
     \\    }
-    \\    let line = LogLine(level: rank, message: text::String.of(message, alloc: reach.alloc), value: text::String.of(value, alloc: reach.alloc))
+    \\    let line = LogLine(header: header_bytes(sys::current_header()), level: rank, message: text::String.of(message, alloc: reach.alloc), value: text::String.of(value, alloc: reach.alloc))
     \\    var nothing = mem::Bytes.empty(reach.alloc)
     \\    discard invoke(reach.handle, operation: LOG_LINE, args: encoded(line, alloc: reach.alloc).view(), result: mut nothing.view_mut())
     \\} Remote.log

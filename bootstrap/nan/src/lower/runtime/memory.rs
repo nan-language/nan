@@ -4,12 +4,15 @@
 //!
 //! A cell handle is the cell's index in its low 32 bits and its generation in its high 32. A
 //! cell record is its limit, its charge, its parent's index plus one, its generation, whether it
-//! is open and, for a chain whose root cell is over a region, the supply of the region's chunks,
-//! which each cell of the chain copies from its parent and draws from instead of the platform. Each drawn run of chunks has a record,
+//! is open, how many hold it, the pools carving for it and, for a chain whose root cell is over a
+//! region, the supply of the region's chunks, which each cell of the chain copies from its parent
+//! and draws from instead of the platform. Its owner, the cells split from it and the runs of
+//! chunks charged to it hold a cell; once none does, its slot joins the list of free ones a new
+//! cell takes, unless its generation is the last. Each drawn run of chunks has a record,
 //! found from the address of its first chunk through the chunk map: its cell handle, its domain,
 //! its live allocation count, the offset of its free bytes, its chunk count, its links in its
 //! domain's list, its address, and for a chunk a pool carves, its granule marks and its pool. A
-//! cell whose charge a task has waited on has an arm record, kept as long as the cell: the band
+//! cell slot whose charge a task has waited on has an arm record, which it keeps: the band
 //! of charges the waiting task waits for the charge to leave, which holds every charge while no
 //! task waits, the task, and its link in the list of arms whose charge left their band, whose
 //! tasks a routine changing charges wakes under the lock. A
@@ -23,7 +26,8 @@
 //! granule names its class, with the freed bit once it is freed. A freed allocation joins its
 //! pool's free list of its class, through its first two words, and the pool's next allocation of
 //! that class takes it, zeroed, before carving fresh bytes; a chunk leaving its pool, returned
-//! or passed to another domain, takes its freed allocations out of the lists first.
+//! or passed to another domain, takes its freed allocations out of the lists first. A pool is in
+//! the lists of its domain and of its cell until the cell closes, and ends with its last chunk.
 
 use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 
@@ -41,7 +45,7 @@ const KEPT: u64 = 64;
 
 /// The cell table's capacity.
 pub const CELLS: u64 = 65_536;
-pub const CELL_RECORD: u64 = 56;
+pub const CELL_RECORD: u64 = 64;
 
 /// The chunk map: a table of 2^16 pointers, indexed by bits 47 to 32 of a chunk's address, to
 /// tables of 2^16 chunk records, indexed by bits 31 to 16.
@@ -54,9 +58,11 @@ pub mod cell {
     pub const PARENT: u64 = 16;
     pub const GENERATION: u64 = 20;
     pub const OPEN: u64 = 24;
+    pub const HELD: u64 = 28;
     pub const SUPPLY: u64 = 32;
     pub const PEAK: u64 = 40;
     pub const ARM: u64 = 48;
+    pub const POOLS: u64 = 56;
 }
 
 /// The offsets of an arm record: the lowest charge of its band and the band's span, the waiting
@@ -93,13 +99,19 @@ pub mod chunk {
     pub const SIZE: u64 = 80;
 }
 
-/// A domain's pool of the chunk it carves for one cell: the next pool, the cell handle, the
-/// chunk's record, and the head of the free list of each size class.
+/// A domain's pool of the chunk it carves for one cell: its links in the domain's list and in the
+/// cell's, the cell handle, the domain, zero once the cell is closed, the chunk's record, the
+/// count of its chunks, and the head of the free list of each size class.
 mod pool {
     pub const NEXT: u64 = 0;
-    pub const CELL: u64 = 8;
-    pub const CHUNK: u64 = 16;
-    pub const FREE: u64 = 24;
+    pub const PREVIOUS: u64 = 8;
+    pub const CELL_NEXT: u64 = 16;
+    pub const CELL_PREVIOUS: u64 = 24;
+    pub const CELL: u64 = 32;
+    pub const DOMAIN: u64 = 40;
+    pub const CHUNK: u64 = 48;
+    pub const COUNT: u64 = 56;
+    pub const FREE: u64 = 64;
     pub const SIZE: u64 = FREE + 8 * super::CLASSES;
 }
 
@@ -223,20 +235,21 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
             lo.call_routine(fx, Routine::Lock, &[lock]);
             let record = live_cell(lo, fx, params[0]);
             let found = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
-            fx.when(found, |fx| {
-                let closed = fx.int(types::I32, 0);
-                fx.store(closed, record, cell::OPEN);
-                let generation = fx.load(types::I32, record, cell::GENERATION);
-                let next = fx.b.ins().iadd_imm_s(generation, 1);
-                fx.store(next, record, cell::GENERATION);
-            });
+            fx.when(found, |fx| close(lo, fx, record));
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             fx.b.ins().return_(&[]);
         }
-        Routine::Charged | Routine::Peak | Routine::Limit => {
+        Routine::Charged => {
+            let state_address = lo.state(fx);
+            let lock = fx.offset(state_address, state::LOCK);
+            lo.call_routine(fx, Routine::Lock, &[lock]);
+            let bytes = charge_of(lo, fx, params[0]);
+            lo.call_routine(fx, Routine::Unlock, &[lock]);
+            fx.b.ins().return_(&[bytes]);
+        }
+        Routine::Peak | Routine::Limit => {
             let record = cell_record(lo, fx, params[0]);
             let field = match routine {
-                Routine::Charged => cell::CHARGE,
                 Routine::Peak => cell::PEAK,
                 _ => cell::LIMIT,
             };
@@ -283,7 +296,7 @@ fn record_at(lo: &mut Lowering, fx: &mut Fx, index: Value) -> Value {
 }
 
 /// The record of a cell whose handle is live, zero for a stale one.
-fn live_cell(lo: &mut Lowering, fx: &mut Fx, handle: Value) -> Value {
+pub fn live_cell(lo: &mut Lowering, fx: &mut Fx, handle: Value) -> Value {
     let record = cell_record(lo, fx, handle);
     let generation = fx.load(types::I32, record, cell::GENERATION);
     let wanted = fx.b.ins().ushr_imm_s(handle, 32);
@@ -293,48 +306,213 @@ fn live_cell(lo: &mut Lowering, fx: &mut Fx, handle: Value) -> Value {
     fx.b.ins().select(live, record, zero)
 }
 
-/// Adds a cell with a limit under a parent handle, or a root cell when the parent is the
-/// all-ones handle; gives its handle.
+/// The charge of a cell by handle, zero once the cell is closed. The caller holds the lock.
+pub fn charge_of(lo: &mut Lowering, fx: &mut Fx, handle: Value) -> Value {
+    let record = live_cell(lo, fx, handle);
+    let live = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+    fx.choose(
+        live,
+        &[PTR],
+        |fx| vec![fx.load(PTR, record, cell::CHARGE)],
+        |fx| vec![fx.ptr(0)],
+    )[0]
+}
+
+/// Adds an open cell with a limit under a parent handle, or an open root cell when the parent is
+/// the all-ones handle; gives its handle. Under a stale handle the cell has no parent and is not
+/// open, so that no draw succeeds through it. The caller holds the lock.
 pub fn new_cell(lo: &mut Lowering, fx: &mut Fx, limit: Value, parent: Value) -> Value {
-    let state_address = lo.state(fx);
-    let count = fx.load(PTR, state_address, state::CELL_COUNT);
-    let full =
-        fx.b.ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, count, CELLS as i64);
-    fx.when(full, |fx| {
-        super::report::raise_kind(lo, fx, "trap.exhausted")
-    });
-    let next = fx.b.ins().iadd_imm_s(count, 1);
-    fx.store(next, state_address, state::CELL_COUNT);
-    let record = record_at(lo, fx, count);
-    fx.store(limit, record, cell::LIMIT);
-    let zero = fx.ptr(0);
-    fx.store(zero, record, cell::CHARGE);
-    fx.store(zero, record, cell::PEAK);
-    fx.store(zero, record, cell::ARM);
+    let index = cell_slot(lo, fx);
+    let record = record_at(lo, fx, index);
     let root = fx.b.ins().icmp_imm_s(IntCC::Equal, parent, -1);
-    let parent_index = fx.b.ins().band_imm_s(parent, 0xFFFF_FFFF);
-    let parent_index = fx.b.ins().iadd_imm_s(parent_index, 1);
-    let parent_index = fx.b.ins().ireduce(types::I32, parent_index);
-    let none = fx.int(types::I32, 0);
-    let parent_index = fx.b.ins().select(root, none, parent_index);
-    fx.store(parent_index, record, cell::PARENT);
-    fx.store(none, record, cell::GENERATION);
-    let open = fx.int(types::I32, 1);
-    fx.store(open, record, cell::OPEN);
-    let supply = fx.choose_in(
+    let above = fx.choose_in(
         lo,
         root,
         &[PTR],
         |_, fx| vec![fx.ptr(0)],
-        |lo, fx| {
-            let index = fx.b.ins().band_imm_s(parent, 0xFFFF_FFFF);
-            let parent_record = record_at(lo, fx, index);
-            vec![fx.load(PTR, parent_record, cell::SUPPLY)]
-        },
+        |lo, fx| vec![live_cell(lo, fx, parent)],
     )[0];
-    fx.store(supply, record, cell::SUPPLY);
-    count
+    let split = fx.b.ins().icmp_imm_s(IntCC::NotEqual, above, 0);
+    let origin = fx.choose(
+        split,
+        &[types::I32, PTR],
+        |fx| {
+            hold(fx, above);
+            let index = fx.b.ins().ireduce(types::I32, parent);
+            let named = fx.b.ins().iadd_imm_s(index, 1);
+            vec![named, fx.load(PTR, above, cell::SUPPLY)]
+        },
+        |fx| vec![fx.int(types::I32, 0), fx.ptr(0)],
+    );
+    let open = fx.b.ins().bor(root, split);
+    let open = fx.b.ins().uextend(types::I32, open);
+    let owned = fx.int(types::I32, 1);
+    let zero = fx.ptr(0);
+    fx.store(limit, record, cell::LIMIT);
+    fx.store(zero, record, cell::CHARGE);
+    fx.store(zero, record, cell::PEAK);
+    fx.store(origin[0], record, cell::PARENT);
+    fx.store(origin[1], record, cell::SUPPLY);
+    fx.store(open, record, cell::OPEN);
+    fx.store(owned, record, cell::HELD);
+    let generation = fx.load(types::I32, record, cell::GENERATION);
+    let generation = fx.b.ins().uextend(PTR, generation);
+    let generation = fx.b.ins().ishl_imm_s(generation, 32);
+    fx.b.ins().bor(index, generation)
+}
+
+/// The index of a slot for a new cell: the first free one, else the next never used.
+fn cell_slot(lo: &mut Lowering, fx: &mut Fx) -> Value {
+    let state_address = lo.state(fx);
+    let free = fx.load(PTR, state_address, state::FREE_CELL);
+    let reuse = fx.b.ins().icmp_imm_s(IntCC::NotEqual, free, 0);
+    fx.choose_in(
+        lo,
+        reuse,
+        &[PTR],
+        |lo, fx| {
+            let index = fx.b.ins().iadd_imm_s(free, -1);
+            let record = record_at(lo, fx, index);
+            let next = fx.load(types::I32, record, cell::PARENT);
+            let next = fx.b.ins().uextend(PTR, next);
+            fx.store(next, state_address, state::FREE_CELL);
+            vec![index]
+        },
+        |lo, fx| {
+            let count = fx.load(PTR, state_address, state::CELL_COUNT);
+            let full =
+                fx.b.ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, count, CELLS as i64);
+            fx.when(full, |fx| {
+                super::report::raise_kind(lo, fx, "trap.exhausted")
+            });
+            let next = fx.b.ins().iadd_imm_s(count, 1);
+            fx.store(next, state_address, state::CELL_COUNT);
+            vec![count]
+        },
+    )[0]
+}
+
+/// Counts one more holder of a cell.
+fn hold(fx: &mut Fx, record: Value) {
+    let held = fx.load(types::I32, record, cell::HELD);
+    let more = fx.b.ins().iadd_imm_s(held, 1);
+    fx.store(more, record, cell::HELD);
+}
+
+/// Counts one holder of a cell less: a cell nothing holds gives up its slot, listed as free by
+/// its index plus one in place of a parent unless its generation is the last, and its hold of
+/// its parent. The caller holds the lock.
+fn let_go(lo: &mut Lowering, fx: &mut Fx, record: Value) {
+    let state_address = lo.state(fx);
+    let cells = fx.load(PTR, state_address, state::CELLS);
+    fx.repeat(&[record], |fx, state| {
+        let record = state[0];
+        let held = fx.load(types::I32, record, cell::HELD);
+        let held = fx.b.ins().iadd_imm_s(held, -1);
+        fx.store(held, record, cell::HELD);
+        let ended = fx.b.ins().icmp_imm_s(IntCC::Equal, held, 0);
+        let parent = fx.choose(
+            ended,
+            &[PTR],
+            |fx| {
+                let parent = parent_record(fx, cells, record);
+                let generation = fx.load(types::I32, record, cell::GENERATION);
+                let usable = fx.b.ins().icmp_imm_s(IntCC::NotEqual, generation, -1);
+                fx.when(usable, |fx| {
+                    let next = fx.load(PTR, state_address, state::FREE_CELL);
+                    let next = fx.b.ins().ireduce(types::I32, next);
+                    fx.store(next, record, cell::PARENT);
+                    let offset = fx.b.ins().isub(record, cells);
+                    let size = fx.ptr(CELL_RECORD);
+                    let index = fx.b.ins().udiv(offset, size);
+                    let listed = fx.b.ins().iadd_imm_s(index, 1);
+                    fx.store(listed, state_address, state::FREE_CELL);
+                });
+                vec![parent]
+            },
+            |fx| vec![fx.ptr(0)],
+        );
+        let more = fx.b.ins().icmp_imm_s(IntCC::NotEqual, parent[0], 0);
+        (more, parent)
+    });
+}
+
+/// The record of a cell's parent, zero for a cell without one.
+fn parent_record(fx: &mut Fx, cells: Value, record: Value) -> Value {
+    let parent = fx.load(types::I32, record, cell::PARENT);
+    let parent = fx.b.ins().uextend(PTR, parent);
+    let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, parent, 0);
+    let index = fx.b.ins().iadd_imm_s(parent, -1);
+    let offset = fx.b.ins().imul_imm_s(index, CELL_RECORD as i64);
+    let above = fx.b.ins().iadd(cells, offset);
+    let zero = fx.ptr(0);
+    fx.b.ins().select(present, above, zero)
+}
+
+/// Closes a cell for its owner: its handles become stale, its charge zero, its pools leave their
+/// domains' lists, and the task waiting on its charge is woken. The caller holds the lock.
+fn close(lo: &mut Lowering, fx: &mut Fx, record: Value) {
+    let closed = fx.int(types::I32, 0);
+    fx.store(closed, record, cell::OPEN);
+    let generation = fx.load(types::I32, record, cell::GENERATION);
+    let next = fx.b.ins().iadd_imm_s(generation, 1);
+    fx.store(next, record, cell::GENERATION);
+    let zero = fx.ptr(0);
+    fx.store(zero, record, cell::CHARGE);
+    fx.repeat(&[], |fx, _| {
+        let pool = fx.load(PTR, record, cell::POOLS);
+        let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, pool, 0);
+        fx.when(present, |fx| unlist_pool(fx, pool, record));
+        (present, Vec::new())
+    });
+    let record_arm = fx.load(PTR, record, cell::ARM);
+    let armed = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record_arm, 0);
+    fx.when(armed, |fx| {
+        let waiter = fx.load(PTR, record_arm, arm::WAITER);
+        let waits = fx.b.ins().icmp_imm_s(IntCC::NotEqual, waiter, 0);
+        fx.when(waits, |fx| {
+            fx.store(zero, record_arm, arm::WAITER);
+            lo.call_routine(fx, Routine::Wake, &[waiter]);
+        });
+    });
+    let_go(lo, fx, record);
+}
+
+/// Puts a record first in the doubly linked list whose head is at `head_at`, linked through its
+/// words at the offsets `next` and `previous`. The head is stored atomically, so that a walk
+/// without a lock finds the record written whole.
+fn link_first(fx: &mut Fx, record: Value, head_at: Value, next: u64, previous: u64) {
+    let head = fx.load(PTR, head_at, 0);
+    fx.store(head, record, next);
+    let zero = fx.ptr(0);
+    fx.store(zero, record, previous);
+    let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
+    fx.when(present, |fx| fx.store(record, head, previous));
+    fx.atomic_store(record, head_at);
+}
+
+/// Takes a record out of a list `link_first` put it in.
+fn take_out(fx: &mut Fx, record: Value, head_at: Value, next: u64, previous: u64) {
+    let after = fx.load(PTR, record, next);
+    let before = fx.load(PTR, record, previous);
+    let inner = fx.b.ins().icmp_imm_s(IntCC::NotEqual, before, 0);
+    let linked = fx.offset(before, next);
+    let from = fx.b.ins().select(inner, linked, head_at);
+    fx.store(after, from, 0);
+    let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, after, 0);
+    fx.when(present, |fx| fx.store(before, after, previous));
+}
+
+/// Takes a pool out of the lists of its domain and of its cell, given the cell's record.
+fn unlist_pool(fx: &mut Fx, pool: Value, record: Value) {
+    let domain = fx.load(PTR, pool, pool::DOMAIN);
+    let pools = fx.offset(domain, tasks::domain::POOLS);
+    take_out(fx, pool, pools, pool::NEXT, pool::PREVIOUS);
+    let pools = fx.offset(record, cell::POOLS);
+    take_out(fx, pool, pools, pool::CELL_NEXT, pool::CELL_PREVIOUS);
+    let zero = fx.ptr(0);
+    fx.store(zero, pool, pool::DOMAIN);
 }
 
 /// Adds a root cell whose supply is the `count` chunks from `first` and whose limit is their
@@ -368,8 +546,8 @@ fn region_supply(fx: &mut Fx, record: Value) -> heap::ChunkSupply {
     }
 }
 
-/// Draws `count` chunks through a cell: charges every cell of its chain and maps them, or gives
-/// zero when a cell of the chain is closed or would pass its limit, or the supply runs out.
+/// Draws `count` chunks through a cell as one run holding it: charges every cell of its chain
+/// and maps them, or gives zero when a cell of the chain is closed or would pass its limit, or the supply runs out.
 fn draw(lo: &mut Lowering, fx: &mut Fx, handle: Value, count: Value) -> Value {
     let first = live_cell(lo, fx, handle);
     let bytes = fx.b.ins().imul_imm_s(count, CHUNK as i64);
@@ -407,6 +585,7 @@ fn draw(lo: &mut Lowering, fx: &mut Fx, handle: Value, count: Value) -> Value {
             let charged = fx.b.ins().iadd(charge, bytes);
             set_charge(fx, state_address, record, charged);
         });
+        hold(fx, first);
     });
     mapped
 }
@@ -435,15 +614,7 @@ fn chain_fits(lo: &mut Lowering, fx: &mut Fx, first: Value, bytes: Value, start:
                 let ok = fx.b.ins().band(open, within);
                 let ok = fx.b.ins().band(ok, below);
                 let fits = fx.b.ins().band(fits, ok);
-                let parent = fx.load(types::I32, record, cell::PARENT);
-                let parent = fx.b.ins().uextend(PTR, parent);
-                let has_parent = fx.b.ins().icmp_imm_s(IntCC::NotEqual, parent, 0);
-                let index = fx.b.ins().iadd_imm_s(parent, -1);
-                let offset = fx.b.ins().imul_imm_s(index, CELL_RECORD as i64);
-                let next = fx.b.ins().iadd(cells, offset);
-                let zero = fx.ptr(0);
-                let next = fx.b.ins().select(has_parent, next, zero);
-                vec![next, fits]
+                vec![parent_record(fx, cells, record), fits]
             },
             |fx| vec![fx.ptr(0), fits],
         );
@@ -474,14 +645,7 @@ fn walk_chain(
                 if let Some(visit) = visit.take() {
                     visit(fx, state_address, record);
                 }
-                let parent = fx.load(types::I32, record, cell::PARENT);
-                let parent = fx.b.ins().uextend(PTR, parent);
-                let has_parent = fx.b.ins().icmp_imm_s(IntCC::NotEqual, parent, 0);
-                let index = fx.b.ins().iadd_imm_s(parent, -1);
-                let offset = fx.b.ins().imul_imm_s(index, CELL_RECORD as i64);
-                let next = fx.b.ins().iadd(cells, offset);
-                let zero = fx.ptr(0);
-                vec![fx.b.ins().select(has_parent, next, zero)]
+                vec![parent_record(fx, cells, record)]
             },
             |fx| vec![fx.ptr(0)],
         );
@@ -656,11 +820,8 @@ fn new_chunk(lo: &mut Lowering, fx: &mut Fx, handle: Value, count: Value, domain
             fx.store(domain, record, chunk::DOMAIN);
             fx.store(count, record, chunk::COUNT);
             fx.store(base, record, chunk::BASE);
-            let head = fx.load(PTR, domain, tasks::domain::CHUNKS);
-            fx.store(head, record, chunk::NEXT);
-            let has_head = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
-            fx.when(has_head, |fx| fx.store(record, head, chunk::PREVIOUS));
-            fx.store(record, domain, tasks::domain::CHUNKS);
+            let chunks = fx.offset(domain, tasks::domain::CHUNKS);
+            link_first(fx, record, chunks, chunk::NEXT, chunk::PREVIOUS);
             let leaf = map_leaf(lo, fx, base);
             fx.store(record, leaf, 0);
             vec![record]
@@ -758,9 +919,8 @@ fn mark_at(fx: &mut Fx, record: Value, address: Value) -> Value {
     fx.b.ins().iadd(marks, granule)
 }
 
-/// Carves a small allocation from the chunk a domain's pool for a cell holds, on a machine
-/// target at least `MIN_ALIGN`-aligned: a freed allocation of its size class when the pool holds
-/// one, otherwise fresh bytes, a new chunk drawn when the chunk lacks room.
+/// Carves a small allocation in a domain for a cell, from the domain's pool for it; zero on
+/// exhaustion.
 fn carve(
     lo: &mut Lowering,
     fx: &mut Fx,
@@ -770,6 +930,28 @@ fn carve(
     domain: Value,
 ) -> Value {
     let pool = domain_pool(lo, fx, domain, handle);
+    let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, pool, 0);
+    fx.choose_in(
+        lo,
+        present,
+        &[PTR],
+        |lo, fx| vec![carve_from(lo, fx, pool, handle, size, align, domain)],
+        |_, fx| vec![fx.ptr(0)],
+    )[0]
+}
+
+/// Carves a small allocation from the chunk a domain's pool for a cell holds, on a machine
+/// target at least `MIN_ALIGN`-aligned: a freed allocation of its size class when the pool holds
+/// one, otherwise fresh bytes, a new chunk drawn when the chunk lacks room.
+fn carve_from(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    pool: Value,
+    handle: Value,
+    size: Value,
+    align: Value,
+    domain: Value,
+) -> Value {
     let align = match lo.machine() {
         true => {
             let least = fx.ptr(MIN_ALIGN);
@@ -878,17 +1060,7 @@ fn fresh(
             let one = fx.ptr(1);
             let record = new_chunk(lo, fx, handle, one, domain);
             let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
-            fx.when(drawn, |fx| {
-                let size = fx.ptr(GRANULES);
-                let marks = lo.record_alloc(fx, size);
-                let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, marks, 0);
-                fx.when(missing, |fx| {
-                    super::report::raise_kind(lo, fx, "trap.exhausted")
-                });
-                fx.store(marks, record, chunk::MARKS);
-                fx.store(pool, record, chunk::POOL);
-                fx.store(record, pool, pool::CHUNK);
-            });
+            fx.when(drawn, |fx| join_pool(lo, fx, record, pool));
             vec![record]
         },
     )[0];
@@ -910,7 +1082,24 @@ fn fresh(
     )[0]
 }
 
-/// The pool of a domain for a cell handle, added when missing.
+/// Makes a chunk just drawn, with its marks, the one a pool carves.
+fn join_pool(lo: &mut Lowering, fx: &mut Fx, record: Value, pool: Value) {
+    let size = fx.ptr(GRANULES);
+    let marks = lo.record_alloc(fx, size);
+    let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, marks, 0);
+    fx.when(missing, |fx| {
+        super::report::raise_kind(lo, fx, "trap.exhausted")
+    });
+    fx.store(marks, record, chunk::MARKS);
+    fx.store(pool, record, chunk::POOL);
+    fx.store(record, pool, pool::CHUNK);
+    let count = fx.load(PTR, pool, pool::COUNT);
+    let count = fx.b.ins().iadd_imm_s(count, 1);
+    fx.store(count, pool, pool::COUNT);
+}
+
+/// The pool of a domain for a cell handle, added with a first chunk when missing; zero when that
+/// chunk cannot be drawn.
 fn domain_pool(lo: &mut Lowering, fx: &mut Fx, domain: Value, handle: Value) -> Value {
     let head = fx.load(PTR, domain, tasks::domain::POOLS);
     let found = fx.repeat(&[head], |fx, state| {
@@ -932,23 +1121,64 @@ fn domain_pool(lo: &mut Lowering, fx: &mut Fx, domain: Value, handle: Value) -> 
         (next[1], vec![next[0]])
     })[0];
     let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, found, 0);
-    fx.choose(
+    fx.choose_in(
+        lo,
         missing,
         &[PTR],
-        |fx| {
+        |lo, fx| vec![add_pool(lo, fx, domain, handle)],
+        |_, _| vec![found],
+    )[0]
+}
+
+/// Adds a pool to a domain for a cell handle with a first chunk, zero when none can be drawn.
+fn add_pool(lo: &mut Lowering, fx: &mut Fx, domain: Value, handle: Value) -> Value {
+    let one = fx.ptr(1);
+    let record = new_chunk(lo, fx, handle, one, domain);
+    let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+    fx.choose_in(
+        lo,
+        drawn,
+        &[PTR],
+        |lo, fx| {
+            let pool = pool_record(lo, fx);
+            join_pool(lo, fx, record, pool);
+            fx.store(handle, pool, pool::CELL);
+            fx.store(domain, pool, pool::DOMAIN);
+            let cell = cell_record(lo, fx, handle);
+            let pools = fx.offset(cell, cell::POOLS);
+            link_first(fx, pool, pools, pool::CELL_NEXT, pool::CELL_PREVIOUS);
+            let pools = fx.offset(domain, tasks::domain::POOLS);
+            link_first(fx, pool, pools, pool::NEXT, pool::PREVIOUS);
+            vec![pool]
+        },
+        |_, fx| vec![fx.ptr(0)],
+    )[0]
+}
+
+/// The record of a pool that holds nothing: that of an ended pool when one is kept, else a new
+/// one.
+fn pool_record(lo: &mut Lowering, fx: &mut Fx) -> Value {
+    let state_address = lo.state(fx);
+    let kept = fx.load(PTR, state_address, state::FREE_POOLS);
+    let reuse = fx.b.ins().icmp_imm_s(IntCC::NotEqual, kept, 0);
+    fx.choose_in(
+        lo,
+        reuse,
+        &[PTR],
+        |_, fx| {
+            let next = fx.load(PTR, kept, pool::NEXT);
+            fx.store(next, state_address, state::FREE_POOLS);
+            vec![kept]
+        },
+        |lo, fx| {
             let size = fx.ptr(pool::SIZE);
-            let pool = lo.record_alloc(fx, size);
-            let failed = fx.b.ins().icmp_imm_s(IntCC::Equal, pool, 0);
+            let made = lo.record_alloc(fx, size);
+            let failed = fx.b.ins().icmp_imm_s(IntCC::Equal, made, 0);
             fx.when(failed, |fx| {
                 super::report::raise_kind(lo, fx, "trap.exhausted")
             });
-            fx.store(handle, pool, pool::CELL);
-            let head = fx.load(PTR, domain, tasks::domain::POOLS);
-            fx.store(head, pool, pool::NEXT);
-            fx.store(pool, domain, tasks::domain::POOLS);
-            vec![pool]
+            vec![made]
         },
-        |_| vec![found],
     )[0]
 }
 
@@ -1004,9 +1234,10 @@ fn release(lo: &mut Lowering, fx: &mut Fx, address: Value) {
 }
 
 /// Returns a run of chunks by its record: takes it out of its domain, uncharges its chain,
-/// returns it to its chain's supply and drops its record. The caller holds the lock.
+/// returns it to its chain's supply, lets its cell go and drops its record. The caller holds the
+/// lock.
 pub fn return_chunk(lo: &mut Lowering, fx: &mut Fx, record: Value) {
-    detach(fx, record);
+    detach(lo, fx, record);
     let handle = fx.load(PTR, record, chunk::CELL);
     let cell = cell_record(lo, fx, handle);
     let count = fx.load(PTR, record, chunk::COUNT);
@@ -1036,6 +1267,7 @@ pub fn return_chunk(lo: &mut Lowering, fx: &mut Fx, record: Value) {
             Vec::new()
         },
     );
+    let_go(lo, fx, cell);
     lo.record_free(fx, record);
 }
 
@@ -1098,26 +1330,11 @@ fn give_platform_chunks(lo: &mut Lowering, fx: &mut Fx, base: Value, count: Valu
 }
 
 /// Takes a run of chunks out of its domain's list and out of the pool carving it, with its freed
-/// allocations out of the pool's free lists.
-fn detach(fx: &mut Fx, record: Value) {
+/// allocations out of the pool's free lists; the pool ends with its last chunk.
+fn detach(lo: &mut Lowering, fx: &mut Fx, record: Value) {
     let domain = fx.load(PTR, record, chunk::DOMAIN);
-    let next = fx.load(PTR, record, chunk::NEXT);
-    let previous = fx.load(PTR, record, chunk::PREVIOUS);
-    let has_previous = fx.b.ins().icmp_imm_s(IntCC::NotEqual, previous, 0);
-    fx.choose(
-        has_previous,
-        &[],
-        |fx| {
-            fx.store(next, previous, chunk::NEXT);
-            Vec::new()
-        },
-        |fx| {
-            fx.store(next, domain, tasks::domain::CHUNKS);
-            Vec::new()
-        },
-    );
-    let has_next = fx.b.ins().icmp_imm_s(IntCC::NotEqual, next, 0);
-    fx.when(has_next, |fx| fx.store(previous, next, chunk::PREVIOUS));
+    let chunks = fx.offset(domain, tasks::domain::CHUNKS);
+    take_out(fx, record, chunks, chunk::NEXT, chunk::PREVIOUS);
     let pool = fx.load(PTR, record, chunk::POOL);
     let pooled = fx.b.ins().icmp_imm_s(IntCC::NotEqual, pool, 0);
     fx.when(pooled, |fx| {
@@ -1146,7 +1363,28 @@ fn detach(fx: &mut Fx, record: Value) {
             });
         });
         fx.store(zero, record, chunk::POOL);
+        let count = fx.load(PTR, pool, pool::COUNT);
+        let count = fx.b.ins().iadd_imm_s(count, -1);
+        fx.store(count, pool, pool::COUNT);
+        let empty = fx.b.ins().icmp_imm_s(IntCC::Equal, count, 0);
+        fx.when(empty, |fx| end_pool(lo, fx, pool));
     });
+}
+
+/// Ends a pool without chunks, taking it out of its lists while its cell is open, and keeps its
+/// record for the next pool. The caller holds the lock.
+fn end_pool(lo: &mut Lowering, fx: &mut Fx, pool: Value) {
+    let domain = fx.load(PTR, pool, pool::DOMAIN);
+    let listed = fx.b.ins().icmp_imm_s(IntCC::NotEqual, domain, 0);
+    fx.when(listed, |fx| {
+        let handle = fx.load(PTR, pool, pool::CELL);
+        let cell = cell_record(lo, fx, handle);
+        unlist_pool(fx, pool, cell);
+    });
+    let state_address = lo.state(fx);
+    let free = fx.load(PTR, state_address, state::FREE_POOLS);
+    fx.store(free, pool, pool::NEXT);
+    fx.store(pool, state_address, state::FREE_POOLS);
 }
 
 /// Takes a freed allocation out of its pool's free list of a size class.
@@ -1288,11 +1526,8 @@ fn copy_out(
                     let bytes = class_bytes(fx, index);
                     let old = fx.load(PTR, record, chunk::CELL);
                     let new = fx.load(PTR, to, tasks::domain::CELL);
-                    let from = cell_record(lo, fx, old);
-                    let into = cell_record(lo, fx, new);
-                    let supply = fx.load(PTR, from, cell::SUPPLY);
-                    let wanted = fx.load(PTR, into, cell::SUPPLY);
-                    let joins = fx.b.ins().icmp(IntCC::Equal, supply, wanted);
+                    let into = joining(lo, fx, old, new);
+                    let joins = fx.b.ins().icmp_imm_s(IntCC::NotEqual, into, 0);
                     let first = fx.b.ins().select(joins, new, old);
                     let align = fx.ptr(GRANULE);
                     let copy = carve(lo, fx, first, bytes, align, to);
@@ -1343,33 +1578,26 @@ fn class_bytes(fx: &mut Fx, index: Value) -> Value {
 
 /// Passes a run of chunks to a domain, out of its pool, charged as `recharge` charges it.
 fn pass_run(lo: &mut Lowering, fx: &mut Fx, record: Value, to: Value) {
-    detach(fx, record);
+    detach(lo, fx, record);
     fx.store(to, record, chunk::DOMAIN);
-    let zero = fx.ptr(0);
-    fx.store(zero, record, chunk::PREVIOUS);
-    let head = fx.load(PTR, to, tasks::domain::CHUNKS);
-    fx.store(head, record, chunk::NEXT);
-    let has_head = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
-    fx.when(has_head, |fx| fx.store(record, head, chunk::PREVIOUS));
-    fx.store(record, to, tasks::domain::CHUNKS);
+    let chunks = fx.offset(to, tasks::domain::CHUNKS);
+    link_first(fx, record, chunks, chunk::NEXT, chunk::PREVIOUS);
     recharge(lo, fx, record, to);
 }
 
 /// Charges a run of chunks passed to a domain to the domain's cell instead of the cell it is
-/// charged to, when the chains of both draw from one supply and, once its bytes leave the old
+/// charged to, when that cell is open, the chains of both draw from one supply and, once its bytes leave the old
 /// chain, every cell of the new one is open and has room for them; otherwise they return to the
 /// old chain.
 fn recharge(lo: &mut Lowering, fx: &mut Fx, record: Value, to: Value) {
     let old = fx.load(PTR, record, chunk::CELL);
     let new = fx.load(PTR, to, tasks::domain::CELL);
-    let from = cell_record(lo, fx, old);
-    let into = cell_record(lo, fx, new);
-    let supply = fx.load(PTR, from, cell::SUPPLY);
-    let wanted = fx.load(PTR, into, cell::SUPPLY);
-    let shared = fx.b.ins().icmp(IntCC::Equal, supply, wanted);
+    let into = joining(lo, fx, old, new);
+    let joins = fx.b.ins().icmp_imm_s(IntCC::NotEqual, into, 0);
     let differ = fx.b.ins().icmp(IntCC::NotEqual, old, new);
-    let moves = fx.b.ins().band(shared, differ);
+    let moves = fx.b.ins().band(joins, differ);
     fx.when(moves, |fx| {
+        let from = cell_record(lo, fx, old);
         let count = fx.load(PTR, record, chunk::COUNT);
         let bytes = fx.b.ins().imul_imm_s(count, CHUNK as i64);
         uncharge(lo, fx, from, bytes);
@@ -1377,12 +1605,35 @@ fn recharge(lo: &mut Lowering, fx: &mut Fx, record: Value, to: Value) {
         let fits = chain_fits(lo, fx, into, bytes, open);
         let chain = fx.b.ins().select(fits, into, from);
         charge_chain(lo, fx, chain, bytes);
-        let handle = fx.b.ins().select(fits, new, old);
-        fx.store(handle, record, chunk::CELL);
+        fx.when(fits, |fx| {
+            fx.store(new, record, chunk::CELL);
+            hold(fx, into);
+            let_go(lo, fx, from);
+        });
     });
 }
 
-/// Frees every run of chunks a domain owns, and its pools.
+/// The record of the cell `new` names when a run of chunks charged to the cell `old` names can be
+/// charged to it: when it is not closed and draws from the same supply; zero otherwise.
+fn joining(lo: &mut Lowering, fx: &mut Fx, old: Value, new: Value) -> Value {
+    let from = cell_record(lo, fx, old);
+    let into = live_cell(lo, fx, new);
+    let live = fx.b.ins().icmp_imm_s(IntCC::NotEqual, into, 0);
+    fx.choose(
+        live,
+        &[PTR],
+        |fx| {
+            let supply = fx.load(PTR, from, cell::SUPPLY);
+            let wanted = fx.load(PTR, into, cell::SUPPLY);
+            let shared = fx.b.ins().icmp(IntCC::Equal, supply, wanted);
+            let zero = fx.ptr(0);
+            vec![fx.b.ins().select(shared, into, zero)]
+        },
+        |fx| vec![fx.ptr(0)],
+    )[0]
+}
+
+/// Frees every run of chunks a domain owns, with which its pools end.
 pub fn free_chunks(lo: &mut Lowering, fx: &mut Fx, domain: Value) {
     let state_address = lo.state(fx);
     let lock = fx.offset(state_address, state::LOCK);
@@ -1392,23 +1643,6 @@ pub fn free_chunks(lo: &mut Lowering, fx: &mut Fx, domain: Value) {
         let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
         fx.when(present, |fx| return_chunk(lo, fx, head));
         (present, Vec::new())
-    });
-    let pools = fx.load(PTR, domain, tasks::domain::POOLS);
-    fx.repeat(&[pools], |fx, state| {
-        let pool = state[0];
-        let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, pool, 0);
-        let next = fx.choose_in(
-            lo,
-            present,
-            &[PTR],
-            |lo, fx| {
-                let next = fx.load(PTR, pool, pool::NEXT);
-                lo.record_free(fx, pool);
-                vec![next]
-            },
-            |_, fx| vec![fx.ptr(0)],
-        );
-        (present, next)
     });
     lo.call_routine(fx, Routine::Unlock, &[lock]);
     wake_left(lo, fx);

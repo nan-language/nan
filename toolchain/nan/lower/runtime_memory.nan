@@ -1,4 +1,4 @@
-//! Memory: byte copies, fills and comparisons; the cell table with each cell's limit, charge, parent and state; chunks of 64 KiB drawn through a cell and charged to its chain; and the allocations carved from the chunks a domain draws through one cell. A cell handle is the cell's index in its low 32 bits and its generation in its high 32. A cell record is its limit, its charge, its parent's index plus one, its generation, whether it is open and, for a chain whose root cell is over a region, the supply of the region's chunks, which each cell of the chain copies from its parent and draws from instead of the platform. Each drawn run of chunks has a record, found from the address of its first chunk through the chunk map: its cell handle, its domain, its live allocation count, the offset of its free bytes, its chunk count, its links in its domain's list, its address, and for a chunk a pool carves, its granule marks and its pool. A cell whose charge a task has waited on has an arm record, kept as long as the cell: the band of charges the waiting task waits for the charge to leave, which holds every charge while no task waits, the task, and its link in the list of arms whose charge left their band, whose tasks a routine changing charges wakes under the lock. A run passes to an enclosing domain when a value it holds leaves the domain owning it, charged from then on to that domain's cell when both cells' chains draw from one supply and the new chain has room for it, and the runs a domain still owns are freed when it ends. A carved allocation starts at a granule and rounds up to a size class; the mark of its first granule names its class, with the freed bit once it is freed. A freed allocation joins its pool's free list of its class, through its first two words, and the pool's next allocation of that class takes it, zeroed, before carving fresh bytes; a chunk leaving its pool, returned or passed to another domain, takes its freed allocations out of the lists first.
+//! Memory: byte copies, fills and comparisons; the cell table with each cell's limit, charge, parent and state; chunks of 64 KiB drawn through a cell and charged to its chain; and the allocations carved from the chunks a domain draws through one cell. A cell handle is the cell's index in its low 32 bits and its generation in its high 32. A cell record is its limit, its charge, its parent's index plus one, its generation, whether it is open, how many hold it, the pools carving for it and, for a chain whose root cell is over a region, the supply of the region's chunks, which each cell of the chain copies from its parent and draws from instead of the platform. Its owner, the cells split from it and the runs of chunks charged to it hold a cell; once none does, its slot joins the list of free ones a new cell takes, unless its generation is the last. Each drawn run of chunks has a record, found from the address of its first chunk through the chunk map: its cell handle, its domain, its live allocation count, the offset of its free bytes, its chunk count, its links in its domain's list, its address, and for a chunk a pool carves, its granule marks and its pool. A cell slot whose charge a task has waited on has an arm record, which it keeps: the band of charges the waiting task waits for the charge to leave, which holds every charge while no task waits, the task, and its link in the list of arms whose charge left their band, whose tasks a routine changing charges wakes under the lock. A run passes to an enclosing domain when a value it holds leaves the domain owning it, charged from then on to that domain's cell when both cells' chains draw from one supply and the new chain has room for it, and the runs a domain still owns are freed when it ends. A carved allocation starts at a granule and rounds up to a size class; the mark of its first granule names its class, with the freed bit once it is freed. A freed allocation joins its pool's free list of its class, through its first two words, and the pool's next allocation of that class takes it, zeroed, before carving fresh bytes; a chunk leaving its pool, returned or passed to another domain, takes its freed allocations out of the lists first. A pool is in the lists of its domain and of its cell until the cell closes, and ends with its last chunk.
 
 const MEMORY_CHUNK: u64 = 65_536
 
@@ -8,7 +8,7 @@ const MEMORY_KEPT: u64 = 64
 /// The cell table's capacity.
 const MEMORY_CELLS: u64 = 65_536
 
-const CELL_RECORD: u64 = 56
+const CELL_RECORD: u64 = 64
 
 /// The chunk map: a table of 2^16 pointers, indexed by bits 47 to 32 of a chunk's address, to
 /// tables of 2^16 chunk records, indexed by bits 31 to 16.
@@ -26,11 +26,15 @@ const CELL_GENERATION: u64 = 20
 
 const CELL_OPEN: u64 = 24
 
+const CELL_HELD: u64 = 28
+
 const CELL_SUPPLY: u64 = 32
 
 const CELL_PEAK: u64 = 40
 
 const CELL_ARM: u64 = 48
+
+const CELL_POOLS: u64 = 56
 
 /// The offsets of an arm record: the lowest charge of its band and the band's span, the waiting
 /// task, the next arm of the list of arms whose charge left their band, and whether it is in
@@ -77,15 +81,26 @@ const CHUNK_POOL: u64 = 72
 
 const CHUNK_SIZE: u64 = 80
 
-/// A domain's pool of the chunk it carves for one cell: the next pool, the cell handle, the
-/// chunk's record, and the head of the free list of each size class.
+/// A domain's pool of the chunk it carves for one cell: its links in the domain's list and in the
+/// cell's, the cell handle, the domain, zero once the cell is closed, the chunk's record, the
+/// count of its chunks, and the head of the free list of each size class.
 const MEMORY_POOL_NEXT: u64 = 0
 
-const MEMORY_POOL_CELL: u64 = 8
+const MEMORY_POOL_PREVIOUS: u64 = 8
 
-const MEMORY_POOL_CHUNK: u64 = 16
+const MEMORY_POOL_CELL_NEXT: u64 = 16
 
-const MEMORY_POOL_FREE: u64 = 24
+const MEMORY_POOL_CELL_PREVIOUS: u64 = 24
+
+const MEMORY_POOL_CELL: u64 = 32
+
+const MEMORY_POOL_DOMAIN: u64 = 40
+
+const MEMORY_POOL_CHUNK: u64 = 48
+
+const MEMORY_POOL_COUNT: u64 = 56
+
+const MEMORY_POOL_FREE: u64 = 64
 
 const MEMORY_POOL_SIZE: u64 = MEMORY_POOL_FREE + 8 * CLASSES
 
@@ -228,20 +243,23 @@ fn memory_define(mut lo: Lowering, mut fx: Fx, routine: Routine)
             discard mut lo.call_routine(mut fx, routine: Routine.Lock, args: fx.list1(lock).view())
             let record = live_cell(mut lo, mut fx, handle: params[0])
             let found = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
-            mut fx.if_true(found, then: fn(mut fx1: Fx) {
-                let closed = mut fx1.int(clif::Type.Int32, value: 0)
-                mut fx1.store(closed, addr: record, offset: CELL_OPEN)
-                let generation = mut fx1.load(clif::Type.Int32, addr: record, offset: CELL_GENERATION)
-                let next = mut fx1.b.iadd_imm_s(generation, y: 1)
-                mut fx1.store(next, addr: record, offset: CELL_GENERATION)
+            mut fx.if_true(found, then: fn[mut lo](mut fx1: Fx) {
+                close_cell(mut lo, fx: mut fx1, record)
             })
             discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
             mut fx.b.ret(mem::List[clif::Value].empty(fx.alloc).view())
         }
-        Routine.Charged or Routine.Peak or Routine.Limit => {
+        Routine.Charged => {
+            let state_address = mut lo.state(mut fx)
+            let lock = mut fx.offset(state_address, offset: STATE_LOCK)
+            discard mut lo.call_routine(mut fx, routine: Routine.Lock, args: fx.list1(lock).view())
+            let bytes = charge_of(mut lo, mut fx, handle: params[0])
+            discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
+            mut fx.b.ret(fx.list1(bytes).view())
+        }
+        Routine.Peak or Routine.Limit => {
             let record = memory_cell_record(mut lo, mut fx, handle: params[0])
             let field = match routine {
-                Routine.Charged => CELL_CHARGE
                 Routine.Peak => CELL_PEAK
                 else => CELL_LIMIT
             }
@@ -310,45 +328,227 @@ fn live_cell(mut lo: Lowering, mut fx: Fx, handle: clif::Value) -> clif::Value {
     return mut fx.b.select(live, x: record, y: zero)
 } live_cell
 
-/// Adds a cell with a limit under a parent handle, or a root cell when the parent is the
-/// all-ones handle; gives its handle.
-fn new_cell(mut lo: Lowering, mut fx: Fx, limit: clif::Value, parent: clif::Value) -> clif::Value {
-    let state_address = mut lo.state(mut fx)
-    let count = mut fx.load(PTR, addr: state_address, offset: STATE_CELL_COUNT)
-    let full = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThanOrEqual, x: count, y: i64.fit(MEMORY_CELLS))
-    mut fx.if_true(full, then: fn[mut lo](mut fx1: Fx) {
-        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
+/// The charge of a cell by handle, zero once the cell is closed. The caller holds the lock.
+fn charge_of(mut lo: Lowering, mut fx: Fx, handle: clif::Value) -> clif::Value {
+    let record = live_cell(mut lo, mut fx, handle)
+    let live = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
+    let charges = mut fx.choose(live, results: fx.types1(PTR).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let charge = mut fx1.load(PTR, addr: record, offset: CELL_CHARGE)
+        return fx1.list1(charge)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
     })
-    let next = mut fx.b.iadd_imm_s(count, y: 1)
-    mut fx.store(next, addr: state_address, offset: STATE_CELL_COUNT)
-    let record = record_at(mut lo, mut fx, index: count)
-    mut fx.store(limit, addr: record, offset: CELL_LIMIT)
+    return charges[0]
+} charge_of
+
+/// Adds an open cell with a limit under a parent handle, or an open root cell when the parent is
+/// the all-ones handle; gives its handle. Under a stale handle the cell has no parent and is not
+/// open, so that no draw succeeds through it. The caller holds the lock.
+fn new_cell(mut lo: Lowering, mut fx: Fx, limit: clif::Value, parent: clif::Value) -> clif::Value {
+    let index = cell_slot(mut lo, mut fx)
+    let record = record_at(mut lo, mut fx, index)
+    let root = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: parent, y: -1)
+    let parents = mut fx.choose_in(mut lo, condition: root, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let live = live_cell(mut lo1, fx: mut fx1, handle: parent)
+        return fx1.list1(live)
+    })
+    let above = parents[0]
+    let split = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: above, y: 0)
+    let origin = mut fx.choose(split, results: fx.types2(clif::Type.Int32, b: PTR).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        hold_cell(mut fx1, record: above)
+        let parent_index = mut fx1.b.ireduce(clif::Type.Int32, x: parent)
+        let named = mut fx1.b.iadd_imm_s(parent_index, y: 1)
+        let inherited = mut fx1.load(PTR, addr: above, offset: CELL_SUPPLY)
+        return fx1.list2(named, b: inherited)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let unnamed = mut fx1.int(clif::Type.Int32, value: 0)
+        let none = mut fx1.ptr(0)
+        return fx1.list2(unnamed, b: none)
+    })
+    let opens = mut fx.b.bor(root, y: split)
+    let open = mut fx.b.uextend(clif::Type.Int32, x: opens)
+    let owned = mut fx.int(clif::Type.Int32, value: 1)
     let zero = mut fx.ptr(0)
+    mut fx.store(limit, addr: record, offset: CELL_LIMIT)
     mut fx.store(zero, addr: record, offset: CELL_CHARGE)
     mut fx.store(zero, addr: record, offset: CELL_PEAK)
-    mut fx.store(zero, addr: record, offset: CELL_ARM)
-    let root = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: parent, y: -1)
-    let parent_low = mut fx.b.band_imm_s(parent, y: 0xFFFF_FFFF)
-    let parent_plus = mut fx.b.iadd_imm_s(parent_low, y: 1)
-    let parent_narrow = mut fx.b.ireduce(clif::Type.Int32, x: parent_plus)
-    let none = mut fx.int(clif::Type.Int32, value: 0)
-    let parent_index = mut fx.b.select(root, x: none, y: parent_narrow)
-    mut fx.store(parent_index, addr: record, offset: CELL_PARENT)
-    mut fx.store(none, addr: record, offset: CELL_GENERATION)
-    let open = mut fx.int(clif::Type.Int32, value: 1)
+    mut fx.store(origin[0], addr: record, offset: CELL_PARENT)
+    mut fx.store(origin[1], addr: record, offset: CELL_SUPPLY)
     mut fx.store(open, addr: record, offset: CELL_OPEN)
-    let supplies = mut fx.choose_in(mut lo, condition: root, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let no_supply = mut fx1.ptr(0)
-        return fx1.list1(no_supply)
-    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let index = mut fx1.b.band_imm_s(parent, y: 0xFFFF_FFFF)
-        let parent_record = record_at(mut lo1, fx: mut fx1, index)
-        let inherited = mut fx1.load(PTR, addr: parent_record, offset: CELL_SUPPLY)
-        return fx1.list1(inherited)
-    })
-    mut fx.store(supplies[0], addr: record, offset: CELL_SUPPLY)
-    return count
+    mut fx.store(owned, addr: record, offset: CELL_HELD)
+    let generation = mut fx.load(clif::Type.Int32, addr: record, offset: CELL_GENERATION)
+    let widened = mut fx.b.uextend(PTR, x: generation)
+    let shifted = mut fx.b.ishl_imm_s(widened, y: 32)
+    return mut fx.b.bor(index, y: shifted)
 } new_cell
+
+/// The index of a slot for a new cell: the first free one, else the next never used.
+fn cell_slot(mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    let state_address = mut lo.state(mut fx)
+    let free = mut fx.load(PTR, addr: state_address, offset: STATE_FREE_CELL)
+    let reuse = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: free, y: 0)
+    let slots = mut fx.choose_in(mut lo, condition: reuse, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let index = mut fx1.b.iadd_imm_s(free, y: -1)
+        let record = record_at(mut lo1, fx: mut fx1, index)
+        let next_word = mut fx1.load(clif::Type.Int32, addr: record, offset: CELL_PARENT)
+        let next = mut fx1.b.uextend(PTR, x: next_word)
+        mut fx1.store(next, addr: state_address, offset: STATE_FREE_CELL)
+        return fx1.list1(index)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let count = mut fx1.load(PTR, addr: state_address, offset: STATE_CELL_COUNT)
+        let full = mut fx1.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThanOrEqual, x: count, y: i64.fit(MEMORY_CELLS))
+        mut fx1.if_true(full, then: fn[mut lo1](mut fx2: Fx) {
+            raise_kind(mut lo1, fx: mut fx2, kind: "trap.exhausted")
+        })
+        let next = mut fx1.b.iadd_imm_s(count, y: 1)
+        mut fx1.store(next, addr: state_address, offset: STATE_CELL_COUNT)
+        return fx1.list1(count)
+    })
+    return slots[0]
+} cell_slot
+
+/// Counts one more holder of a cell.
+fn hold_cell(mut fx: Fx, record: clif::Value) {
+    let held = mut fx.load(clif::Type.Int32, addr: record, offset: CELL_HELD)
+    let more = mut fx.b.iadd_imm_s(held, y: 1)
+    mut fx.store(more, addr: record, offset: CELL_HELD)
+} hold_cell
+
+/// Counts one holder of a cell less: a cell nothing holds gives up its slot, listed as free by
+/// its index plus one in place of a parent unless its generation is the last, and its hold of
+/// its parent. The caller holds the lock.
+fn let_go(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
+    let state_address = mut lo.state(mut fx)
+    let cells = mut fx.load(PTR, addr: state_address, offset: STATE_CELLS)
+    discard mut fx.repeat(fx.list1(record).view(), body: fn(mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
+        expect state.len() > 0
+        let left = state[0]
+        let held = mut fx1.load(clif::Type.Int32, addr: left, offset: CELL_HELD)
+        let fewer = mut fx1.b.iadd_imm_s(held, y: -1)
+        mut fx1.store(fewer, addr: left, offset: CELL_HELD)
+        let ended = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: fewer, y: 0)
+        let parents = mut fx1.choose(ended, results: fx1.types1(PTR).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let parent = parent_record(mut fx2, cells, record: left)
+            let generation = mut fx2.load(clif::Type.Int32, addr: left, offset: CELL_GENERATION)
+            let usable = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: generation, y: -1)
+            mut fx2.if_true(usable, then: fn(mut fx3: Fx) {
+                let next = mut fx3.load(PTR, addr: state_address, offset: STATE_FREE_CELL)
+                let next_word = mut fx3.b.ireduce(clif::Type.Int32, x: next)
+                mut fx3.store(next_word, addr: left, offset: CELL_PARENT)
+                let offset = mut fx3.b.isub(left, y: cells)
+                let size = mut fx3.ptr(CELL_RECORD)
+                let index = mut fx3.b.udiv(offset, y: size)
+                let listed = mut fx3.b.iadd_imm_s(index, y: 1)
+                mut fx3.store(listed, addr: state_address, offset: STATE_FREE_CELL)
+            })
+            return fx2.list1(parent)
+        }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let none = mut fx2.ptr(0)
+            return fx2.list1(none)
+        })
+        let more = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: parents[0], y: 0)
+        return Pass(again: more, next: take parents)
+    })
+} let_go
+
+/// The record of a cell's parent, zero for a cell without one.
+fn parent_record(mut fx: Fx, cells: clif::Value, record: clif::Value) -> clif::Value {
+    let parent_word = mut fx.load(clif::Type.Int32, addr: record, offset: CELL_PARENT)
+    let parent = mut fx.b.uextend(PTR, x: parent_word)
+    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: parent, y: 0)
+    let index = mut fx.b.iadd_imm_s(parent, y: -1)
+    let offset = mut fx.b.imul_imm_s(index, y: i64.fit(CELL_RECORD))
+    let above = mut fx.b.iadd(cells, y: offset)
+    let zero = mut fx.ptr(0)
+    return mut fx.b.select(present, x: above, y: zero)
+} parent_record
+
+/// Closes a cell for its owner: its handles become stale, its charge zero, its pools leave their
+/// domains' lists, and the task waiting on its charge is woken. The caller holds the lock.
+fn close_cell(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
+    let closed = mut fx.int(clif::Type.Int32, value: 0)
+    mut fx.store(closed, addr: record, offset: CELL_OPEN)
+    let generation = mut fx.load(clif::Type.Int32, addr: record, offset: CELL_GENERATION)
+    let next = mut fx.b.iadd_imm_s(generation, y: 1)
+    mut fx.store(next, addr: record, offset: CELL_GENERATION)
+    let zero = mut fx.ptr(0)
+    mut fx.store(zero, addr: record, offset: CELL_CHARGE)
+    discard mut fx.repeat(mem::List[clif::Value].empty(fx.alloc).view(), body: fn(mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
+        let pool = mut fx1.load(PTR, addr: record, offset: CELL_POOLS)
+        let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
+        mut fx1.if_true(present, then: fn(mut fx2: Fx) {
+            unlist_pool(mut fx2, pool, record)
+        })
+        return Pass(again: present, next: mem::List[clif::Value].empty(fx1.alloc))
+    })
+    let record_arm = mut fx.load(PTR, addr: record, offset: CELL_ARM)
+    let armed = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record_arm, y: 0)
+    mut fx.if_true(armed, then: fn[mut lo](mut fx1: Fx) {
+        let waiter = mut fx1.load(PTR, addr: record_arm, offset: ARM_WAITER)
+        let waits = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: waiter, y: 0)
+        mut fx1.if_true(waits, then: fn[mut lo](mut fx2: Fx) {
+            mut fx2.store(zero, addr: record_arm, offset: ARM_WAITER)
+            discard mut lo.call_routine(mut fx2, routine: Routine.Wake, args: fx2.list1(waiter).view())
+        })
+    })
+    let_go(mut lo, mut fx, record)
+} close_cell
+
+/// The offsets of the words linking the records of a doubly linked list.
+struct Links derives Copy {
+    next: u64
+    previous: u64
+} Links
+
+/// The links of the lists of a domain's chunks, a domain's pools and a cell's pools.
+const CHUNK_LINKS: Links = Links(next: CHUNK_NEXT, previous: CHUNK_PREVIOUS)
+
+const POOL_LINKS: Links = Links(next: MEMORY_POOL_NEXT, previous: MEMORY_POOL_PREVIOUS)
+
+const CELL_POOL_LINKS: Links = Links(next: MEMORY_POOL_CELL_NEXT, previous: MEMORY_POOL_CELL_PREVIOUS)
+
+/// Puts a record first in the list whose head is at `head_at`. The head is stored atomically, so
+/// that a walk without a lock finds the record written whole.
+fn link_first(mut fx: Fx, record: clif::Value, head_at: clif::Value, links: Links) {
+    let head = mut fx.load(PTR, addr: head_at, offset: 0)
+    mut fx.store(head, addr: record, offset: links.next)
+    let zero = mut fx.ptr(0)
+    mut fx.store(zero, addr: record, offset: links.previous)
+    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: head, y: 0)
+    mut fx.if_true(present, then: fn(mut fx1: Fx) {
+        mut fx1.store(record, addr: head, offset: links.previous)
+    })
+    mut fx.atomic_store(record, addr: head_at)
+} link_first
+
+/// Takes a record out of a list `link_first` put it in.
+fn take_out(mut fx: Fx, record: clif::Value, head_at: clif::Value, links: Links) {
+    let after = mut fx.load(PTR, addr: record, offset: links.next)
+    let before = mut fx.load(PTR, addr: record, offset: links.previous)
+    let inner = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: before, y: 0)
+    let linked = mut fx.offset(before, offset: links.next)
+    let from = mut fx.b.select(inner, x: linked, y: head_at)
+    mut fx.store(after, addr: from, offset: 0)
+    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: after, y: 0)
+    mut fx.if_true(present, then: fn(mut fx1: Fx) {
+        mut fx1.store(before, addr: after, offset: links.previous)
+    })
+} take_out
+
+/// Takes a pool out of the lists of its domain and of its cell, given the cell's record.
+fn unlist_pool(mut fx: Fx, pool: clif::Value, record: clif::Value) {
+    let domain = mut fx.load(PTR, addr: pool, offset: MEMORY_POOL_DOMAIN)
+    let owned_at = mut fx.offset(domain, offset: DOMAIN_POOLS)
+    take_out(mut fx, record: pool, head_at: owned_at, links: POOL_LINKS)
+    let named_at = mut fx.offset(record, offset: CELL_POOLS)
+    take_out(mut fx, record: pool, head_at: named_at, links: CELL_POOL_LINKS)
+    let zero = mut fx.ptr(0)
+    mut fx.store(zero, addr: pool, offset: MEMORY_POOL_DOMAIN)
+} unlist_pool
 
 /// Adds a root cell whose supply is the `count` chunks from `head` and whose limit is their
 /// size; gives its handle. The caller holds the lock.
@@ -380,8 +580,8 @@ fn region_supply(mut fx: Fx, record: clif::Value) -> ChunkSupply {
     return ChunkSupply(base: base, count: count, map: map)
 } region_supply
 
-/// Draws `count` chunks through a cell: charges every cell of its chain and maps them, or gives
-/// zero when a cell of the chain is closed or would pass its limit, or the supply runs out.
+/// Draws `count` chunks through a cell as one run holding it: charges every cell of its chain
+/// and maps them, or gives zero when a cell of the chain is closed or would pass its limit, or the supply runs out.
 fn memory_draw(mut lo: Lowering, mut fx: Fx, handle: clif::Value, count: clif::Value) -> clif::Value {
     let head = live_cell(mut lo, mut fx, handle)
     let bytes = mut fx.b.imul_imm_s(count, y: i64.fit(MEMORY_CHUNK))
@@ -415,6 +615,7 @@ fn memory_draw(mut lo: Lowering, mut fx: Fx, handle: clif::Value, count: clif::V
             let charged = mut fx2.b.iadd(charge, y: bytes)
             set_charge(mut fx2, state_address, record, charge: charged)
         })
+        hold_cell(mut fx1, record: head)
     })
     return mapped
 } memory_draw
@@ -440,14 +641,7 @@ fn chain_fits(mut lo: Lowering, mut fx: Fx, head: clif::Value, bytes: clif::Valu
             let open_within = mut fx2.b.band(open, y: within)
             let ok = mut fx2.b.band(open_within, y: below)
             let still_fits = mut fx2.b.band(fits, y: ok)
-            let parent_word = mut fx2.load(clif::Type.Int32, addr: record, offset: CELL_PARENT)
-            let parent = mut fx2.b.uextend(PTR, x: parent_word)
-            let has_parent = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: parent, y: 0)
-            let index = mut fx2.b.iadd_imm_s(parent, y: -1)
-            let offset = mut fx2.b.imul_imm_s(index, y: i64.fit(CELL_RECORD))
-            let parent_record = mut fx2.b.iadd(cells, y: offset)
-            let zero = mut fx2.ptr(0)
-            let next = mut fx2.b.select(has_parent, x: parent_record, y: zero)
+            let next = parent_record(mut fx2, cells, record)
             return fx2.list2(next, b: still_fits)
         }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
             let zero = mut fx2.ptr(0)
@@ -470,14 +664,7 @@ fn walk_chain(mut lo: Lowering, mut fx: Fx, head: clif::Value, visit: fn(mut fx:
         let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
         let next = mut fx1.choose(present, results: fx1.types1(PTR).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
             visit(mut fx2, state_address, record)
-            let parent_word = mut fx2.load(clif::Type.Int32, addr: record, offset: CELL_PARENT)
-            let parent = mut fx2.b.uextend(PTR, x: parent_word)
-            let has_parent = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: parent, y: 0)
-            let index = mut fx2.b.iadd_imm_s(parent, y: -1)
-            let offset = mut fx2.b.imul_imm_s(index, y: i64.fit(CELL_RECORD))
-            let parent_record = mut fx2.b.iadd(cells, y: offset)
-            let zero = mut fx2.ptr(0)
-            let following = mut fx2.b.select(has_parent, x: parent_record, y: zero)
+            let following = parent_record(mut fx2, cells, record)
             return fx2.list1(following)
         }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
             let zero = mut fx2.ptr(0)
@@ -603,12 +790,26 @@ fn allocate(mut lo: Lowering, mut fx: Fx, handle: clif::Value, size: clif::Value
         let drawn = allocate_large(mut lo1, fx: mut fx1, handle, size, domain)
         return fx1.list1(drawn)
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let pool = domain_pool(mut lo1, fx: mut fx1, domain, handle)
-        let carved = memory_carve(mut lo1, fx: mut fx1, pool, handle, size, align, domain, draw: Draw.Held)
+        let carved = carve_held(mut lo1, fx: mut fx1, handle, size, align, domain)
         return fx1.list1(carved)
     })
     return allocated[0]
 } allocate
+
+/// A small allocation carved in a domain for a cell, from the domain's pool for it; zero on
+/// exhaustion. The caller holds the lock.
+fn carve_held(mut lo: Lowering, mut fx: Fx, handle: clif::Value, size: clif::Value, align: clif::Value, domain: clif::Value) -> clif::Value {
+    let pool = domain_pool(mut lo, mut fx, domain, handle)
+    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
+    let carved = mut fx.choose_in(mut lo, condition: present, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let address = memory_carve(mut lo1, fx: mut fx1, pool, handle, size, align, domain, draw: Draw.Held)
+        return fx1.list1(address)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let exhausted = mut fx1.ptr(0)
+        return fx1.list1(exhausted)
+    })
+    return carved[0]
+} carve_held
 
 /// An allocation larger than a chunk: a run of chunks of its own drawn through a cell for a
 /// domain; zero on exhaustion. The caller holds the lock.
@@ -646,13 +847,8 @@ fn new_chunk(mut lo: Lowering, mut fx: Fx, handle: clif::Value, count: clif::Val
         mut fx1.store(domain, addr: record, offset: CHUNK_DOMAIN)
         mut fx1.store(count, addr: record, offset: CHUNK_COUNT)
         mut fx1.store(base, addr: record, offset: CHUNK_BASE)
-        let head = mut fx1.load(PTR, addr: domain, offset: DOMAIN_CHUNKS)
-        mut fx1.store(head, addr: record, offset: CHUNK_NEXT)
-        let has_head = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: head, y: 0)
-        mut fx1.if_true(has_head, then: fn(mut fx2: Fx) {
-            mut fx2.store(record, addr: head, offset: CHUNK_PREVIOUS)
-        })
-        mut fx1.store(record, addr: domain, offset: DOMAIN_CHUNKS)
+        let chunks = mut fx1.offset(domain, offset: DOMAIN_CHUNKS)
+        link_first(mut fx1, record, head_at: chunks, links: CHUNK_LINKS)
         let leaf = map_leaf(mut lo, fx: mut fx1, base)
         mut fx1.store(record, addr: leaf, offset: 0)
         return fx1.list1(record)
@@ -885,47 +1081,92 @@ fn carve_fresh(mut lo: Lowering, mut fx: Fx, pool: clif::Value, handle: clif::Va
     return carved[0]
 } carve_fresh
 
-/// Draws a chunk for a pool to carve, with its marks, making it the pool's chunk; zero on
-/// exhaustion. The caller holds the lock.
+/// Draws a chunk for a pool to carve, making it the pool's chunk; zero on exhaustion. The caller
+/// holds the lock.
 fn pool_chunk(mut lo: Lowering, mut fx: Fx, pool: clif::Value, handle: clif::Value, domain: clif::Value) -> clif::Value {
     let one = mut fx.ptr(1)
     let drawn_record = new_chunk(mut lo, mut fx, handle, count: one, domain)
     let drawn = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: drawn_record, y: 0)
     mut fx.if_true(drawn, then: fn[mut lo](mut fx1: Fx) {
-        let marks_size = mut fx1.ptr(GRANULES)
-        let marks = mut lo.record_alloc(mut fx1, size: marks_size)
-        let missing = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: marks, y: 0)
-        mut fx1.if_true(missing, then: fn[mut lo](mut fx2: Fx) {
-            raise_kind(mut lo, fx: mut fx2, kind: "trap.exhausted")
-        })
-        mut fx1.store(marks, addr: drawn_record, offset: CHUNK_MARKS)
-        mut fx1.store(pool, addr: drawn_record, offset: CHUNK_POOL)
-        mut fx1.store(drawn_record, addr: pool, offset: MEMORY_POOL_CHUNK)
+        join_pool(mut lo, fx: mut fx1, record: drawn_record, pool)
     })
     return drawn_record
 } pool_chunk
 
-/// The pool of a domain for a cell handle, added when missing.
+/// Makes a chunk just drawn, with its marks, the one a pool carves.
+fn join_pool(mut lo: Lowering, mut fx: Fx, record: clif::Value, pool: clif::Value) {
+    let marks_size = mut fx.ptr(GRANULES)
+    let marks = mut lo.record_alloc(mut fx, size: marks_size)
+    let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: marks, y: 0)
+    mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
+        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
+    })
+    mut fx.store(marks, addr: record, offset: CHUNK_MARKS)
+    mut fx.store(pool, addr: record, offset: CHUNK_POOL)
+    mut fx.store(record, addr: pool, offset: MEMORY_POOL_CHUNK)
+    let count = mut fx.load(PTR, addr: pool, offset: MEMORY_POOL_COUNT)
+    let more = mut fx.b.iadd_imm_s(count, y: 1)
+    mut fx.store(more, addr: pool, offset: MEMORY_POOL_COUNT)
+} join_pool
+
+/// The pool of a domain for a cell handle, added with a first chunk when missing; zero when that
+/// chunk cannot be drawn. The caller holds the lock.
 fn domain_pool(mut lo: Lowering, mut fx: Fx, domain: clif::Value, handle: clif::Value) -> clif::Value {
     let found = pool_search(mut fx, domain, handle)
     let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: found, y: 0)
-    let pools = mut fx.choose(missing, results: fx.types1(PTR).view(), then: fn[mut lo](mut fx1: Fx) -> mem::List[clif::Value] {
-        let size = mut fx1.ptr(lo.pool_size())
-        let pool = mut lo.record_alloc(mut fx1, size)
-        let failed = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: pool, y: 0)
-        mut fx1.if_true(failed, then: fn[mut lo](mut fx2: Fx) {
-            raise_kind(mut lo, fx: mut fx2, kind: "trap.exhausted")
-        })
-        mut fx1.store(handle, addr: pool, offset: MEMORY_POOL_CELL)
-        let first_pool = mut fx1.load(PTR, addr: domain, offset: DOMAIN_POOLS)
-        mut fx1.store(first_pool, addr: pool, offset: MEMORY_POOL_NEXT)
-        mut fx1.store(pool, addr: domain, offset: DOMAIN_POOLS)
-        return fx1.list1(pool)
-    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+    let pools = mut fx.choose_in(mut lo, condition: missing, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let added = add_pool(mut lo1, fx: mut fx1, domain, handle)
+        return fx1.list1(added)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         return fx1.list1(found)
     })
     return pools[0]
 } domain_pool
+
+/// Adds a pool to a domain for a cell handle with a first chunk, zero when none can be drawn.
+fn add_pool(mut lo: Lowering, mut fx: Fx, domain: clif::Value, handle: clif::Value) -> clif::Value {
+    let one = mut fx.ptr(1)
+    let record = new_chunk(mut lo, mut fx, handle, count: one, domain)
+    let drawn = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
+    let added = mut fx.choose_in(mut lo, condition: drawn, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let pool = pool_record(mut lo1, fx: mut fx1)
+        join_pool(mut lo1, fx: mut fx1, record, pool)
+        mut fx1.store(handle, addr: pool, offset: MEMORY_POOL_CELL)
+        mut fx1.store(domain, addr: pool, offset: MEMORY_POOL_DOMAIN)
+        let cell = memory_cell_record(mut lo1, fx: mut fx1, handle)
+        let named_at = mut fx1.offset(cell, offset: CELL_POOLS)
+        link_first(mut fx1, record: pool, head_at: named_at, links: CELL_POOL_LINKS)
+        let owned_at = mut fx1.offset(domain, offset: DOMAIN_POOLS)
+        link_first(mut fx1, record: pool, head_at: owned_at, links: POOL_LINKS)
+        return fx1.list1(pool)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let exhausted = mut fx1.ptr(0)
+        return fx1.list1(exhausted)
+    })
+    return added[0]
+} add_pool
+
+/// The record of a pool that holds nothing: that of an ended pool when one is kept, else a new
+/// one.
+fn pool_record(mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    let state_address = mut lo.state(mut fx)
+    let kept = mut fx.load(PTR, addr: state_address, offset: STATE_FREE_POOLS)
+    let reuse = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: kept, y: 0)
+    let records = mut fx.choose_in(mut lo, condition: reuse, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let next = mut fx1.load(PTR, addr: kept, offset: MEMORY_POOL_NEXT)
+        mut fx1.store(next, addr: state_address, offset: STATE_FREE_POOLS)
+        return fx1.list1(kept)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let size = mut fx1.ptr(lo1.pool_size())
+        let made = mut lo1.record_alloc(mut fx1, size)
+        let failed = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: made, y: 0)
+        mut fx1.if_true(failed, then: fn[mut lo1](mut fx2: Fx) {
+            raise_kind(mut lo1, fx: mut fx2, kind: "trap.exhausted")
+        })
+        return fx1.list1(made)
+    })
+    return records[0]
+} pool_record
 
 /// The bytes of a pool's record: its free lists, and on `x86_64-linux` its lock word after them.
 fn Lowering.pool_size(self) -> u64 {
@@ -1018,9 +1259,10 @@ fn pool_freed(mut fx: Fx, pool: clif::Value, record: clif::Value, address: clif:
 } pool_freed
 
 /// Returns a run of chunks by its record: takes it out of its domain, uncharges its chain,
-/// returns it to its chain's supply and drops its record. The caller holds the lock.
+/// returns it to its chain's supply, lets its cell go and drops its record. The caller holds the
+/// lock.
 fn return_chunk(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
-    detach(mut fx, record)
+    detach(mut lo, mut fx, record)
     let handle = mut fx.load(PTR, addr: record, offset: CHUNK_CELL)
     let cell = memory_cell_record(mut lo, mut fx, handle)
     let count = mut fx.load(PTR, addr: record, offset: CHUNK_COUNT)
@@ -1046,6 +1288,7 @@ fn return_chunk(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
         give_chunks(mut fx1, supply, base, count)
         return mem::List[clif::Value].empty(fx1.alloc)
     })
+    let_go(mut lo, mut fx, record: cell)
     mut lo.record_free(mut fx, address: record)
 } return_chunk
 
@@ -1098,26 +1341,14 @@ fn give_platform_chunks(mut lo: Lowering, mut fx: Fx, base: clif::Value, count: 
 } give_platform_chunks
 
 /// Takes a run of chunks out of its domain's list and out of the pool carving it, with its freed
-/// allocations out of the pool's free lists.
-fn detach(mut fx: Fx, record: clif::Value) {
+/// allocations out of the pool's free lists; the pool ends with its last chunk.
+fn detach(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
     let domain = mut fx.load(PTR, addr: record, offset: CHUNK_DOMAIN)
-    let next = mut fx.load(PTR, addr: record, offset: CHUNK_NEXT)
-    let previous = mut fx.load(PTR, addr: record, offset: CHUNK_PREVIOUS)
-    let has_previous = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: previous, y: 0)
-    discard mut fx.choose(has_previous, results: mem::List[clif::Type].empty(fx.alloc).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
-        mut fx1.store(next, addr: previous, offset: CHUNK_NEXT)
-        return mem::List[clif::Value].empty(fx1.alloc)
-    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
-        mut fx1.store(next, addr: domain, offset: DOMAIN_CHUNKS)
-        return mem::List[clif::Value].empty(fx1.alloc)
-    })
-    let has_next = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: next, y: 0)
-    mut fx.if_true(has_next, then: fn(mut fx1: Fx) {
-        mut fx1.store(previous, addr: next, offset: CHUNK_PREVIOUS)
-    })
+    let chunks = mut fx.offset(domain, offset: DOMAIN_CHUNKS)
+    take_out(mut fx, record, head_at: chunks, links: CHUNK_LINKS)
     let pool = mut fx.load(PTR, addr: record, offset: CHUNK_POOL)
     let pooled = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
-    mut fx.if_true(pooled, then: fn(mut fx1: Fx) {
+    mut fx.if_true(pooled, then: fn[mut lo](mut fx1: Fx) {
         let held = mut fx1.load(PTR, addr: pool, offset: MEMORY_POOL_CHUNK)
         let same = mut fx1.b.icmp(clif::IntCC.Equal, x: held, y: record)
         mut fx1.if_true(same, then: fn(mut fx2: Fx) {
@@ -1143,8 +1374,31 @@ fn detach(mut fx: Fx, record: clif::Value) {
             })
         })
         mut fx1.store(zero, addr: record, offset: CHUNK_POOL)
+        let chunks_held = mut fx1.load(PTR, addr: pool, offset: MEMORY_POOL_COUNT)
+        let fewer = mut fx1.b.iadd_imm_s(chunks_held, y: -1)
+        mut fx1.store(fewer, addr: pool, offset: MEMORY_POOL_COUNT)
+        let empty = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: fewer, y: 0)
+        mut fx1.if_true(empty, then: fn[mut lo](mut fx2: Fx) {
+            end_pool(mut lo, fx: mut fx2, pool)
+        })
     })
 } detach
+
+/// Ends a pool without chunks, taking it out of its lists while its cell is open, and keeps its
+/// record for the next pool. The caller holds the lock.
+fn end_pool(mut lo: Lowering, mut fx: Fx, pool: clif::Value) {
+    let domain = mut fx.load(PTR, addr: pool, offset: MEMORY_POOL_DOMAIN)
+    let listed = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: domain, y: 0)
+    mut fx.if_true(listed, then: fn[mut lo](mut fx1: Fx) {
+        let handle = mut fx1.load(PTR, addr: pool, offset: MEMORY_POOL_CELL)
+        let cell = memory_cell_record(mut lo, fx: mut fx1, handle)
+        unlist_pool(mut fx1, pool, record: cell)
+    })
+    let state_address = mut lo.state(mut fx)
+    let free = mut fx.load(PTR, addr: state_address, offset: STATE_FREE_POOLS)
+    mut fx.store(free, addr: pool, offset: MEMORY_POOL_NEXT)
+    mut fx.store(pool, addr: state_address, offset: STATE_FREE_POOLS)
+} end_pool
 
 /// Takes a freed allocation out of its pool's free list of a size class.
 fn unlink(mut fx: Fx, pool: clif::Value, index: clif::Value, block: clif::Value) {
@@ -1246,14 +1500,12 @@ fn copy_out(mut lo: Lowering, mut fx: Fx, record: clif::Value, address: clif::Va
             let bytes = class_bytes(mut fx2, index)
             let cells = copy_cells(mut lo2, fx: mut fx2, record, to)
             let align = mut fx2.ptr(GRANULE)
-            let first_pool = domain_pool(mut lo2, fx: mut fx2, domain: to, handle: cells.preferred)
-            let copy = memory_carve(mut lo2, fx: mut fx2, pool: first_pool, handle: cells.preferred, size: bytes, align, domain: to, draw: Draw.Held)
+            let copy = carve_held(mut lo2, fx: mut fx2, handle: cells.preferred, size: bytes, align, domain: to)
             let missing = mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: copy, y: 0)
             let other = mut fx2.b.icmp(clif::IntCC.NotEqual, x: cells.preferred, y: cells.own)
             let retry = mut fx2.b.band(missing, y: other)
             let copies = mut fx2.choose_in(mut lo2, condition: retry, results: fx2.types1(PTR).view(), then: fn(mut lo3: Lowering, mut fx3: Fx) -> mem::List[clif::Value] {
-                let old_pool = domain_pool(mut lo3, fx: mut fx3, domain: to, handle: cells.own)
-                let again = memory_carve(mut lo3, fx: mut fx3, pool: old_pool, handle: cells.own, size: bytes, align, domain: to, draw: Draw.Held)
+                let again = carve_held(mut lo3, fx: mut fx3, handle: cells.own, size: bytes, align, domain: to)
                 return fx3.list1(again)
             }, otherwise: fn(mut lo3: Lowering, mut fx3: Fx) -> mem::List[clif::Value] {
                 return fx3.list1(copy)
@@ -1307,11 +1559,8 @@ struct CopyCells derives Copy {
 fn copy_cells(mut lo: Lowering, mut fx: Fx, record: clif::Value, to: clif::Value) -> CopyCells {
     let old = mut fx.load(PTR, addr: record, offset: CHUNK_CELL)
     let new = mut fx.load(PTR, addr: to, offset: DOMAIN_CELL)
-    let from = memory_cell_record(mut lo, mut fx, handle: old)
-    let into = memory_cell_record(mut lo, mut fx, handle: new)
-    let supply = mut fx.load(PTR, addr: from, offset: CELL_SUPPLY)
-    let wanted = mut fx.load(PTR, addr: into, offset: CELL_SUPPLY)
-    let joins = mut fx.b.icmp(clif::IntCC.Equal, x: supply, y: wanted)
+    let into = joining(mut lo, mut fx, old, new)
+    let joins = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: into, y: 0)
     let preferred = mut fx.b.select(joins, x: new, y: old)
     return CopyCells(preferred: preferred, own: old)
 } copy_cells
@@ -1337,35 +1586,26 @@ fn class_bytes(mut fx: Fx, index: clif::Value) -> clif::Value {
 
 /// Passes a run of chunks to a domain, out of its pool, charged as `recharge` charges it.
 fn pass_run(mut lo: Lowering, mut fx: Fx, record: clif::Value, to: clif::Value) {
-    detach(mut fx, record)
+    detach(mut lo, mut fx, record)
     mut fx.store(to, addr: record, offset: CHUNK_DOMAIN)
-    let zero = mut fx.ptr(0)
-    mut fx.store(zero, addr: record, offset: CHUNK_PREVIOUS)
-    let head = mut fx.load(PTR, addr: to, offset: DOMAIN_CHUNKS)
-    mut fx.store(head, addr: record, offset: CHUNK_NEXT)
-    let has_head = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: head, y: 0)
-    mut fx.if_true(has_head, then: fn(mut fx1: Fx) {
-        mut fx1.store(record, addr: head, offset: CHUNK_PREVIOUS)
-    })
-    mut fx.store(record, addr: to, offset: DOMAIN_CHUNKS)
+    let chunks = mut fx.offset(to, offset: DOMAIN_CHUNKS)
+    link_first(mut fx, record, head_at: chunks, links: CHUNK_LINKS)
     recharge(mut lo, mut fx, record, to)
 } pass_run
 
 /// Charges a run of chunks passed to a domain to the domain's cell instead of the cell it is
-/// charged to, when the chains of both draw from one supply and, once its bytes leave the old
+/// charged to, when that cell is open, the chains of both draw from one supply and, once its bytes leave the old
 /// chain, every cell of the new one is open and has room for them; otherwise they return to the
 /// old chain.
 fn recharge(mut lo: Lowering, mut fx: Fx, record: clif::Value, to: clif::Value) {
     let old = mut fx.load(PTR, addr: record, offset: CHUNK_CELL)
     let new = mut fx.load(PTR, addr: to, offset: DOMAIN_CELL)
-    let from = memory_cell_record(mut lo, mut fx, handle: old)
-    let into = memory_cell_record(mut lo, mut fx, handle: new)
-    let supply = mut fx.load(PTR, addr: from, offset: CELL_SUPPLY)
-    let wanted = mut fx.load(PTR, addr: into, offset: CELL_SUPPLY)
-    let shared = mut fx.b.icmp(clif::IntCC.Equal, x: supply, y: wanted)
+    let into = joining(mut lo, mut fx, old, new)
+    let joins = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: into, y: 0)
     let differ = mut fx.b.icmp(clif::IntCC.NotEqual, x: old, y: new)
-    let moves = mut fx.b.band(shared, y: differ)
+    let moves = mut fx.b.band(joins, y: differ)
     mut fx.if_true(moves, then: fn[mut lo](mut fx1: Fx) {
+        let from = memory_cell_record(mut lo, fx: mut fx1, handle: old)
         let count = mut fx1.load(PTR, addr: record, offset: CHUNK_COUNT)
         let bytes = mut fx1.b.imul_imm_s(count, y: i64.fit(MEMORY_CHUNK))
         uncharge(mut lo, fx: mut fx1, head: from, bytes)
@@ -1373,12 +1613,35 @@ fn recharge(mut lo: Lowering, mut fx: Fx, record: clif::Value, to: clif::Value) 
         let fits = chain_fits(mut lo, fx: mut fx1, head: into, bytes, start: open)
         let chain = mut fx1.b.select(fits, x: into, y: from)
         charge_chain(mut lo, fx: mut fx1, head: chain, bytes)
-        let handle = mut fx1.b.select(fits, x: new, y: old)
-        mut fx1.store(handle, addr: record, offset: CHUNK_CELL)
+        mut fx1.if_true(fits, then: fn[mut lo](mut fx2: Fx) {
+            mut fx2.store(new, addr: record, offset: CHUNK_CELL)
+            hold_cell(mut fx2, record: into)
+            let_go(mut lo, fx: mut fx2, record: from)
+        })
     })
 } recharge
 
-/// Frees every run of chunks a domain owns, and its pools.
+/// The record of the cell `new` names when a run of chunks charged to the cell `old` names can be
+/// charged to it: when it is not closed and draws from the same supply; zero otherwise.
+fn joining(mut lo: Lowering, mut fx: Fx, old: clif::Value, new: clif::Value) -> clif::Value {
+    let from = memory_cell_record(mut lo, mut fx, handle: old)
+    let into = live_cell(mut lo, mut fx, handle: new)
+    let live = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: into, y: 0)
+    let joined = mut fx.choose(live, results: fx.types1(PTR).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let supply = mut fx1.load(PTR, addr: from, offset: CELL_SUPPLY)
+        let wanted = mut fx1.load(PTR, addr: into, offset: CELL_SUPPLY)
+        let shared = mut fx1.b.icmp(clif::IntCC.Equal, x: supply, y: wanted)
+        let zero = mut fx1.ptr(0)
+        let record = mut fx1.b.select(shared, x: into, y: zero)
+        return fx1.list1(record)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
+    })
+    return joined[0]
+} joining
+
+/// Frees every run of chunks a domain owns, with which its pools end.
 fn free_chunks(mut lo: Lowering, mut fx: Fx, domain: clif::Value) {
     let state_address = mut lo.state(mut fx)
     let lock = mut fx.offset(state_address, offset: STATE_LOCK)
@@ -1390,21 +1653,6 @@ fn free_chunks(mut lo: Lowering, mut fx: Fx, domain: clif::Value) {
             return_chunk(mut lo, fx: mut fx2, record: head)
         })
         return Pass(again: present, next: mem::List[clif::Value].empty(fx1.alloc))
-    })
-    let pools = mut fx.load(PTR, addr: domain, offset: DOMAIN_POOLS)
-    discard mut fx.repeat(fx.list1(pools).view(), body: fn[mut lo](mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
-        expect state.len() > 0
-        let pool = state[0]
-        let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
-        let next = mut fx1.choose_in(mut lo, condition: present, results: fx1.types1(PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            let following = mut fx2.load(PTR, addr: pool, offset: MEMORY_POOL_NEXT)
-            mut lo2.record_free(mut fx2, address: pool)
-            return fx2.list1(following)
-        }, otherwise: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            let zero = mut fx2.ptr(0)
-            return fx2.list1(zero)
-        })
-        return Pass(again: present, next: take next)
     })
     discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
     wake_left(mut lo, mut fx)

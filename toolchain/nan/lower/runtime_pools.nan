@@ -109,29 +109,60 @@ fn allocations_lock(mut lo: Lowering, mut fx: Fx) -> clif::Value {
 } allocations_lock
 
 /// `Alloc` and `AllocIn` on `x86_64-linux`: an allocation larger than a chunk through
-/// `AllocLarge`, a smaller one under its pool's lock, the pool found without a lock and added
-/// through `PoolAdd`.
+/// `AllocLarge`, a smaller one under its pool's lock, the pool found without a lock, or added with
+/// its first chunk through `PoolAdd`. As a pool ends with its last chunk or leaves its domain when
+/// its cell closes, and its record then serves another, the pool found is checked under its lock
+/// and searched again when it is no longer the domain's for the cell.
 fn pools_alloc(mut lo: Lowering, mut fx: Fx, handle: clif::Value, size: clif::Value, align: clif::Value, domain: clif::Value) -> clif::Value {
     let large = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: size, y: i64.fit(MEMORY_CHUNK))
     let allocated = mut fx.choose_in(mut lo, condition: large, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         return mut lo1.call_routine(mut fx1, routine: Routine.AllocLarge, args: fx1.list3(handle, b: size, c: domain).view())
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let found = pool_search(mut fx1, domain, handle)
-        let missing = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: found, y: 0)
-        let pools = mut fx1.choose_in(mut lo1, condition: missing, results: fx1.types1(PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            return mut lo2.call_routine(mut fx2, routine: Routine.PoolAdd, args: fx2.list2(domain, b: handle).view())
-        }, otherwise: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            return fx2.list1(found)
+        let none = mut fx1.ptr(0)
+        return mut fx1.repeat(fx1.list1(none).view(), body: fn[mut lo1](mut fx2: Fx, state: Slice[clif::Value]) -> Pass {
+            return pools_pass(mut lo1, fx: mut fx2, handle, size, align, domain)
         })
-        let pool = pools[0]
-        let pool_lock = mut fx1.offset(pool, offset: MEMORY_POOL_LOCK)
-        locks_acquire(mut lo1, fx: mut fx1, lock: pool_lock)
-        let carved = memory_carve(mut lo1, fx: mut fx1, pool, handle, size, align, domain, draw: Draw.Called)
-        locks_release(mut lo1, fx: mut fx1, lock: pool_lock)
-        return fx1.list1(carved)
     })
     return allocated[0]
 } pools_alloc
+
+/// One pass of a small allocation: carves it when the pool found or added is still the domain's
+/// for the cell under its lock, and searches again otherwise; zero on exhaustion.
+fn pools_pass(mut lo: Lowering, mut fx: Fx, handle: clif::Value, size: clif::Value, align: clif::Value, domain: clif::Value) -> Pass {
+    let found = pool_search(mut fx, domain, handle)
+    let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: found, y: 0)
+    let pools = mut fx.choose_in(mut lo, condition: missing, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return mut lo1.call_routine(mut fx1, routine: Routine.PoolAdd, args: fx1.list2(domain, b: handle).view())
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return fx1.list1(found)
+    })
+    let pool = pools[0]
+    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
+    let outcome = mut fx.choose_in(mut lo, condition: present, results: fx.types2(PTR, b: clif::Type.Int8).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let pool_lock = mut fx1.offset(pool, offset: MEMORY_POOL_LOCK)
+        locks_acquire(mut lo1, fx: mut fx1, lock: pool_lock)
+        let owner = mut fx1.load(PTR, addr: pool, offset: MEMORY_POOL_DOMAIN)
+        let cell = mut fx1.load(PTR, addr: pool, offset: MEMORY_POOL_CELL)
+        let owned = mut fx1.b.icmp(clif::IntCC.Equal, x: owner, y: domain)
+        let named = mut fx1.b.icmp(clif::IntCC.Equal, x: cell, y: handle)
+        let same = mut fx1.b.band(owned, y: named)
+        let carved = mut fx1.choose_in(mut lo1, condition: same, results: fx1.types1(PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
+            let address = memory_carve(mut lo2, fx: mut fx2, pool, handle, size, align, domain, draw: Draw.Called)
+            return fx2.list1(address)
+        }, otherwise: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
+            let none = mut fx2.ptr(0)
+            return fx2.list1(none)
+        })
+        locks_release(mut lo1, fx: mut fx1, lock: pool_lock)
+        let changed = mut fx1.b.bxor_imm_s(same, y: 1)
+        return fx1.list2(carved[0], b: changed)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let exhausted = mut fx1.ptr(0)
+        let settled = mut fx1.int(clif::Type.Int8, value: 0)
+        return fx1.list2(exhausted, b: settled)
+    })
+    return Pass(again: outcome[1], next: fx.list1(outcome[0]))
+} pools_pass
 
 /// `Free` on `x86_64-linux`: under the lock of the pool carving the allocation's run of chunks,
 /// read without a lock and again under it, or through `FreeUnpooled` for a run no pool carves.

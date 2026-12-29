@@ -879,6 +879,42 @@ test band_follows_draws_and_returns_through_a_child for Watch.band {
     expect before == 0 and drawn == 1 and higher == 2 and returned == 0
 } band_follows_draws_and_returns_through_a_child
 
+test band_of_a_closed_cell_ignores_later_cells for Watch.band {
+    let world = testing::world()
+    let budget = world.alloc.split(1_048_576)
+    let drawn = Bytes.zeroed(100_000, alloc: budget.alloc())
+    let watch = budget.watch(chunk_levels().view(), alloc: world.alloc)
+    let before = watch.band()
+    take budget.close()
+    discard drawn
+    let later = world.alloc.split(1_048_576)
+    let held = Bytes.zeroed(100_000, alloc: later.alloc())
+    let after = watch.band()
+    take watch.close()
+    discard held.len()
+    take later.close()
+    expect before == 1 and after == 0
+} band_of_a_closed_cell_ignores_later_cells
+
+test changed_wakes_when_the_cell_closes for Watch.changed {
+    let world = testing::world()
+    var woken: usize = 2
+    let ran = attempt await task::scope(world.exec, body: fn[mut woken](s: task::Scope) fails task::Cancelled uses wait {
+        let budget = world.alloc.split(1_048_576)
+        let drawn = Bytes.zeroed(100_000, alloc: budget.alloc())
+        let watch = budget.watch(chunk_levels().view(), alloc: world.alloc)
+        let waiting = s.spawn(fn[take watch]() -> usize fails task::Cancelled uses wait {
+            defer take watch.close()
+            return try await watch.changed(seen: 1)
+        })
+        discard attempt await world.clock.sleep(1)
+        take budget.close()
+        woken = try await take waiting.join()
+        discard drawn.len()
+    })
+    expect ran.is_ok() and woken == 0
+} changed_wakes_when_the_cell_closes
+
 test changed_wakes_when_a_draw_leaves_the_band for Watch.changed {
     let world = testing::world()
     let budget = world.alloc.split(1_048_576)
@@ -965,6 +1001,60 @@ test close_ends_draws for Budget.close {
     let pushed = attempt mut bytes.try_push(1)
     expect pushed.is_err()
 } close_ends_draws
+
+/// Splits and closes `count` budgets one after another, drawing through every sixteenth.
+fn churn(alloc: Alloc, count: u32) {
+    for index in 0..<count {
+        let budget = alloc.split(65_536)
+        if index % 16 == 0 {
+            discard Bytes.zeroed(16, alloc: budget.alloc())
+        }
+        take budget.close()
+    }
+} churn
+
+test closed_cells_leave_room_for_others for Budget.close {
+    let alloc = testing::world().alloc
+    churn(alloc, count: 65_536)
+    let budget = alloc.split(65_536)
+    let kept = Bytes.zeroed(16, alloc: budget.alloc())
+    let charge = budget.charged()
+    take budget.close()
+    expect kept.len() == 16 and charge == 65_536
+} closed_cells_leave_room_for_others
+
+test stale_allocators_never_name_later_cells for Budget.close {
+    let alloc = testing::world().alloc
+    let closed = alloc.split(1_048_576)
+    let stale = closed.alloc()
+    take closed.close()
+    let later = alloc.split(1_048_576)
+    let child = stale.split(65_536)
+    var direct = Bytes.empty(stale)
+    var below = Bytes.empty(child.alloc())
+    let pushed = attempt mut direct.try_push(1)
+    let split_push = attempt mut below.try_push(1)
+    let charge = later.charged()
+    take child.close()
+    take later.close()
+    expect pushed.is_err() and split_push.is_err() and charge == 0
+} stale_allocators_never_name_later_cells
+
+test memory_keeps_the_chain_of_closed_cells for Budget.close {
+    let alloc = testing::world().alloc
+    let outer = alloc.split(1_048_576)
+    let inner = outer.alloc().split(1_048_576)
+    let kept = Bytes.zeroed(16, alloc: inner.alloc())
+    take inner.close()
+    let held = outer.charged()
+    let later = alloc.split(1_048_576)
+    discard kept
+    let returned = outer.charged()
+    let charge = later.charged()
+    take later.close()
+    take outer.close()
+    expect held == 65_536 and returned == 0 and charge == 0
+} memory_keeps_the_chain_of_closed_cells
 
 test heap_alloc_draws_through_the_heap for Heap.alloc {
     let budget = testing::world().alloc.split(65_536)

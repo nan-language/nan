@@ -53,8 +53,11 @@ impl Budgets {
         self.cells.len() as u32 - 1
     }
 
+    /// Closes a cell, whose charge becomes zero.
     pub fn close(&mut self, cell: u32) {
-        self.cells[cell as usize].open = false;
+        let cell = &mut self.cells[cell as usize];
+        cell.open = false;
+        cell.charge = 0;
     }
 
     pub fn charged(&self, cell: u32) -> u128 {
@@ -110,9 +113,13 @@ impl Budgets {
     }
 
     /// An allocation of `size` bytes through a cell: in the chunk last drawn through it when it
-    /// fits after its earlier allocations, else in newly drawn chunks; none on exhaustion.
+    /// fits after its earlier allocations, else in newly drawn chunks; none on exhaustion or once
+    /// the cell is closed.
     pub fn allocate(&mut self, cell: u32, size: u64, align: u64) -> Option<u32> {
         let align = align.max(1);
+        if !self.cells[cell as usize].open {
+            return None;
+        }
         let chunks = match self.cells[cell as usize].last {
             Some(last)
                 if size <= CHUNK

@@ -538,7 +538,11 @@ pub mod state {
     pub const SERIAL_LOCK: u64 = 568;
     /// On the seeded scheduler, how many calls of `hw::without_irqs` the running task is inside.
     pub const IRQS_OFF: u64 = 576;
-    pub const SIZE: u64 = 584;
+    /// The index plus one of the first free slot of the cell table, zero when none is free.
+    pub const FREE_CELL: u64 = 584;
+    /// The first of the records of ended pools, linked through their first words.
+    pub const FREE_POOLS: u64 = 592;
+    pub const SIZE: u64 = 600;
 }
 
 impl Lowering<'_, '_> {

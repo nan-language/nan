@@ -1,6 +1,7 @@
 //! Watches of a cell's charge: a watch holds the allocator naming its cell. A wait for the charge
-//! to leave a band arms the cell's arm record, made on the cell's first wait, with the band and
-//! the waiting task, which a draw or return taking the charge out of the band wakes.
+//! to leave a band arms the arm record of the cell's slot, made on the slot's first wait, with the
+//! band and the waiting task, which a draw or return taking the charge out of the band wakes, as
+//! does closing the cell. A wait on a closed cell, whose charge is zero for good, arms nothing.
 
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, condcodes::IntCC, types};
 use cranelift_module::FuncId;
@@ -27,7 +28,8 @@ pub fn watch(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
 /// Returns at once when the charge lies outside the band; otherwise arms the cell's arm record
 /// with the band and the running task, which another task waiting on it traps, and parks until a
 /// wake, after which it takes the task out of the arm: it returns when the charge lies outside the
-/// band, and arms the record and parks again while it lies inside. A wait cancelled at its start
+/// band, and arms the record and parks again while it lies inside. A closed cell's record stays
+/// unarmed, since another cell may have taken its slot. A wait cancelled at its start
 /// fails at once; a cancelled one returns only when the charge left the band.
 fn wait_outside(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, handle: Value) {
     let low = supply.param(1).scalar();
@@ -43,7 +45,7 @@ fn wait_outside(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, handle: Value) 
     let lock = fx.offset(state_address, state::LOCK);
     lo.call_routine(fx, Routine::Lock, &[lock]);
     let record = memory::cell_record(lo, fx, handle);
-    let charge = fx.load(PTR, record, cell::CHARGE);
+    let charge = memory::charge_of(lo, fx, handle);
     let left = memory::outside(fx, charge, low, span);
     fx.when(left, |fx| {
         lo.call_routine(fx, Routine::Unlock, &[lock]);
@@ -76,17 +78,21 @@ fn wait_outside(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, handle: Value) 
         |_, _| vec![held],
     )[0];
     fx.repeat(&[], |fx, _| {
-        let waiter = fx.load(PTR, record_arm, arm::WAITER);
-        let waits = fx.b.ins().icmp_imm_s(IntCC::NotEqual, waiter, 0);
-        let elsewhere = fx.b.ins().icmp(IntCC::NotEqual, waiter, current);
-        let other = fx.b.ins().band(waits, elsewhere);
-        fx.when(other, |fx| {
-            lo.call_routine(fx, Routine::Unlock, &[lock]);
-            report::raise_kind(lo, fx, "trap.duplicate-access");
+        let live = memory::live_cell(lo, fx, handle);
+        let live = fx.b.ins().icmp_imm_s(IntCC::NotEqual, live, 0);
+        fx.when(live, |fx| {
+            let waiter = fx.load(PTR, record_arm, arm::WAITER);
+            let waits = fx.b.ins().icmp_imm_s(IntCC::NotEqual, waiter, 0);
+            let elsewhere = fx.b.ins().icmp(IntCC::NotEqual, waiter, current);
+            let other = fx.b.ins().band(waits, elsewhere);
+            fx.when(other, |fx| {
+                lo.call_routine(fx, Routine::Unlock, &[lock]);
+                report::raise_kind(lo, fx, "trap.duplicate-access");
+            });
+            fx.store(low, record_arm, arm::LOW);
+            fx.store(span, record_arm, arm::SPAN);
+            fx.store(current, record_arm, arm::WAITER);
         });
-        fx.store(low, record_arm, arm::LOW);
-        fx.store(span, record_arm, arm::SPAN);
-        fx.store(current, record_arm, arm::WAITER);
         tasks::waiting_on(lo, fx, WAITING);
         lo.call_routine(fx, Routine::Unlock, &[lock]);
         let withdraw = withdraw_arm(lo);
@@ -97,7 +103,7 @@ fn wait_outside(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, handle: Value) 
         let origin = task_ops::origin(lo, fx);
         lo.call_routine(fx, Routine::Lock, &[lock]);
         clear_waiter(fx, record_arm, current);
-        let charge = fx.load(PTR, record, cell::CHARGE);
+        let charge = memory::charge_of(lo, fx, handle);
         let left = memory::outside(fx, charge, low, span);
         fx.when(left, |fx| {
             lo.call_routine(fx, Routine::Unlock, &[lock]);

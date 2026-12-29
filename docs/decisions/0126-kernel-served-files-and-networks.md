@@ -1,6 +1,6 @@
 # 0126. Kernel-served files and networks
 
-Status: accepted
+Status: accepted; jobs in isolated spaces receiving a denied network superseded by 0248
 
 ## Context
 

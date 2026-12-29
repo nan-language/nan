@@ -1,0 +1,541 @@
+//! Networks of isolated spaces: the kernel's side, which makes each operation a job's or instance's space asks of the network it is served on a task of its own, keeps the listeners and connections the space opened by number and gives back those it leaves; and the space's side, whose network asks the kernel for each operation through its runner capability and waits for its answer while the space runs on.
+
+/// The operation of a network's entry of a space's table telling whether the network is live.
+const NET_LIVE: u64 = 0
+
+/// The most bytes a read or write of a connection moves.
+const NET_CHUNK: usize = 65_536
+
+/// An operation a space asks of the network whose entry of its table `handle` names, and the bytes
+/// of the header of the space's task asking it.
+struct Networking derives Encode {
+    handle: u64
+    header: Option[Array[u8, 32]]
+    ask: NetAsk
+} Networking
+
+/// An operation of a network, or of the listener or connection of a number the space opened.
+enum NetAsk derives Encode {
+    Listen(u16)
+    Connect(NetPeer)
+    Accept(u64)
+    Read(NetRead)
+    Write(NetWrite)
+    Close(u64)
+} NetAsk
+
+struct NetPeer derives Encode {
+    host: text::String
+    port: u16
+} NetPeer
+
+/// A read of a connection into `room` bytes.
+struct NetRead derives Encode {
+    conn: u64
+    room: u64
+} NetRead
+
+struct NetWrite derives Encode {
+    conn: u64
+    data: mem::Bytes
+} NetWrite
+
+/// The result of an operation of a network: the number of what it opened or the bytes it wrote, 0
+/// for a connection closed; the bytes it read; or how it failed.
+enum NetAnswer derives Encode {
+    Number(u64)
+    Read(mem::Bytes)
+    Failed(NetFailure)
+} NetAnswer
+
+enum NetFailure derives Copy, Encode {
+    Refused
+    Reset
+    Unreachable
+    AddressInUse
+    Denied
+    Revoked
+} NetFailure
+
+/// What the kernel keeps for the space of a job or instance of what it asks through its runner
+/// capability: for each waiting operation under way, by the number of its wait, the sender whose
+/// release stops it; the listeners and connections it opened, by number, and the next number.
+struct Flows {
+    stops: mem::Map[u64, task::Sender[u8]]
+    open: mem::Map[u64, Flow]
+    next: u64
+} Flows
+
+/// A listener or a connection a space opened: the number of the wait of the last operation asked of
+/// it; the listener, none while a task accepts from it; and, for a connection, the sender of the
+/// operations asked of it to the task holding it, which resets it once that sender is released.
+struct Flow {
+    asked: Option[u64]
+    listener: Option[sys::net::Listener]
+    asks: Option[task::Sender[ConnAsk]]
+} Flow
+
+/// An operation a space asks of a connection: the number of its wait, the bytes of the header it is
+/// made under, the operation, and the receiver whose sender is released to stop it.
+struct ConnAsk {
+    id: u64
+    header: Option[Array[u8, 32]]
+    ask: NetAsk
+    stop: task::Receiver[u8]
+} ConnAsk
+
+/// What the kernel keeps for a space that asked nothing yet.
+fn Flows.empty(alloc: mem::Alloc) -> Flows {
+    return Flows(stops: mem::Map[u64, task::Sender[u8]].empty(alloc), open: mem::Map[u64, Flow].empty(alloc), next: 0)
+} Flows.empty
+
+/// Keeps in `flows` the sender whose release stops the operation whose wait `id` numbers, giving its
+/// receiver.
+fn stop_kept(flows: task::Cown[Flows], id: u64, alloc: mem::Alloc) -> task::Receiver[u8] fails task::Cancelled uses wait {
+    let task::Channel(sender: sender, receiver: receiver) = task::Channel[u8].bounded(1, alloc)
+    await when mut flows {
+        discard mut flows.stops.insert(id, value: take sender)
+    }
+    return receiver
+} stop_kept
+
+/// Calls `body`, cancelling what it waits for once the sender of `stop` is released.
+fn until_stopped(take stop: task::Receiver[u8], exec: task::Executor, body: fn() fails task::Cancelled uses wait) fails task::Cancelled uses wait {
+    var watched = Some(take stop)
+    try await task::scope(exec, body: fn[mut watched](s: task::Scope) fails task::Cancelled uses wait {
+        let Some(watching) = mut watched.extract() else {
+            return
+        }
+        discard s.spawn(fn[take watching]() fails task::Cancelled uses wait {
+            var released = watching
+            discard try await mut released.receive()
+            s.cancel()
+        })
+        try await body()
+        s.cancel()
+    })
+} until_stopped
+
+/// Has the runtime of the space of a door told `answer` for the wait `id` of the job or instance
+/// numbered `job`, whose operation can no longer be stopped.
+fn Door.answered(self, flows: task::Cown[Flows], job: u64, id: u64, take answer: PortAnswer) fails task::Cancelled uses wait {
+    await when mut flows {
+        discard mut flows.stops.remove(id)
+    }
+    try await self.asked(Ask.Resolve(Resolution(id: job, reply: PortReply(id: id, answer: take answer))))
+} Door.answered
+
+/// What crosses down of how an operation of a network failed.
+fn net_failed(error: sys::net::NetError) -> PortAnswer {
+    return PortAnswer.Net(NetAnswer.Failed(match error {
+        sys::net::NetError.Refused => NetFailure.Refused
+        sys::net::NetError.Reset => NetFailure.Reset
+        sys::net::NetError.Unreachable => NetFailure.Unreachable
+        sys::net::NetError.AddressInUse => NetFailure.AddressInUse
+        sys::net::NetError.Denied => NetFailure.Denied
+        sys::net::NetError.Revoked(_) => NetFailure.Revoked
+        sys::net::NetError.Cancelled(_) => return PortAnswer.Cancelled
+        else => NetFailure.Unreachable
+    }))
+} net_failed
+
+/// Makes the operation `asked` of the network that the entry of the space's table it names holds for
+/// the job or instance numbered `job`, answering its wait `id` once it ends, cancelled once the
+/// sender of `stop` is released; keeps in `flows` the listener it opens, and holds the connection it
+/// opens until the space closes or resets it. An operation of an entry of another job or instance,
+/// or of a number naming no listener or connection the operation takes, is denied.
+fn network_served(door: Door, job: u64, id: u64, take asked: Networking, take stop: task::Receiver[u8], flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Networking(handle: handle, header: given, ask: ask) = asked
+    let header = header_of(given)
+    let Some(net) = door.table.network(handle, job) else {
+        try await door.answered(flows, job, id, answer: net_failed(sys::net::NetError.Denied))
+        return
+    }
+    match ask {
+        NetAsk.Listen(port) => {
+            var answer = PortAnswer.Cancelled
+            discard attempt await until_stopped(take stop, exec, body: fn[mut answer]() fails task::Cancelled uses wait {
+                let listening = attempt await under_header(header, body: fn() -> sys::net::Listener fails sys::net::NetError uses wait {
+                    return try await net.listen(port)
+                })
+                match listening {
+                    Ok(listener) => {
+                        answer = PortAnswer.Net(NetAnswer.Number(try await flow_kept(flows, flow: Flow(asked: None, listener: Some(take listener), asks: None))))
+                    }
+                    Err(error) => {
+                        answer = net_failed(error)
+                    }
+                }
+            })
+            try await door.answered(flows, job, id, take answer)
+        }
+        NetAsk.Connect(NetPeer(host: host, port: port)) => {
+            try await conn_opened(door, job, id, header, take stop, flows, exec, alloc, open: fn() -> sys::net::Conn fails sys::net::NetError uses wait {
+                return try await net.connect(host.as_str(), port)
+            })
+        }
+        NetAsk.Accept(number) => {
+            var listening = try await listener_taken(flows, number, id)
+            try await conn_opened(door, job, id, header, take stop, flows, exec, alloc, open: fn[mut listening]() -> sys::net::Conn fails sys::net::NetError uses wait {
+                let Some(taken) = mut listening.extract() else {
+                    fail sys::net::NetError.Denied
+                }
+                var listener = taken
+                let accepted = attempt await mut listener.accept()
+                discard attempt await listener_kept(flows, number, take listener)
+                match accepted {
+                    Ok(conn) => return conn
+                    Err(error) => fail error
+                }
+            })
+        }
+        NetAsk.Read(NetRead(conn: number, room: _)) or NetAsk.Write(NetWrite(conn: number, data: _)) or NetAsk.Close(number) => {
+            if not try await conn_asked(flows, number, asking: ConnAsk(id: id, header: given, ask: take ask, stop: take stop)) {
+                try await door.answered(flows, job, id, answer: net_failed(sys::net::NetError.Denied))
+            }
+        }
+    }
+} network_served
+
+/// The network the entry of a table named by `handle` holds for the job or instance numbered `job`,
+/// none when it holds none for it.
+fn Table.network(self, handle: u64, job: u64) -> Option[sys::Net] {
+    let Some(Entry(job: holder, holding: Holding.Net(net), crossed: _)) = self.entry(handle) else {
+        return None
+    }
+    if holder != job {
+        return None
+    }
+    return Some(net)
+} Table.network
+
+/// The number under which `flows` keeps `flow` from now on.
+fn flow_kept(flows: task::Cown[Flows], take flow: Flow) -> u64 fails task::Cancelled uses wait {
+    var number: u64 = 0
+    await when mut flows {
+        number = flows.next
+        flows.next += 1
+        discard mut flows.open.insert(number, value: take flow)
+    }
+    return number
+} flow_kept
+
+/// The listener of the number `number`, taken out of `flows` for the operation whose wait `id`
+/// numbers to accept from it; none when `flows` holds none.
+fn listener_taken(flows: task::Cown[Flows], number: u64, id: u64) -> Option[sys::net::Listener] fails task::Cancelled uses wait {
+    var listener: Option[sys::net::Listener] = None
+    await when mut flows {
+        match mut flows.open.get_mut(number) {
+            Some(found) => {
+                var flow = found
+                flow.asked = Some(id)
+                listener = mut flow.listener.extract()
+            }
+            None => {}
+        }
+    }
+    return listener
+} listener_taken
+
+/// Gives `listener` back to the flow of `flows` numbered `number`, releasing it when the space
+/// released that flow.
+fn listener_kept(flows: task::Cown[Flows], number: u64, take listener: sys::net::Listener) fails task::Cancelled uses wait {
+    var kept = Some(take listener)
+    await when mut flows {
+        match mut flows.open.remove(number) {
+            Some(flow) => {
+                discard mut flows.open.insert(number, value: Flow(asked: flow.asked, listener: mut kept.extract(), asks: None))
+            }
+            None => {}
+        }
+    }
+} listener_kept
+
+/// Gives `asking` to the task holding the connection of the number `number`; false, leaving its wait
+/// to answer, when `flows` holds none.
+fn conn_asked(flows: task::Cown[Flows], number: u64, take asking: ConnAsk) -> bool fails task::Cancelled uses wait {
+    var asks: Option[task::Sender[ConnAsk]] = None
+    await when mut flows {
+        match mut flows.open.get_mut(number) {
+            Some(found) => {
+                var flow = found
+                match flow.asks {
+                    Some(sender) => {
+                        asks = Some(sender.split())
+                        flow.asked = Some(asking.id)
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    let Some(sender) = asks else {
+        return false
+    }
+    return sender.offer(take asking).is_none()
+} conn_asked
+
+/// Has the listener or connection numbered `number` that the space released given back, stopping
+/// the operation under way on it.
+fn flow_released(flows: task::Cown[Flows], number: u64) fails task::Cancelled uses wait {
+    let released = await when mut flows => mut flows.open.remove(number)
+    let Some(Flow(asked: Some(id), listener: _, asks: _)) = released else {
+        return
+    }
+    try await operation_stopped(flows, id)
+} flow_released
+
+/// Stops the operation under way whose wait `id` numbers.
+fn operation_stopped(flows: task::Cown[Flows], id: u64) fails task::Cancelled uses wait {
+    await when mut flows {
+        discard mut flows.stops.remove(id)
+    }
+} operation_stopped
+
+/// Opens a connection with `open` under `header`, cancelled once the sender of `stop` is released,
+/// and serves it as `conn_served` does, answering the wait `id` with its number.
+fn conn_opened(door: Door, job: u64, id: u64, header: Option[sys::Header], take stop: task::Receiver[u8], flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc, open: fn() -> sys::net::Conn fails sys::net::NetError uses wait) fails task::Cancelled uses wait {
+    var conns = mem::List[sys::net::Conn].empty(alloc)
+    var answer = PortAnswer.Cancelled
+    discard attempt await until_stopped(take stop, exec, body: fn[mut conns, mut answer]() fails task::Cancelled uses wait {
+        let ended = attempt await under_header(header, body: fn[mut conns]() fails sys::net::NetError uses wait {
+            mut conns.push(try await open())
+        })
+        match ended {
+            Ok(_) => {}
+            Err(error) => {
+                answer = net_failed(error)
+            }
+        }
+    })
+    let unopened = conns.len() == 0
+    for conn in take conns {
+        discard attempt await conn_served(door, job, id, take conn, flows, exec, alloc)
+    }
+    if unopened {
+        try await door.answered(flows, job, id, take answer)
+    }
+} conn_opened
+
+/// Answers the wait `id` of the job or instance numbered `job` with the number `flows` keeps `conn`
+/// under, then serves each operation the space asks of it until the space closes it, or resets it
+/// once the space releases it.
+fn conn_served(door: Door, job: u64, id: u64, take conn: sys::net::Conn, flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var served = conn
+    let ended = attempt await conn_answering(door, job, id, conn: mut served, flows, exec, alloc)
+    let Ok(Some(ConnAsk(id: closing, header: header, ask: _, stop: stop))) = ended else {
+        take served.abandon()
+        return
+    }
+    var answer = PortAnswer.Net(NetAnswer.Number(0))
+    var left = mem::List[sys::net::Conn].empty(alloc)
+    mut left.push(take served)
+    discard attempt await until_stopped(take stop, exec, body: fn[mut left, mut answer]() fails task::Cancelled uses wait {
+        let closed = attempt await under_header(header_of(header), body: fn[mut left]() fails sys::net::NetError uses wait {
+            let Some(held) = mut left.pop() else {
+                return
+            }
+            try await take held.close()
+        })
+        match closed {
+            Ok(_) => {}
+            Err(error) => {
+                answer = net_failed(error)
+            }
+        }
+    })
+    for unclosed in take left {
+        take unclosed.abandon()
+    }
+    try await door.answered(flows, job, id: closing, take answer)
+} conn_served
+
+/// Answers the wait `id` with the number `flows` keeps `conn` under, then serves each read and write
+/// the space asks of it, giving the close that ends them, or none once the space releases it.
+fn conn_answering(door: Door, job: u64, id: u64, mut conn: sys::net::Conn, flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc) -> Option[ConnAsk] fails task::Cancelled uses wait {
+    let task::Channel(sender: asks, receiver: asked) = task::Channel[ConnAsk].bounded(1, alloc)
+    let number = try await flow_kept(flows, flow: Flow(asked: None, listener: None, asks: Some(take asks)))
+    try await door.answered(flows, job, id, answer: PortAnswer.Net(NetAnswer.Number(number)))
+    var receiver = asked
+    loop {
+        let Some(ConnAsk(id: wait, header: given, ask: ask, stop: stop)) = try await mut receiver.receive() else {
+            return None
+        }
+        let header = header_of(given)
+        var answer = PortAnswer.Cancelled
+        match ask {
+            NetAsk.Read(NetRead(conn: _, room: room)) => {
+                var buf = Untrusted.of(mem::Bytes.zeroed(usize.widen(room.min(u64.widen(NET_CHUNK))), alloc))
+                discard attempt await until_stopped(take stop, exec, body: fn[mut conn, mut buf, mut answer]() fails task::Cancelled uses wait {
+                    let read = attempt await under_header(header, body: fn[mut conn, mut buf]() -> usize fails sys::net::NetError uses wait {
+                        return try await mut conn.read(mut buf.view_mut())
+                    })
+                    answer = match read {
+                        Ok(count) => PortAnswer.Net(NetAnswer.Read(bytes_received(buf, count, alloc)))
+                        Err(error) => net_failed(error)
+                    }
+                })
+            }
+            NetAsk.Write(NetWrite(conn: _, data: data)) => {
+                discard attempt await until_stopped(take stop, exec, body: fn[mut conn, mut answer]() fails task::Cancelled uses wait {
+                    let written = attempt await under_header(header, body: fn[mut conn]() -> usize fails sys::net::NetError uses wait {
+                        return try await mut conn.write(data.view())
+                    })
+                    answer = match written {
+                        Ok(count) => PortAnswer.Net(NetAnswer.Number(u64.widen(count)))
+                        Err(error) => net_failed(error)
+                    }
+                })
+            }
+            else => {
+                await when mut flows {
+                    discard mut flows.open.remove(number)
+                }
+                return Some(ConnAsk(id: wait, header: given, ask: take ask, stop: take stop))
+            }
+        }
+        try await door.answered(flows, job, id: wait, take answer)
+    }
+} conn_answering
+
+/// The first `count` bytes a connection received into `buf`.
+fn bytes_received(buf: Untrusted[mem::Bytes], count: usize, alloc: mem::Alloc) -> mem::Bytes {
+    return match buf.view().prefix(count) {
+        Some(given) => bytes_of(given, alloc)
+        None => mem::Bytes.empty(alloc)
+    }
+} bytes_received
+
+/// `STALE` when the network `net` is, 0 otherwise.
+fn net_liveness(net: sys::Net) -> u64 {
+    let Ok(revoker) = attempt sys::revocable(net) else {
+        return STALE
+    }
+    take revoker.revoke()
+    return 0
+} net_liveness
+
+/// The network the kernel serves a job or instance through an entry of the space's table, its
+/// record the entry's handle.
+struct Dialer {
+} Dialer
+
+impl Dialer: sys::Kind[Dialing, u64]
+
+impl Dialer: sys::NetService
+
+/// What the networks a job or instance holds share: the handle of its runner capability, the waits
+/// for the kernel's answers, and the runtime's allocator.
+struct Dialing {
+    runner: u64
+    waits: task::Cown[PortWaits]
+    alloc: mem::Alloc
+} Dialing
+
+/// What reaching a network gives: what `Dialing` holds, and the handle of its entry.
+struct Dialed {
+    runner: u64
+    waits: task::Cown[PortWaits]
+    alloc: mem::Alloc
+    handle: u64
+} Dialed
+
+fn dialed(dialer: Dialer) -> Dialed fails sys::net::NetError {
+    let Some(reaching) = sys::reach(dialer, body: fn(state: Dialing, handle: u64) => Dialed(runner: state.runner, waits: state.waits.share(), alloc: state.alloc, handle: handle)) else {
+        fail sys::net::NetError.Revoked(sys::Revoked.Stale)
+    }
+    return reaching
+} dialed
+
+/// The kernel's answer to `ask`, asked under the calling task's header.
+fn Dialed.answer(self, take ask: NetAsk) -> NetAnswer fails sys::net::NetError uses wait {
+    let asked = Up.Networked(Networking(handle: self.handle, header: header_bytes(sys::current_header()), ask: take ask))
+    let Some(PortAnswer.Net(answer)) = try await kernel_answered(self.waits, runner: self.runner, up: take asked, alloc: self.alloc) else {
+        fail sys::net::NetError.Denied
+    }
+    match answer {
+        NetAnswer.Failed(failure) => fail net_error(failure)
+        else => return answer
+    }
+} Dialed.answer
+
+/// The number the kernel answers `ask` with.
+fn Dialed.number(self, take ask: NetAsk) -> u64 fails sys::net::NetError uses wait {
+    let NetAnswer.Number(number) = try await self.answer(take ask) else {
+        fail sys::net::NetError.Denied
+    }
+    return number
+} Dialed.number
+
+/// Has the kernel give back the listener or connection numbered `number`.
+fn relinquished(dialer: Dialer, number: u64) {
+    let Ok(reaching) = attempt dialed(dialer) else {
+        return
+    }
+    var nothing = mem::Bytes.empty(reaching.alloc)
+    discard invoke(reaching.runner, operation: RUN_RELEASE, args: word_bytes(number, alloc: reaching.alloc).view(), result: mut nothing.view_mut())
+} relinquished
+
+fn net_error(failure: NetFailure) -> sys::net::NetError limits pure, notrap, terminates {
+    return match failure {
+        NetFailure.Refused => sys::net::NetError.Refused
+        NetFailure.Reset => sys::net::NetError.Reset
+        NetFailure.Unreachable => sys::net::NetError.Unreachable
+        NetFailure.AddressInUse => sys::net::NetError.AddressInUse
+        NetFailure.Denied => sys::net::NetError.Denied
+        NetFailure.Revoked => sys::net::NetError.Revoked(sys::Revoked.Stale)
+    }
+} net_error
+
+fn Dialer.listen(self, port: u16) -> u64 fails sys::net::NetError uses wait limits stack 4_096 {
+    return try await (try dialed(self)).number(NetAsk.Listen(port))
+} Dialer.listen
+
+fn Dialer.connect(self, host: Str, port: u16) -> u64 fails sys::net::NetError uses wait limits stack 4_096 {
+    let reaching = try dialed(self)
+    return try await reaching.number(NetAsk.Connect(NetPeer(host: text::String.of(host, alloc: reaching.alloc), port: port)))
+} Dialer.connect
+
+fn Dialer.accept(self, listener: u64) -> u64 fails sys::net::NetError uses wait limits stack 4_096 {
+    return try await (try dialed(self)).number(NetAsk.Accept(listener))
+} Dialer.accept
+
+fn Dialer.read(self, conn: u64, mut buf: SliceMut[u8]) -> usize fails sys::net::NetError uses wait limits stack 4_096 {
+    let reaching = try dialed(self)
+    let NetAnswer.Read(bytes) = try await reaching.answer(NetAsk.Read(NetRead(conn: conn, room: u64.widen(buf.len())))) else {
+        fail sys::net::NetError.Denied
+    }
+    let count = bytes.len().min(buf.len())
+    let Some(given) = bytes.view().prefix(count) else {
+        return 0
+    }
+    let Some(room) = mut buf.prefix_mut(count) else {
+        return 0
+    }
+    var into = room
+    mut into.copy_from(given)
+    return count
+} Dialer.read
+
+fn Dialer.write(self, conn: u64, data: Slice[u8]) -> usize fails sys::net::NetError uses wait limits stack 4_096 {
+    let reaching = try dialed(self)
+    var chunk = mem::Bytes.empty(reaching.alloc)
+    match data.prefix(NET_CHUNK) {
+        Some(head) => mut chunk.append(head)
+        None => mut chunk.append(data)
+    }
+    return usize.widen(try await reaching.number(NetAsk.Write(NetWrite(conn: conn, data: take chunk))))
+} Dialer.write
+
+fn Dialer.close(self, conn: u64) fails sys::net::NetError uses wait limits stack 4_096 {
+    discard try await (try dialed(self)).number(NetAsk.Close(conn))
+} Dialer.close
+
+fn Dialer.reset(self, conn: u64) limits stack 4_096 {
+    relinquished(self, number: conn)
+} Dialer.reset
+
+fn Dialer.release(self, listener: u64) limits stack 4_096 {
+    relinquished(self, number: listener)
+} Dialer.release

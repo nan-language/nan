@@ -1,4 +1,4 @@
-//! Runs the jobs of nanos bundles in isolated spaces, serving their logs and standard streams on the serial port and their random source from a counter and their file system from a disk writing each call it serves through system calls: a typed job using floats and lanes, an input it does not decode, a host program, jobs that trap, fail and return, with the reports of their traps, a job reading kernel memory, in a domain of its own and outside it, a job recursing past the stack it starts with, a job holding memory within the frames it lends its space, more than the space's own, and past them, a job alone in its space settling through a gauge its world holds while the space waits with no timer armed, a space drawing and giving back pages of its boot area, a job exchanging lines with the kernel over the channels of its link, woken by its doorbell, drawing from a random source and writing to standard streams revoked between its draws and writes, its standard input closed, a job reading its clock, sleeping on it and waiting on its link in a space whose clock is revoked while its kernel sleeps, two jobs of one space reading their clocks and sleeping on them once one's clock is revoked while a third holds more than the frames it lends, a job drawing from its random source over a link of many channels, in more placements of one isolation than its table holds the entries of at once, two jobs of one space charged to the accounts they were placed with, the one in a background class sleeping on while a foreground task spins, a space's runtime probing kernel memory and a bundle the load window holds, and a job spinning on floats while a job of the shared space does.
+//! Runs the jobs of nanos bundles in isolated spaces, serving their logs and standard streams on the serial port and their random source from a counter and their file system from a disk writing each call it serves through system calls: a typed job using floats and lanes, an input it does not decode, a host program, jobs that trap, fail and return, with the reports of their traps, a job reading kernel memory, in a domain of its own and outside it, a job recursing past the stack it starts with, a job holding memory within the frames it lends its space, more than the space's own, and past them, a job holding both ends of connections of its network, trapping with one open, and one whose network is denied, a job alone in its space settling through a gauge its world holds while the space waits with no timer armed, a space drawing and giving back pages of its boot area, a job exchanging lines with the kernel over the channels of its link, woken by its doorbell, drawing from a random source and writing to standard streams revoked between its draws and writes, its standard input closed, a job reading its clock, sleeping on it and waiting on its link in a space whose clock is revoked while its kernel sleeps, two jobs of one space reading their clocks and sleeping on them once one's clock is revoked while a third holds more than the frames it lends, a job drawing from its random source over a link of many channels, in more placements of one isolation than its table holds the entries of at once, two jobs of one space charged to the accounts they were placed with, the one in a background class sleeping on while a foreground task spins, a space's runtime probing kernel memory and a bundle the load window holds, and a job spinning on floats while a job of the shared space does.
 
 registers Pl011 {
     data: u8 at 0x0 write
@@ -466,12 +466,13 @@ struct Grants derives Copy {
     console: Console
     counter: Counter
     disk: Disk
+    net: sys::Net
     exec: task::Executor
     alloc: mem::Alloc
 } Grants
 
 /// The services of an isolated job: the kernel's clock, its log and standard streams on the
-/// console, its random source the counter and its file system the disk.
+/// console, its random source the counter, its file system the disk and its network the one it is granted.
 fn services(grants: Grants) -> nanos::Services {
     let Ok(log) = attempt sys::Log.served(grants.console) else {
         stop(text: "no log\n")
@@ -485,7 +486,7 @@ fn services(grants: Grants) -> nanos::Services {
     let Ok(fs) = attempt sys::Fs.served(grants.disk) else {
         stop(text: "no fs\n")
     }
-    return nanos::Services(clock: grants.clock, log: log, stdio: stdio, random: random, fs: fs)
+    return nanos::Services(clock: grants.clock, log: log, stdio: stdio, random: random, fs: fs, net: grants.net)
 } services
 
 /// The frames a space takes, from the end of `frames`.
@@ -568,6 +569,27 @@ fn ran(cpu: hw::Ring0, job: sys::load::Isolated, name: Str, grants: Grants, caps
     take link.release(mut frames)
     return results
 } ran
+
+/// Runs the job holding both ends of connections of its network on a switch, trapping with the last
+/// open, then on a denied network.
+fn dialled(cpu: hw::Ring0, loader: sys::load::Loader, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
+    let dialing = isolated(loader, bytes: fw_file(name: "opt/nan/dialing", alloc: grants.alloc).view(), alloc: grants.alloc)
+    let switching = switch::open(clock: grants.clock, log: services(grants).log, alloc: grants.alloc)
+    let Ok(net) = attempt switch::network(switching) else {
+        stop(text: "no net\n")
+    }
+    var wired = grants
+    wired.net = net
+    var served = mem::List[Grants].empty(grants.alloc)
+    mut served.push(wired)
+    mut served.push(grants)
+    for granted in served {
+        var inputs = mem::List[mem::Bytes].empty(grants.alloc)
+        mut inputs.push(encoded(0u32, alloc: grants.alloc))
+        discard attempt await ran(cpu, job: dialing, name: "dialing", grants: granted, caps: nanos::Caps.empty(grants.alloc), inputs: take inputs, mut frames)
+    }
+    switch::close(take switching)
+} dialled
 
 /// Runs the typed job adding and settling through a gauge its world holds alone in a space, which
 /// waits with no timer armed while the gauge settles, and writes the settled total.
@@ -660,7 +682,7 @@ fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
         let consoles = sys::Minter[Console, core::atomic::AtomicU64, u64].of(core::atomic::AtomicU64.of(0), alloc)
         let counters = sys::Minter[Counter, core::atomic::AtomicU64, u64].of(core::atomic::AtomicU64.of(0), alloc)
         let disks = sys::Minter[Disk, core::atomic::AtomicU64, u64].of(core::atomic::AtomicU64.of(0), alloc)
-        let grants = Grants(clock: clock, console: consoles.mint(0), counter: counters.mint(0), disk: disks.mint(0), exec: exec, alloc: alloc)
+        let grants = Grants(clock: clock, console: consoles.mint(0), counter: counters.mint(0), disk: disks.mint(0), net: sys::Net.denied(), exec: exec, alloc: alloc)
         var pool = frames
         let served = attempt await serve(cpu, loader, grants, frames: mut pool)
         take consoles.close()
@@ -693,8 +715,8 @@ fn given_up(take frame: hw::PhysFrame[4_096]) {
 /// Runs the jobs: a typed job using floats, lanes and the served capabilities and an input it does
 /// not decode, a host program, a job trapping, failing, returning and reading kernel memory, a job
 /// without a stack bound recursing past the stack it starts with, a job holding memory within the
-/// frames it lends its space, more than the space's own, and past them, a space drawing and giving
-/// back pages, a job answering a line over its link, a job in a space whose clock is revoked, two
+/// frames it lends its space, more than the space's own, and past them, a job holding both ends of
+/// connections of its network, a space drawing and giving back pages, a job answering a line over its link, a job in a space whose clock is revoked, two
 /// jobs sharing a space, one of whose clocks is revoked, with a third holding past the frames it
 /// lends, a job drawing from its random source in more placements of one isolation than its table
 /// holds the entries of at once, two jobs of one space charged to the accounts they were placed
@@ -751,6 +773,7 @@ fn serve(cpu: hw::Ring0, loader: sys::load::Loader, grants: Grants, mut frames: 
     var holds = try await ran(cpu, job: typed, name: "hold", grants, caps: nanos::Caps.empty(grants.alloc), inputs: take holdings, mut frames)
     say_answer(text: "held pages ", bytes: mut holds.remove(0), alloc: grants.alloc)
     say_filled(mut holds.remove(1), alloc: grants.alloc)
+    try await dialled(cpu, loader, grants, mut frames)
     try await settled_alone(cpu, job: typed, grants, mut frames)
     drew(cpu, job: typed, grants, mut frames)
     try await linked(cpu, job: typed, grants, mut frames)
@@ -839,7 +862,7 @@ fn linked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frames: 
     let Ok(stdio) = attempt sys::revocable(served.stdio) else {
         stop(text: "no stdio\n")
     }
-    let drawn = nanos::Services(clock: served.clock, log: served.log, stdio: stdio.capability(), random: random.capability(), fs: served.fs)
+    let drawn = nanos::Services(clock: served.clock, log: served.log, stdio: stdio.capability(), random: random.capability(), fs: served.fs, net: served.net)
     var revoking = Some(Revokers(random: take random, stdio: take stdio))
     var link = nanos::Link.of(next_frame(mut frames), alloc: grants.alloc)
     let ask = mut link.open("ask", inbound: next_frame(mut frames), outbound: next_frame(mut frames))
@@ -892,7 +915,7 @@ fn unclocked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frame
         stop(text: "no clock\n")
     }
     let served = services(grants)
-    let stopped = nanos::Services(clock: revoker.capability(), log: served.log, stdio: served.stdio, random: served.random, fs: served.fs)
+    let stopped = nanos::Services(clock: revoker.capability(), log: served.log, stdio: served.stdio, random: served.random, fs: served.fs, net: served.net)
     take revoker.revoke()
     let account = grants.exec.split(task::Share(weight: 1, class: 0, reserve_ppm: 0))
     var link = nanos::Link.of(next_frame(mut frames), alloc: grants.alloc)
@@ -938,7 +961,7 @@ fn clocked_apart(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut f
         stop(text: "no clock\n")
     }
     let served = services(grants)
-    let revocable = nanos::Services(clock: revoker.capability(), log: served.log, stdio: served.stdio, random: served.random, fs: served.fs)
+    let revocable = nanos::Services(clock: revoker.capability(), log: served.log, stdio: served.stdio, random: served.random, fs: served.fs, net: served.net)
     var revoking = Some(take revoker)
     var revoked_link = nanos::Link.of(next_frame(mut frames), alloc: grants.alloc)
     let revoked_ask = mut revoked_link.open("ask", inbound: next_frame(mut frames), outbound: next_frame(mut frames))

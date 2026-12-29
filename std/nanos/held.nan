@@ -1,4 +1,4 @@
-//! Component instances in isolated spaces: the kernel's side, which holds an instance whose task runs in the space of an isolation, sending its holder's requests and its inboxes' calls down the first channel of the space's link, routing the answers the space sends back and calling its holder's runner and the capabilities of crossing kinds it holds for it, and the space's side, which runs the instance task, relays between that channel and the instance and forwards the operations of the instance's runner capability to the kernel, its calls through a bridged port excepted.
+//! Component instances in isolated spaces: the kernel's side, which holds an instance whose task runs in the space of an isolation, sending its holder's requests and its inboxes' calls down the first channel of the space's link, routing the answers the space sends back and calling its holder's runner, and the space's side, which runs the instance task, relays between that channel and the instance and forwards the operations of the instance's runner capability to the kernel, its calls through a bridged port excepted.
 
 /// The bytes of a frame's head, which holds the length of the encoding following it.
 const FRAME_HEAD: usize = 4
@@ -84,8 +84,7 @@ struct Relays {
 /// numbered `id`, on `input` with a world reaching `services` and the capabilities of `caps` that
 /// cross, sending its holder's requests and its inboxes' calls down the first channel of `link` and
 /// routing the answers the space sends up it, calling through `runner` the ports the instance calls
-/// and the capabilities of crossing kinds whose waiting operations it calls as work `run_watched`
-/// serves, ending each wait of the holder's there too, and gives how it ended
+/// as work `run_watched` serves, ending each wait of the holder's there too, and gives how it ended
 /// or why it could not be placed once the space's table has taken back every entry added for it,
 /// those its relays add once it has ended included, the instance lending the isolation the frames of
 /// `frames` while it runs, its relays running on `exec`; once `abandoner` abandons, the space
@@ -245,10 +244,10 @@ fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes]
 /// Routes through `answers` each answer the space sends up the first channel of `link`, or moves to
 /// the kernel when too long for it, a call's reply drawn through the allocator `allocs` keeps for it
 /// and its handles those of the entries of the space's `table` it names, and gives `work` each call
-/// the instance makes through a port and each waiting operation of a capability of a crossing kind
-/// it calls; once the space frames a message it cannot decode or longer than `MOST_BYTES`, or names
-/// wrongly where one moved, it stops hearing it and has `isolation` end the instance numbered `job`
-/// as breaching the channel.
+/// the instance makes through a port; once the space frames a message it cannot decode or longer
+/// than `MOST_BYTES`, names wrongly where one moved, or frames an operation its runner capability
+/// sends, it stops hearing it and has `isolation` end the instance numbered `job` as breaching the
+/// channel.
 fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
     let door = isolation.door.contents()
     var pending = mem::Bytes.empty(alloc)
@@ -270,10 +269,7 @@ fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], 
             Up.Called(called) => {
                 discard attempt await work.send(Work.Called(take called))
             }
-            Up.Awaited(operation) => {
-                discard attempt await work.send(Work.Awaited(take operation))
-            }
-            Up.Moved(_) => {
+            Up.Awaited(_) or Up.Networked(_) or Up.Moved(_) => {
                 try await door.asked(Ask.Breach(job))
                 return
             }
@@ -417,21 +413,13 @@ fn port_answer(port: u64, hash: sys::ProtocolHash, take request: Naming, runner:
     return PortAnswer.Replied(Carrying(bytes: take reply.bytes, handles: take crossing))
 } port_answer
 
-/// Calls the waiting operation of the capability of a crossing kind that an instance's space names
-/// by the handle of the entry of the space's `table` added for it, and sends `out` the frame of its
-/// result.
-fn kind_awaited(take asked: Awaiting, table: Table, job: u64, out: task::Sender[mem::Bytes], alloc: mem::Alloc) fails task::Cancelled uses wait {
-    let id = asked.id
-    let answer = try await kind_answer(take asked, table, job, alloc)
-    discard attempt await out.send(framed(Down.Ported(PortReply(id: id, answer: take answer)), alloc))
-} kind_awaited
-
 /// What crosses down of the result of the waiting operation a space asks of the capability of a
-/// crossing kind the entry of the space's `table` it names holds for the instance numbered `job`,
-/// called under the header of the space's task asking it with the capabilities of the entries its
-/// arguments name, the handles of its result crossing into the table for `job`.
-fn kind_answer(take asked: Awaiting, table: Table, job: u64, alloc: mem::Alloc) -> PortAnswer fails task::Cancelled uses wait {
-    let Awaiting(id: _, handle: handle, operation: operation, header: header, call: Naming(bytes: args, handles: handles)) = asked
+/// crossing kind the entry of the space's `table` it names holds for the job or instance numbered
+/// `job`, called under the header of the space's task asking it with the capabilities of the entries
+/// its arguments name, the handles of its result crossing into the table for `job`; cancelled once
+/// the sender of `stop` is released.
+fn kind_answer(take asked: Awaiting, table: Table, job: u64, take stop: task::Receiver[u8], exec: task::Executor, alloc: mem::Alloc) -> PortAnswer fails task::Cancelled uses wait {
+    let Awaiting(handle: handle, operation: operation, header: header, call: Naming(bytes: args, handles: handles)) = asked
     let Some(entry) = table.entry(handle) else {
         return PortAnswer.Unknown
     }
@@ -444,8 +432,11 @@ fn kind_answer(take asked: Awaiting, table: Table, job: u64, alloc: mem::Alloc) 
     let Some(handed) = table.handed(handles, alloc) else {
         return PortAnswer.Unknown
     }
-    let called = attempt await under_header(header_of(header), body: fn() -> sys::Encoded fails sys::CrossError uses wait {
-        return try await capability.call(operation, args: args.view(), handles: handed.view(), alloc)
+    var called: Result[sys::Encoded, sys::CrossError] = Err(sys::CrossError.Refused)
+    discard attempt await until_stopped(take stop, exec, body: fn[mut called]() fails task::Cancelled uses wait {
+        called = attempt await under_header(header_of(header), body: fn() -> sys::Encoded fails sys::CrossError uses wait {
+            return try await capability.call(operation, args: args.view(), handles: handed.view(), alloc)
+        })
     })
     match called {
         Ok(result) => {
@@ -454,7 +445,7 @@ fn kind_answer(take asked: Awaiting, table: Table, job: u64, alloc: mem::Alloc) 
             }
             return PortAnswer.Replied(Carrying(bytes: take result.bytes, handles: take crossing))
         }
-        Err(sys::CrossError.Cancelled(cancelled)) => fail cancelled
+        Err(sys::CrossError.Cancelled(_)) => return PortAnswer.Cancelled
         Err(sys::CrossError.Revoked(_)) => return PortAnswer.Revoked
         Err(sys::CrossError.Refused) => return PortAnswer.Unknown
     }
@@ -587,17 +578,19 @@ struct Calling derives Encode {
 } Calling
 
 /// What the space of an instance sends its kernel: an answer of its instance, a call its instance
-/// makes through a port of its runner capability, a waiting operation it calls of a capability of a
-/// crossing kind, or where the encoding of one of those too long for the first channel of its link
-/// moved.
+/// makes through a port of its runner capability, or where the encoding of a message too long for
+/// what carries it moved; and what the space of a job or instance sends through its runner
+/// capability: a waiting operation it calls of a capability of a crossing kind, or an operation of
+/// its network.
 enum Up derives Encode {
     Answered(Answering)
     Called(PortCall)
     Awaited(Awaiting)
+    Networked(Networking)
     Moved(Movement)
 } Up
 
-/// Where the encoding of a message too long for the first channel of a link moved to the kernel:
+/// Where the encoding of a message too long for what carries it moved to the kernel:
 /// the handle of the runner capability of the space's table it moved through, and the token it
 /// moved under.
 struct Movement derives Copy, Encode {
@@ -621,29 +614,32 @@ struct PortCall derives Encode {
     call: Naming
 } PortCall
 
-/// A waiting operation an instance calls of a capability of a crossing kind: the number of its
-/// wait, the handle of the capability's entry of the space's table, the operation, the bytes of the
-/// header of the task calling it and its arguments.
+/// A waiting operation a job or instance calls of a capability of a crossing kind: the handle of the
+/// capability's entry of the space's table, the operation, the bytes of the header of the task
+/// calling it and its arguments.
 struct Awaiting derives Encode {
-    id: u64
     handle: u64
     operation: u64
     header: Option[Array[u8, 32]]
     call: Naming
 } Awaiting
 
-/// The reply to a call an instance made through a port or to a waiting operation of a capability of
-/// a crossing kind, and the number of its wait.
+/// The reply to a call an instance made through a port, or to an operation a space sent through its
+/// runner capability, and the number of its wait.
 struct PortReply derives Encode {
     id: u64
     answer: PortAnswer
 } PortReply
 
-/// The reply to a call through a port as it crosses into a space, or how the call failed.
+/// The reply to a call through a port, or to a waiting operation of a capability of a crossing kind,
+/// as it crosses into a space; the result of an operation of a network; or how the call or operation
+/// failed.
 enum PortAnswer derives Encode {
     Replied(Carrying)
+    Net(NetAnswer)
     Unknown
     Revoked
+    Cancelled
 } PortAnswer
 
 /// An encoding a kernel sends a space: its bytes, and what crossed into the space's table for each
@@ -725,20 +721,66 @@ fn headed(body: mem::Bytes, alloc: mem::Alloc) -> mem::Bytes {
     return frame
 } headed
 
-/// The frame of what an instance's space sends up the first channel of its link: of `up`, or, when
-/// its encoding is longer than `MOST_BYTES`, which the kernel takes as a breach, of where the pages
-/// holding that encoding moved to the kernel through the runner capability of the space's table
-/// whose handle is `runner`; none when the kernel moves none.
+/// The frame of what an instance's space sends up the first channel of its link, as `up_encoded`
+/// encodes it in at most `MOST_BYTES`, a longer one being a breach.
 fn up_framed(up: Up, runner: u64, alloc: mem::Alloc) -> Option[mem::Bytes] {
+    let Some(body) = up_encoded(up, room: MOST_BYTES, runner, alloc) else {
+        return None
+    }
+    return Some(headed(body, alloc))
+} up_framed
+
+/// The encoding of `up`, or, when it is longer than `room`, of where the pages holding it moved to
+/// the kernel through the runner capability of the space's table whose handle is `runner`; none when
+/// the kernel moves none.
+fn up_encoded(up: Up, room: u64, runner: u64, alloc: mem::Alloc) -> Option[mem::Bytes] {
     let body = encoded(up, alloc)
-    if u64.widen(body.len()) <= MOST_BYTES {
-        return Some(headed(body, alloc))
+    if u64.widen(body.len()) <= room {
+        return Some(take body)
     }
     let Ok(token) = attempt pages_moved(runner, operation: RUN_MOVE, bytes: body.view(), alloc) else {
         return None
     }
-    return Some(framed(Up.Moved(Movement(handle: runner, token: token)), alloc))
-} up_framed
+    return Some(encoded(Up.Moved(Movement(handle: runner, token: token)), alloc))
+} up_encoded
+
+/// The kernel's answer to `up`, an operation the space sends through its runner capability, whose
+/// handle is `runner`, waiting for it in `waits`; none when the kernel takes no such message. Once
+/// the calling task is cancelled the kernel stops the operation, and the call fails with that
+/// cancellation unless the operation has ended first.
+fn kernel_answered(waits: task::Cown[PortWaits], runner: u64, take up: Up, alloc: mem::Alloc) -> Option[PortAnswer] fails task::Cancelled uses wait {
+    let Waiting(id: id, answers: answers) = try await wait_added(waits, alloc)
+    var nothing = mem::Bytes.empty(alloc)
+    var message = word_bytes(id, alloc)
+    var sent = false
+    match up_encoded(up, room: MOST_BYTES - u64.widen(message.len()), runner, alloc) {
+        Some(body) => {
+            mut message.append(body.view())
+            sent = invoke(runner, operation: RUN_UP, args: message.view(), result: mut nothing.view_mut()) == 0
+        }
+        None => {}
+    }
+    if not sent {
+        await when mut waits {
+            discard mut waits.waiting.remove(id)
+        }
+        return None
+    }
+    var receiver = answers
+    let cancellation = match attempt await mut receiver.receive() {
+        Ok(answer) => return answer
+        Err(cancelled) => cancelled
+    }
+    discard invoke(runner, operation: RUN_STOP, args: word_bytes(id, alloc).view(), result: mut nothing.view_mut())
+    var last: Option[PortAnswer] = None
+    discard attempt await take receiver.drain(visit: fn[mut last](take answer: PortAnswer) {
+        last = Some(take answer)
+    })
+    match last {
+        Some(PortAnswer.Cancelled) or None => fail cancellation
+        else => return last
+    }
+} kernel_answered
 
 /// The frame of the answer numbered `id` of an instance's space, as `up_framed` frames it through
 /// the runner capability whose handle is `runner`; when the kernel moves none, a call's reply is
@@ -860,11 +902,11 @@ struct Relaying {
 /// task on `world` as `entry_run` does, resuming from the checkpoint whose
 /// `mem::wire` encoding `input` is and acting through the runner capability of the space's table
 /// whose handle is `runner`, while relaying the requests and calls the kernel sends over the
-/// channel `port` serves to the instance and its answers, and the frames `outgoing` carries, back,
+/// channel `port` serves to the instance and its answers and the calls it makes through ports back,
 /// their handles those the runtime holds through `base` for the entries of the space's table, the
 /// replies to the waits of `waits` reaching them, and serving the ends of `bridges` `told` opens and
 /// tells of, on the executor and allocator `granted` gives; gives how the domain ended.
-fn served_instance(job: sys::load::Job, port: Port, base: Remote, runner: u64, domain: mem::Shared[sys::Abandoner], granted: Base, take world: World, take input: mem::Bytes, up: task::Sender[mem::Bytes], take outgoing: task::Receiver[mem::Bytes], waits: task::Cown[PortWaits], bridges: Bridges, take told: Told) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
+fn served_instance(job: sys::load::Job, port: Port, base: Remote, runner: u64, domain: mem::Shared[sys::Abandoner], granted: Base, take world: World, take input: mem::Bytes, waits: task::Cown[PortWaits], bridges: Bridges, take told: Told) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
     let alloc = granted.alloc
     let exec = granted.exec
     let Ok(checkpoint) = attempt mem::wire::Codec[Option[Checkpoint]].decode(Untrusted.of(input.view()), alloc) else {
@@ -873,6 +915,7 @@ fn served_instance(job: sys::load::Job, port: Port, base: Remote, runner: u64, d
     let task::Channel(sender: requests, receiver: asked) = task::Channel[Asked].bounded(1, alloc)
     let task::Channel(sender: calls, receiver: called) = task::Channel[Called].bounded(QUEUED_CALLS, alloc)
     let task::Channel(sender: answers, receiver: answered) = task::Channel[Routed].bounded(QUEUED_CALLS, alloc)
+    let task::Channel(sender: up, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc)
     let forwarders = sys::Minter[Forwarder, Forwarding, u64].of(Forwarding(base: base, up: up.split(), waits: waits.share(), bridges: bridges.share(), alloc: alloc), alloc)
     defer take forwarders.close()
     let acting = match attempt sys::Runner.served(forwarders.mint(runner)) {

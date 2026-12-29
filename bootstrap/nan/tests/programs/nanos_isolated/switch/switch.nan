@@ -1,0 +1,218 @@
+//! A network of the one host `peer`, holding one listener and one connection at a time, logging whether each connect runs under a header, each close, and how many listeners and connections are held after each release or reset.
+
+/// The nanoseconds between two looks of a waiting operation at what it waits for.
+const LOOK_NS: u64 = 1_000_000
+
+/// The most bytes an end of the connection holds unread.
+const HELD: usize = 16
+
+/// The numbers of the ends of the connection: the one a connect gives and the one an accept does.
+const CLIENT: usize = 0
+
+const SERVER: usize = 1
+
+pub open struct Switch {
+} Switch
+
+impl Switch: sys::Kind[Wires, u64]
+
+impl Switch: sys::NetService
+
+/// What the tasks reaching a switch share.
+pub open struct Wires derives Send {
+    board: hw::SpinLock[Board]
+    clock: sys::Clock
+    log: sys::Log
+} Wires
+
+/// The port listened on, whether the connection waits to be accepted, its ends, and how many of
+/// the listener and the ends are held.
+struct Board derives Copy {
+    port: Option[u16]
+    dialled: bool
+    ends: Array[End, 2]
+    held: u32
+} Board
+
+/// What an end of the connection holds unread, and whether the other end was closed or reset.
+struct End derives Copy {
+    held: Array[u8, HELD]
+    len: usize
+    over: bool
+} End
+
+/// The minter of a switch waiting on `clock` and logging to `log`.
+pub fn open(clock: sys::Clock, log: sys::Log, alloc: mem::Alloc) -> sys::Minter[Switch, Wires, u64] {
+    let board = Board(port: None, dialled: false, ends: Array[End, 2].filled(End.empty()), held: 0)
+    return sys::Minter.of(Wires(board: hw::SpinLock.of(board), clock: clock, log: log), alloc)
+} open
+
+/// The network `minter` serves.
+pub fn network(minter: sys::Minter[Switch, Wires, u64]) -> sys::Net fails sys::Revoked {
+    return try sys::Net.served(minter.mint(0))
+} network
+
+pub fn close(take minter: sys::Minter[Switch, Wires, u64]) {
+    take minter.close()
+} close
+
+fn End.empty() -> End {
+    return End(held: Array[u8, HELD].filled(0), len: 0, over: false)
+} End.empty
+
+/// The board as it stands, `change` giving the one that replaces it.
+fn Switch.turned(self, change: fn(board: Board) -> Board limits notrap, terminates, noalloc, stack 1_024) -> Board fails sys::net::NetError {
+    let found = sys::reach(self, body: fn(wires: Wires, record: u64) => hw::without_irqs(fn(t: hw::IrqsDisabled) => wires.board.with(t, body: fn(mut board: Board) -> Board {
+        let before = board
+        board = change(before)
+        return before
+    })))
+    let Some(before) = found else {
+        fail sys::net::NetError.Revoked(sys::Revoked.Stale)
+    }
+    return before
+} Switch.turned
+
+fn Switch.logged(self, event: Str, value: bool) {
+    discard sys::reach(self, body: fn(wires: Wires, record: u64) {
+        wires.log.info(event, value)
+    })
+} Switch.logged
+
+/// Logs how many of the listener and the ends stay held once one was given back, `given` being the
+/// board until then.
+fn Switch.left(self, given: Result[Board, sys::net::NetError]) {
+    let Ok(before) = given else {
+        return
+    }
+    discard sys::reach(self, body: fn(wires: Wires, record: u64) {
+        wires.log.info("held", value: before.held.wrapping_sub(1))
+    })
+} Switch.left
+
+/// Waits until the board is due another look.
+fn Switch.waited(self) fails sys::net::NetError uses wait {
+    let Some(clock) = sys::reach(self, body: fn(wires: Wires, record: u64) => wires.clock) else {
+        fail sys::net::NetError.Revoked(sys::Revoked.Stale)
+    }
+    try await clock.sleep_ns(LOOK_NS)
+} Switch.waited
+
+/// Gives back the end `conn`, the other hearing that the connection is over.
+fn Switch.ended(self, conn: u64) -> Board fails sys::net::NetError {
+    return try self.turned(fn(board: Board) -> Board {
+        var after = board
+        after.held = board.held.wrapping_sub(1)
+        if conn == 0 {
+            after.ends[SERVER].over = true
+        } else {
+            after.ends[CLIENT].over = true
+        }
+        return after
+    })
+} Switch.ended
+
+pub fn Switch.listen(self, port: u16) -> u64 fails sys::net::NetError limits stack 4_096 {
+    let before = try self.turned(fn(board: Board) -> Board {
+        var after = board
+        if board.port.is_none() {
+            after.port = Some(port)
+            after.held = board.held.wrapping_add(1)
+        }
+        return after
+    })
+    if before.port.is_some() {
+        fail sys::net::NetError.AddressInUse
+    }
+    return 0
+} Switch.listen
+
+pub fn Switch.connect(self, host: Str, port: u16) -> u64 fails sys::net::NetError limits stack 4_096 {
+    if host != "peer" {
+        fail sys::net::NetError.Unreachable
+    }
+    let before = try self.turned(fn(board: Board) -> Board {
+        if board.port != Some(port) {
+            return board
+        }
+        return Board(port: board.port, dialled: true, ends: Array[End, 2].filled(End.empty()), held: board.held.wrapping_add(1))
+    })
+    if before.port != Some(port) {
+        fail sys::net::NetError.Refused
+    }
+    self.logged(event: "connected under a header", value: sys::current_header().is_some())
+    return u64.widen(CLIENT)
+} Switch.connect
+
+pub fn Switch.accept(self, listener: u64) -> u64 fails sys::net::NetError uses wait limits stack 4_096 {
+    loop {
+        let before = try self.turned(fn(board: Board) -> Board {
+            var after = board
+            if board.dialled {
+                after.dialled = false
+                after.held = board.held.wrapping_add(1)
+            }
+            return after
+        })
+        if before.dialled {
+            return u64.widen(SERVER)
+        }
+        try await self.waited()
+    }
+} Switch.accept
+
+pub fn Switch.read(self, conn: u64, mut buf: SliceMut[u8]) -> usize fails sys::net::NetError uses wait limits stack 4_096 {
+    let index = usize.widen(conn % 2)
+    loop {
+        let before = try self.turned(fn(board: Board) -> Board {
+            var after = board
+            after.ends[index % 2].len = 0
+            return after
+        })
+        let end = before.ends[index]
+        if end.len > 0 or end.over {
+            let count = end.len.min(buf.len())
+            for at in 0..<count {
+                buf[at] = end.held[at]
+            }
+            return count
+        }
+        try await self.waited()
+    }
+} Switch.read
+
+pub fn Switch.write(self, conn: u64, data: Slice[u8]) -> usize fails sys::net::NetError limits stack 4_096 {
+    var sent = End(held: Array[u8, HELD].filled(0), len: data.len().min(HELD), over: false)
+    for at in 0..<sent.len {
+        sent.held[at] = data[at]
+    }
+    discard try self.turned(fn(board: Board) -> Board {
+        var after = board
+        if conn == 0 {
+            after.ends[SERVER] = sent
+        } else {
+            after.ends[CLIENT] = sent
+        }
+        return after
+    })
+    return sent.len
+} Switch.write
+
+pub fn Switch.close(self, conn: u64) limits stack 4_096 {
+    self.logged(event: "closed", value: true)
+    discard attempt self.ended(conn)
+} Switch.close
+
+pub fn Switch.reset(self, conn: u64) limits stack 4_096 {
+    self.left(attempt self.ended(conn))
+} Switch.reset
+
+pub fn Switch.release(self, listener: u64) limits stack 4_096 {
+    let released = attempt self.turned(fn(board: Board) -> Board {
+        var after = board
+        after.port = None
+        after.held = board.held.wrapping_sub(1)
+        return after
+    })
+    self.left(released)
+} Switch.release

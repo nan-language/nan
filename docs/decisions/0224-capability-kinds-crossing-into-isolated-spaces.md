@@ -1,6 +1,6 @@
 # 0224. Capability kinds crossing into isolated spaces
 
-Status: accepted; capabilities crossing only to instances superseded by 0227, a kind crossing through bytes alone superseded by 0239
+Status: accepted; capabilities crossing only to instances superseded by 0227, a kind crossing through bytes alone superseded by 0239, `call` crossing the link superseded by 0248
 
 ## Context
 

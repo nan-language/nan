@@ -102,14 +102,19 @@ const RUN_CAPABILITY: u64 = 4
 const RUN_DROP: u64 = 5
 
 /// The operations of the runner capability moving to the kernel the pages holding the encoding of a
-/// message too long for the first channel of the space's link, sending the kernel the message
-/// that channel would carry of a waiting operation a job calls, and naming the account the
-/// runtime runs the job's or instance's tasks on.
+/// message too long for what carries it, sending the kernel an operation of a capability of a
+/// crossing kind or of a network that waits for its answer, after the number of its wait, naming the
+/// account the runtime runs the job's or instance's tasks on, stopping the operation of the number
+/// of a wait, and giving back the listener or connection of a number.
 const RUN_MOVE: u64 = 6
 
 const RUN_UP: u64 = 7
 
 const RUN_CHARGE: u64 = 8
+
+const RUN_STOP: u64 = 9
+
+const RUN_RELEASE: u64 = 10
 
 /// The most bytes the encoding of what crosses into a space's table takes.
 const CARRIED_BYTES: usize = 128
@@ -180,13 +185,15 @@ pub closed enum IsolatedError derives Render {
 } IsolatedError
 
 /// What the kernel serves a job or instance of an isolated space, or the space itself: the
-/// capabilities a world's clock, log, standard streams, random source and file system reach.
+/// capabilities a world's clock, log, standard streams, random source, file system and network
+/// reach, an isolation's own space reaching no network.
 pub closed struct Services derives Copy {
     pub clock: sys::Clock
     pub log: sys::Log
     pub stdio: sys::Stdio
     pub random: sys::Random
     pub fs: sys::Fs
+    pub net: sys::Net
 } Services
 
 /// An isolated space that jobs and instances join as tasks ask: what the tasks of every isolation
@@ -257,12 +264,11 @@ struct Asks {
 /// its space, while it runs the instance of a number, to map the frames of a bridge to it; to open
 /// the ends of bridges for the instance of a number, which starts once they are open; that the end
 /// of a bridge be told its other end wrote or read; to close the end of a bridge; to end the
-/// instance of a number as breaching its link's first channel or a bridge; to give what moved
-/// to the kernel through the runner capability of an instance; to tell the runtime of the job
-/// or instance of a number the result of a waiting operation of a crossing kind's capability it
-/// called through its runner capability; and to take back the frames that moved for the ends of
-/// bridges and the runner capabilities its table no longer names, giving back the frames a job or
-/// instance lent.
+/// instance of a number as breaching its link's first channel or a bridge; to give what moved to
+/// the kernel through the runner capability of an instance; to tell the runtime of the job or
+/// instance of a number the result of an operation it sent through its runner capability; and to
+/// take back the frames that moved for the ends of bridges and the runner capabilities its table no
+/// longer names, giving back the frames a job or instance lent.
 enum Ask {
     Join(Joining)
     Lend(Borrowing)
@@ -282,8 +288,7 @@ struct Repaying {
     reply: task::Sender[mem::List[hw::PhysFrame[4_096]]]
 } Repaying
 
-/// The result of a waiting operation of a crossing kind's capability that the job or instance
-/// numbered `id` called through its runner capability.
+/// The result of an operation the job or instance numbered `id` sent through its runner capability.
 struct Resolution {
     id: u64
     reply: PortReply
@@ -332,6 +337,7 @@ enum Holding derives Copy {
     Stdio(sys::Stdio)
     Random(sys::Random)
     Fs(sys::Fs)
+    Net(sys::Net)
     Tests
     Orders
     Channel(usize)
@@ -396,14 +402,15 @@ struct Granted derives Encode {
 } Granted
 
 /// What crossed into the space's table for a job's or instance's world: the handles of its clock,
-/// log, standard streams, random source and file system, its capabilities, and the ends of the
-/// bridges it calls through.
+/// log, standard streams, random source, file system and network, its capabilities, and the ends of
+/// the bridges it calls through.
 struct Granting derives Encode {
     clock: u64
     log: u64
     stdio: u64
     random: u64
     fs: u64
+    net: u64
     caps: mem::List[Granted]
     ends: mem::List[EndAt]
 } Granting
@@ -848,8 +855,8 @@ fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize
                             link.heard_from(keyed[channel])
                         }
                     }
-                    Some(Notified.Sent(bytes)) => {
-                        discard attempt await posting.send(Work.Sent(take bytes))
+                    Some(Notified.Asked(asked)) => {
+                        discard attempt await posting.send(take asked)
                     }
                     None => return
                 }
@@ -899,16 +906,24 @@ fn trapped_over(take outcome: Result[Ended, sys::load::LoadError], take trap: Op
     return Ok(Ended.Trapped(take given))
 } trapped_over
 
-/// What the kernel does for a job or instance on a task of its own while it runs: call the waiting
-/// operation of a capability of a crossing kind that a message its space sends through its runner
-/// capability encodes, call a port, or such an operation, that an instance's space sends up the
-/// first channel of its link, and end a wait of an instance's holder once the holder releases it.
+/// What the kernel does for a job or instance while it runs: make an operation its space sends
+/// through its runner capability, stop the one whose wait a number names, give back the listener or
+/// connection of a number, call a port that an instance's space sends up the first channel of its
+/// link, and end a wait of an instance's holder once the holder releases it.
 enum Work {
-    Sent(mem::Bytes)
+    Sent(Message)
+    Stopped(u64)
+    Released(u64)
     Called(PortCall)
-    Awaited(Awaiting)
     Waited(Watch)
 } Work
+
+/// A message a space sends through its runner capability: the number of the wait for its answer, and
+/// its encoding.
+struct Message {
+    id: u64
+    bytes: mem::Bytes
+} Message
 
 /// A waiting request of an instance's holder: the number of its wait, and the receiver whose
 /// sender the holder releases to end it.
@@ -924,32 +939,31 @@ struct Working {
     down: task::Sender[mem::Bytes]
 } Working
 
-/// Serves each work `works` carries for the job or instance numbered `job` on a task of its own,
-/// calling through `runner` each port its space calls, sending `down` the frame of each reply and
-/// of each end of a wait, its space's table and its isolation's asks those of `door`.
+/// Serves the works `works` carries for the job or instance numbered `job`, each that waits on a
+/// task of its own, calling through `runner` each port its space calls, sending `down` the frame of
+/// each reply and of each end of a wait, its space's table and its isolation's asks those of
+/// `door`.
 fn worked(take works: task::Receiver[Work], down: task::Sender[mem::Bytes], door: Door, job: u64, runner: sys::Runner, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = works
+    let flows = task::Cown.of(Flows.empty(alloc), alloc)
     try await task::scope(exec, body: fn[mut receiver](s: task::Scope) fails task::Cancelled uses wait {
         loop {
             let Some(work) = try await mut receiver.receive() else {
                 return
             }
             match work {
-                Work.Sent(bytes) => {
-                    discard s.spawn(fn[take bytes]() fails task::Cancelled uses wait {
-                        try await sent_heard(door, id: job, take bytes, alloc)
+                Work.Sent(message) => {
+                    let stop = try await stop_kept(flows, id: message.id, alloc)
+                    discard s.spawn(fn[take message, take stop]() fails task::Cancelled uses wait {
+                        try await sent_heard(door, job, take message, take stop, flows, exec, alloc)
                     })
                 }
+                Work.Stopped(id) => try await operation_stopped(flows, id)
+                Work.Released(number) => try await flow_released(flows, number)
                 Work.Called(called) => {
                     let out = down.split()
                     discard s.spawn(fn[take called, take out]() fails task::Cancelled uses wait {
                         try await ported(take called, runner, table: door.table, job, out, alloc)
-                    })
-                }
-                Work.Awaited(operation) => {
-                    let out = down.split()
-                    discard s.spawn(fn[take operation, take out]() fails task::Cancelled uses wait {
-                        try await kind_awaited(take operation, table: door.table, job, out, alloc)
                     })
                 }
                 Work.Waited(Watch(id: id, stop: stop)) => {
@@ -975,26 +989,27 @@ struct Receivers {
 } Receivers
 
 /// What the task running a space tells the task of one of its jobs or instances: that the space
-/// moved bytes through the channel of an index of its link, or the encoding of a message the space
-/// sent through its runner capability.
+/// moved bytes through the channel of an index of its link, or what the space asked through its
+/// runner capability.
 enum Notified {
     Moved(usize)
-    Sent(mem::Bytes)
+    Asked(Work)
 } Notified
 
-/// Calls the waiting operation of a capability of a crossing kind that the space of `door`'s
-/// isolation sent, `bytes` encoding it, for the job or instance numbered `id`, as one sent up the
-/// first channel of an instance's link, and has the space's runtime told its result; once the space
-/// sends what does not encode such a call, has the job or instance ended as breaching what it
-/// writes.
-fn sent_heard(door: Door, id: u64, take bytes: mem::Bytes, alloc: mem::Alloc) fails task::Cancelled uses wait {
-    let Heard.Up(Up.Awaited(asked)) = try await moved_heard(door, heard: up_of(bytes, alloc), table: door.table, job: id, alloc) else {
-        try await door.asked(Ask.Breach(id))
-        return
+/// Makes the operation of a capability of a crossing kind or of a network that `message`, which the
+/// space of `door`'s isolation sent for the job or instance numbered `job`, encodes, until the
+/// sender of `stop` is released, and has the space's runtime told its result; once the space sends
+/// what does not encode such an operation, has the job or instance ended as breaching what it writes.
+fn sent_heard(door: Door, job: u64, take message: Message, take stop: task::Receiver[u8], flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Message(id: id, bytes: bytes) = message
+    match try await moved_heard(door, heard: up_of(bytes, alloc), table: door.table, job, alloc) {
+        Heard.Up(Up.Awaited(asked)) => {
+            let answer = try await kind_answer(take asked, table: door.table, job, take stop, exec, alloc)
+            try await door.answered(flows, job, id, take answer)
+        }
+        Heard.Up(Up.Networked(asked)) => try await network_served(door, job, id, take asked, take stop, flows, exec, alloc)
+        else => try await door.asked(Ask.Breach(job))
     }
-    let wait = asked.id
-    let answer = try await kind_answer(take asked, table: door.table, job: id, alloc)
-    try await door.asked(Ask.Resolve(Resolution(id: id, reply: PortReply(id: wait, answer: take answer))))
 } sent_heard
 
 /// Maps a link's doorbell, then the inbound and outbound frames of each of its channels but those of
@@ -1105,8 +1120,7 @@ struct Notice {
 } Notice
 
 /// What the runtime of a space is told for a job or instance: of the end of a bridge the instance
-/// holds, or the result of a waiting operation of a crossing kind's capability it called through its
-/// runner capability.
+/// holds, or the result of an operation it sent through its runner capability.
 enum Telling derives Encode {
     Bridge(Bridging)
     Reply(PortReply)
@@ -1459,7 +1473,7 @@ fn admitted(cpu: hw::Ring0, tenant: u64, isolation: Isolation, take joining: Joi
         mut channels.push(table.held_by(job: id, holding: Holding.Channel(index)))
     }
     let acting = table.held_by(job: id, holding: Holding.Runner)
-    let granted = Granting(clock: table.held_by(job: id, holding: Holding.Clock(services.clock)), log: table.held_by(job: id, holding: Holding.Log(services.log)), stdio: table.held_by(job: id, holding: Holding.Stdio(services.stdio)), random: table.held_by(job: id, holding: Holding.Random(services.random)), fs: table.held_by(job: id, holding: Holding.Fs(services.fs)), caps: take crossed, ends: mem::List[EndAt].empty(alloc))
+    let granted = Granting(clock: table.held_by(job: id, holding: Holding.Clock(services.clock)), log: table.held_by(job: id, holding: Holding.Log(services.log)), stdio: table.held_by(job: id, holding: Holding.Stdio(services.stdio)), random: table.held_by(job: id, holding: Holding.Random(services.random)), fs: table.held_by(job: id, holding: Holding.Fs(services.fs)), net: table.held_by(job: id, holding: Holding.Net(services.net)), caps: take crossed, ends: mem::List[EndAt].empty(alloc))
     var unmapping = mem::List[u64].empty(alloc)
     for address in addresses {
         mut unmapping.push(address)
@@ -1811,6 +1825,11 @@ fn Driven.invoked(mut self, cpu: hw::Ring0, tenant: u64, clock: sys::Clock, serv
             }
         }
         Holding.Fs(fs) => return try await filed(mut space, fs, operation, args, target, capacity, files: mut self.files, alloc)
+        Holding.Net(net) => {
+            if operation == NET_LIVE {
+                return net_liveness(net)
+            }
+        }
         Holding.Tests => {
             if operation == TEST_RUN {
                 let jobs = self.jobs
@@ -1842,8 +1861,9 @@ fn Driven.invoked(mut self, cpu: hw::Ring0, tenant: u64, clock: sys::Clock, serv
 
 /// Serves an operation of the runner capability the space holds by `handle` for the job or instance
 /// numbered `job`: moves out the pages holding a message, keeps the account its runtime names it
-/// runs the job's or instance's tasks on, tells the job's or instance's task a message its space
-/// sends, or has its runner serve the operation.
+/// runs the job's or instance's tasks on, tells the job's or instance's task an operation its space
+/// sends, one to stop or a listener or connection to give back, or has its runner serve the
+/// operation.
 fn Driven.runner_invoked(mut self, isolation: Isolation, mut space: sys::load::Space, handle: u64, job: u64, operation: u64, args: Untrusted[mem::Bytes], target: u64, capacity: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> u64 fails task::Cancelled uses wait {
     let alloc = isolation.alloc
     if operation == RUN_MOVE {
@@ -1863,8 +1883,21 @@ fn Driven.runner_invoked(mut self, isolation: Isolation, mut space: sys::load::S
         running.account = account
         return 0
     }
-    if operation == RUN_UP {
-        if (attempt await running.notices.send(Notified.Sent(bytes_of(args.view(), alloc)))).is_ok() {
+    if operation == RUN_UP or operation == RUN_STOP or operation == RUN_RELEASE {
+        let Some(Numbered(number: number, rest: bytes)) = numbered(args, alloc) else {
+            return INVALID
+        }
+        let asked = if operation == RUN_UP {
+            Work.Sent(Message(id: number, bytes: take bytes))
+        } else if operation == RUN_STOP {
+            Work.Stopped(number)
+        } else {
+            Work.Released(number)
+        }
+        let Ok(_) = attempt await running.notices.send(Notified.Asked(take asked)) else {
+            return INVALID
+        }
+        if operation == RUN_UP {
             running.calling = running.calling.saturating_add(1)
         }
         return 0
@@ -2179,7 +2212,7 @@ fn Slot.freed(self) -> Slot limits pure, notrap, terminates {
 
 test taken_back_entries_leave_their_handles_stale for Table.taken_back {
     let world = testing::world()
-    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs), alloc: world.alloc)
+    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs, net: world.net), alloc: world.alloc)
     var earlier = mem::List[u64].empty(world.alloc)
     for _ in 0u64..<MOST_HELD {
         match table.add(job: 1, holding: Holding.Runner) {
@@ -2326,7 +2359,7 @@ fn stale_held(handle: sys::Handle, alloc: mem::Alloc) -> bool {
 
 test full_tables_admit_nothing for Table.admitted {
     let world = testing::world()
-    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs), alloc: world.alloc)
+    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs, net: world.net), alloc: world.alloc)
     var held = mem::List[u64].empty(world.alloc)
     for _ in 0u64..<MOST_HELD {
         match table.add(job: 1, holding: Holding.Runner) {
@@ -2350,7 +2383,7 @@ test full_tables_admit_nothing for Table.admitted {
 
 test crossings_of_one_capability_share_its_entry for Table.released {
     let world = testing::world()
-    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs), alloc: world.alloc)
+    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs, net: world.net), alloc: world.alloc)
     let log = Array[sys::Handle, 1].filled(sys::Handle.of(world.log))
     let shared = crossed_handle(table.admitted(job: 1, handles: log.view(), alloc: world.alloc))
     let again = crossed_handle(table.admitted(job: 1, handles: log.view(), alloc: world.alloc))
@@ -2365,7 +2398,7 @@ test crossings_of_one_capability_share_its_entry for Table.released {
 
 test stale_crossings_give_way_once_the_table_is_full for Table.stale_taken_back {
     let world = testing::world()
-    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs), alloc: world.alloc)
+    let table = Table.of(Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs, net: world.net), alloc: world.alloc)
     var held = mem::List[u64].empty(world.alloc)
     for _ in 0u64..<MOST_HELD {
         match table.add(job: 1, holding: Holding.Runner) {
@@ -3022,6 +3055,13 @@ fn numbered(args: Untrusted[mem::Bytes], alloc: mem::Alloc) -> Option[Numbered] 
     return Some(Numbered(number: leading_word(parts.head), rest: bytes_of(parts.tail, alloc)))
 } numbered
 
+/// The bytes of a word starting a space's arguments, least significant byte first.
+fn word_bytes(word: u64, alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = mem::Bytes.zeroed(8, alloc)
+    mut bytes.view_mut().write_u64_le(0, value: word)
+    return bytes
+} word_bytes
+
 /// The word of 8 bytes a space gives, least significant byte first.
 validator fn leading_word(raw: Untrusted[Slice[u8]]) -> u64 {
     return raw.inspect().u64_le(0)
@@ -3156,13 +3196,13 @@ fn taken_order(alloc: mem::Alloc) -> Option[Taken] {
 } taken_order
 
 /// Runs the job or instance an order starts, in a domain run of `domain`, on a world drawing within
-/// the bytes of the frames it lent, whose log, standard streams, random source and file system the
-/// kernel serves, with the capabilities that crossed for it and its link's channels in its table,
-/// holding the instance of a component entry for the kernel over its link's first channel, serving
-/// the ends of the bridges it starts with and those `notices` tells of and answering its waiting
-/// calls through `waits`, and ends it with the kernel as it ended. Its world's executor and the
-/// one its relays run on derive from one account, which it names to the kernel as the one the
-/// job or instance runs on.
+/// the bytes of the frames it lent, whose log, standard streams, random source, file system and
+/// network the kernel serves, with the capabilities that crossed for it and its link's channels in
+/// its table, holding the instance of a component entry for the kernel over its link's first
+/// channel, serving the ends of the bridges it starts with and those `notices` tells of and
+/// answering its waiting calls through `waits`, and ends it with the kernel as it ended. Its
+/// world's executor and the one its relays run on derive from one account, which it names to the
+/// kernel as the one the job or instance runs on.
 fn begun(order: Taken, domain: mem::Shared[sys::Abandoner], granted: Base, take notices: task::Receiver[Bridging], waits: task::Cown[PortWaits]) fails task::Cancelled uses wait {
     let record = order.record
     let alloc = granted.alloc
@@ -3189,15 +3229,15 @@ fn begun(order: Taken, domain: mem::Shared[sys::Abandoner], granted: Base, take 
     for index in 0u64..<record.port_count {
         mut list.push(port_at(record, index))
     }
-    let task::Channel(sender: up, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc)
     let kinds = task::Cown.of(mem::Map[u64, Ride].empty(alloc), alloc)
-    let remotes = sys::Minter[Remote, Spaced, u64].of(Spaced(alloc: alloc, minted: unminted(alloc), base: hw::SpinLock.of(None), up: up.split(), waits: waits.share(), kinds: kinds.share(), runner: record.runner, clock: granted.clock), alloc)
+    let remotes = sys::Minter[Remote, Spaced, u64].of(Spaced(alloc: alloc, minted: unminted(alloc), base: hw::SpinLock.of(None), waits: waits.share(), kinds: kinds.share(), runner: record.runner, clock: granted.clock), alloc)
     let base = based(remotes)
     let task::Channel(sender: late, receiver: postponed) = task::Channel[Late].bounded(QUEUED_CALLS, alloc)
     let bridges = Bridges(ports: task::Cown.of(mem::Map[u64, Pump].empty(alloc), alloc), kinds: take kinds, routes: task::Cown.of(Routes(next: 0, waiting: mem::Map[u64, Route].empty(alloc)), alloc), late: take late, base: base, clock: granted.clock, alloc: alloc)
     let ports = sys::Minter[Port, Ports, u64].of(Ports(bell: record.bell, list: take list), alloc)
+    let dialers = sys::Minter[Dialer, Dialing, u64].of(Dialing(runner: record.runner, waits: waits.share(), alloc: alloc), alloc)
     var ends = mem::List[EndAt].empty(alloc)
-    let world = attempt remote_world(granted, drawing, record, base, ports, channels_from: record.held, mut ends)
+    let world = attempt remote_world(granted, drawing, record, base, ports, dialers, channels_from: record.held, mut ends)
     let job = record.job
     let id = record.id
     match world {
@@ -3211,11 +3251,12 @@ fn begun(order: Taken, domain: mem::Shared[sys::Abandoner], granted: Base, take 
             }
             let told = Told(initial: take initial, notices: take notices, postponed: take postponed)
             let outcome = match record.held {
-                0 => attempt await served_job(job, runner: record.runner, domain, granted: relaying, world: take given, take input, take outgoing, bridges, take told)
-                else => attempt await served_instance(job, port: ports.mint(0), base, runner: record.runner, domain, granted: relaying, world: take given, take input, up, take outgoing, waits, bridges, take told)
+                0 => attempt await served_job(job, domain, granted: relaying, world: take given, take input, bridges, take told)
+                else => attempt await served_instance(job, port: ports.mint(0), base, runner: record.runner, domain, granted: relaying, world: take given, take input, waits, bridges, take told)
             }
             take remotes.close()
             take ports.close()
+            take dialers.close()
             match outcome {
                 Ok(Ok(how)) => end_with(how, job: id, alloc)
                 Ok(Err(trap)) => end_trapped(trap, job: id, alloc)
@@ -3225,24 +3266,23 @@ fn begun(order: Taken, domain: mem::Shared[sys::Abandoner], granted: Base, take 
         Err(_) => {
             take remotes.close()
             take ports.close()
+            take dialers.close()
             end(ENDS_TRAPPED, detail: ABANDONED, bytes: b"", job: id)
         }
     }
 } begun
 
-/// Runs the job `job` on `world` and `input` as `entry_run` does, sending its kernel through the
-/// runner capability of the space's table whose handle is `runner` each message `outgoing`
-/// carries, which an instance's link's first channel would carry, and serving the ends of `bridges`
+/// Runs the job `job` on `world` and `input` as `entry_run` does, serving the ends of `bridges`
 /// `told` opens and tells of on the executor and allocator `granted` gives; gives how the
 /// domain ended.
-fn served_job(job: sys::load::Job, runner: u64, domain: mem::Shared[sys::Abandoner], granted: Base, take world: World, take input: mem::Bytes, take outgoing: task::Receiver[mem::Bytes], bridges: Bridges, take told: Told) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
+fn served_job(job: sys::load::Job, domain: mem::Shared[sys::Abandoner], granted: Base, take world: World, take input: mem::Bytes, bridges: Bridges, take told: Told) -> Result[Ended, sys::Trap] fails task::Cancelled uses wait {
     let alloc = granted.alloc
     let exec = granted.exec
-    var given = Some(Launched(world: take world, input: take input, outgoing: take outgoing))
+    var given = Some(Launched(world: take world, input: take input))
     var telling = Some(take told)
     var outcome: Result[Ended, sys::Trap] = Ok(Ended.Cancelled)
     try await task::scope(exec, body: fn[mut given, mut telling, mut outcome](s: task::Scope) fails task::Cancelled uses wait {
-        let Some(Launched(world: launched, input: fed, outgoing: sending)) = mut given.extract() else {
+        let Some(Launched(world: launched, input: fed)) = mut given.extract() else {
             return
         }
         let Some(Told(initial: open, notices: noticing, postponed: replying)) = mut telling.extract() else {
@@ -3251,19 +3291,6 @@ fn served_job(job: sys::load::Job, runner: u64, domain: mem::Shared[sys::Abandon
         let unserved = task::Channel[Called].bounded(1, alloc).sender
         discard s.spawn(fn[take open, take noticing, take replying, take unserved]() fails task::Cancelled uses wait {
             try await bridges_served(initial: take open, notices: take noticing, late: take replying, bridges, calls: unserved, exec)
-        })
-        discard s.spawn(fn[take sending]() fails task::Cancelled uses wait {
-            var receiver = sending
-            loop {
-                let Some(frame) = try await mut receiver.receive() else {
-                    return
-                }
-                let Some(parts) = frame.view().split_at(FRAME_HEAD) else {
-                    continue
-                }
-                var nothing = mem::Bytes.empty(alloc)
-                discard invoke(runner, operation: RUN_UP, args: parts.tail, result: mut nothing.view_mut())
-            }
         })
         outcome = try await entry_run(job, domain, world: take launched, input: take fed, exec, alloc)
         s.cancel()
@@ -3289,21 +3316,19 @@ fn entry_run[I: Send](job: sys::load::Job, domain: mem::Shared[sys::Abandoner], 
     }
 } entry_run
 
-/// What a job of a space owns: its world, its input and the receiver of the messages to send its
-/// kernel.
+/// What a job of a space owns: its world and its input.
 struct Launched {
     world: World
     input: mem::Bytes
-    outgoing: task::Receiver[mem::Bytes]
 } Launched
 
 /// The world of a job or instance of a space: the allocator and executor `drawing` gives, its clock, log,
-/// standard streams, random source and file system served by the kernel through the handles that
-/// crossed for it, its clock and random source each stale from the start when the kernel's is
-/// stale, its network denied, and its table holding each capability that crossed for it under its
+/// standard streams, random source, file system and network served by the kernel through the handles
+/// that crossed for it, its clock, random source and network each stale from the start when the
+/// kernel's is stale, and its table holding each capability that crossed for it under its
 /// key, then each channel of its link from the index `channels_from` as a standard stream under the
 /// channel's key.
-fn remote_world(granted: Base, drawing: Base, record: Start, base: Remote, ports: sys::Minter[Port, Ports, u64], channels_from: u64, mut ends: mem::List[EndAt]) -> World fails sys::Revoked {
+fn remote_world(granted: Base, drawing: Base, record: Start, base: Remote, ports: sys::Minter[Port, Ports, u64], dialers: sys::Minter[Dialer, Dialing, u64], channels_from: u64, mut ends: mem::List[EndAt]) -> World fails sys::Revoked {
     var given = mem::Bytes.zeroed(usize.widen(record.granted_len), alloc: granted.alloc)
     trusted "the kernel writes what crossed for the world, `granted_len` bytes, at `granted`" {
         hw::Ptr[u8].of_addr(usize.widen(record.granted)).copy(hw::Ptr.of_view_mut(mut given.view_mut()), count: usize.widen(record.granted_len))
@@ -3321,6 +3346,7 @@ fn remote_world(granted: Base, drawing: Base, record: Start, base: Remote, ports
     let held_random = try Cap[sys::Random].held(base, handle: grants.random, serve: served_random)
     let source = try Cap[sys::Random].revoked_if(held_random, revoked: kernel_answer(grants.random, operation: FILL, alloc: granted.alloc) == STALE)
     let files = try Cap[sys::Fs].held(base, handle: grants.fs, serve: served_fs)
+    let network = try Cap[sys::Net].revoked_if(try sys::Net.served(dialers.mint(grants.net)), revoked: kernel_answer(grants.net, operation: NET_LIVE, alloc: granted.alloc) == STALE)
     var caps = Caps.empty(granted.alloc)
     for grant in grants.caps {
         match minted_for(base, crossed: grant.carried) {
@@ -3341,7 +3367,7 @@ fn remote_world(granted: Base, drawing: Base, record: Start, base: Remote, ports
         }
         Cap[sys::Stdio].put(mut caps, key: named.as_str(), capability: channel)
     }
-    return World(alloc: drawing.alloc, exec: drawing.exec, clock: clock, random: source, log: logs, stdio: streams, fs: files, net: sys::Net.denied(), caps: take caps)
+    return World(alloc: drawing.alloc, exec: drawing.exec, clock: clock, random: source, log: logs, stdio: streams, fs: files, net: network, caps: take caps)
 } remote_world
 
 /// `capability`, or when `revoked` a revoked capability deriving from it.
@@ -3390,15 +3416,14 @@ fn end_trapped(trap: sys::Trap, job: u64, alloc: mem::Alloc) {
 
 /// What the capabilities a space's runtime holds by the kernel's handles share: the runtime's
 /// allocator, what it minted for the last handle of each slot of the space's table it received, the
-/// remote capability it mints those from, none until it is set, the sender of the frames an
-/// instance's space sends up, the waits of its calls that wait for the kernel's reply, the ends of
-/// bridges carrying the calls of capabilities of crossing kinds by their handles, the handle of its
-/// runner capability, and the runtime's clock, which times the sleeps of the clocks it holds.
+/// remote capability it mints those from, none until it is set, the waits of its calls that wait
+/// for the kernel's reply, the ends of bridges carrying the calls of capabilities of crossing kinds
+/// by their handles, the handle of its runner capability, and the runtime's clock, which times the
+/// sleeps of the clocks it holds.
 struct Spaced {
     alloc: mem::Alloc
     minted: hw::SpinLock[mem::List[Option[Minted]]]
     base: hw::SpinLock[Option[Remote]]
-    up: task::Sender[mem::Bytes]
     waits: task::Cown[PortWaits]
     kinds: task::Cown[mem::Map[u64, Ride]]
     runner: u64
@@ -3621,10 +3646,9 @@ fn handle_named(base: Remote, minted: sys::Handle) -> Option[u64] {
 test later_handles_of_a_slot_revoke_what_was_minted_for_earlier_ones for held_for {
     let world = testing::world()
     let alloc = world.alloc
-    let task::Channel(sender: up, receiver: _) = task::Channel[mem::Bytes].bounded(1, alloc)
     let waits = task::Cown.of(PortWaits(next: 0, waiting: mem::Map[u64, task::Sender[PortAnswer]].empty(alloc)), alloc)
     let kinds = task::Cown.of(mem::Map[u64, Ride].empty(alloc), alloc)
-    let remotes = sys::Minter[Remote, Spaced, u64].of(Spaced(alloc: alloc, minted: unminted(alloc), base: hw::SpinLock.of(None), up: take up, waits: take waits, kinds: take kinds, runner: 0, clock: world.clock), alloc)
+    let remotes = sys::Minter[Remote, Spaced, u64].of(Spaced(alloc: alloc, minted: unminted(alloc), base: hw::SpinLock.of(None), waits: take waits, kinds: take kinds, runner: 0, clock: world.clock), alloc)
     let base = based(remotes)
     let one = held_log(base, handle: 3, otherwise: world.log)
     let again = held_log(base, handle: 3, otherwise: world.log)
@@ -3804,10 +3828,10 @@ struct Rooted derives Copy {
 } Rooted
 
 fn Remote.call(self, operation: u64, args: Untrusted[Slice[u8]], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError uses wait limits stack 4_096 {
-    let Some(uplink) = sys::reach(self, body: fn(state: Spaced, handle: u64) => Uplink(base: state.based(), up: state.up.split(), waits: state.waits.share(), kinds: state.kinds.share(), runner: state.runner, handle: handle)) else {
+    let Some(uplink) = sys::reach(self, body: fn(state: Spaced, handle: u64) => Uplink(base: state.based(), waits: state.waits.share(), kinds: state.kinds.share(), runner: state.runner, handle: handle)) else {
         fail sys::CrossError.Revoked(sys::Revoked.Stale)
     }
-    let Uplink(base: rooted, up: up, waits: waits, kinds: kinds, runner: runner, handle: handle) = uplink
+    let Uplink(base: rooted, waits: waits, kinds: kinds, runner: runner, handle: handle) = uplink
     let Some(base) = rooted else {
         fail sys::CrossError.Revoked(sys::Revoked.Stale)
     }
@@ -3832,9 +3856,7 @@ fn Remote.call(self, operation: u64, args: Untrusted[Slice[u8]], handles: Slice[
             None => {}
         }
     }
-    let Waiting(id: id, answers: answers) = try await wait_added(waits, alloc)
-    let frame = up_framed(Up.Awaited(Awaiting(id: id, handle: handle, operation: operation, header: header_bytes(sys::current_header()), call: Naming(bytes: take given, handles: take named))), runner, alloc)
-    let answered = try await answer_awaited(up, waits, id, take frame, take answers)
+    let answered = try await kernel_answered(waits, runner, up: Up.Awaited(Awaiting(handle: handle, operation: operation, header: header_bytes(sys::current_header()), call: Naming(bytes: take given, handles: take named))), alloc)
     return try crossed_reply(take answered, base, alloc)
 } Remote.call
 
@@ -3853,12 +3875,11 @@ fn crossed_reply(take answered: Option[PortAnswer], base: Remote, alloc: mem::Al
 } crossed_reply
 
 /// What reaching a remote capability gives for an operation that waits for the kernel's reply: the
-/// remote capability the runtime mints what it receives from, the sender of the frames the space
-/// sends up, the waits for the kernel's replies, the ends of bridges carrying the calls of
-/// capabilities of crossing kinds, the handle of the runner capability and the capability's own.
+/// remote capability the runtime mints what it receives from, the waits for the kernel's replies,
+/// the ends of bridges carrying the calls of capabilities of crossing kinds, the handle of the
+/// runner capability and the capability's own.
 struct Uplink {
     base: Option[Remote]
-    up: task::Sender[mem::Bytes]
     waits: task::Cown[PortWaits]
     kinds: task::Cown[mem::Map[u64, Ride]]
     runner: u64

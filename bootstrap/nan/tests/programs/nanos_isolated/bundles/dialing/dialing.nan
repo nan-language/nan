@@ -1,0 +1,91 @@
+//! Listens, connects to its own listener and logs what each end of the connection gives, then divides by its input, a trap leaving the listener and an end of the connection open.
+
+pub closed enum DialError derives Render {
+    Net(sys::net::NetError) from
+    Cancelled(task::Cancelled) from
+} DialError
+
+const LISTENED: u16 = 4_100
+
+/// The milliseconds after which a wait nothing ends is given up.
+const PATIENCE_MS: u64 = 20
+
+fn main(take world: nanos::World, take input: u32) -> u32 fails DialError uses wait {
+    let net = world.net
+    let log = world.log
+    let clock = world.clock
+    discard try await net.listen(LISTENED)
+    var listener = try await net.listen(LISTENED)
+    log.info("listened twice", value: (attempt await net.listen(LISTENED)).is_ok())
+    log.info("refused elsewhere", value: try await refused(net, host: "elsewhere", port: LISTENED))
+    log.info("refused by no listener", value: try await refused(net, host: "peer", port: LISTENED + 1))
+    let hurried = try await task::within(clock, ms: PATIENCE_MS, body: fn[mut listener]() fails sys::net::NetError uses wait {
+        let conn = try await mut listener.accept()
+        take conn.abandon()
+    })
+    log.info("accepted before a connect", value: hurried.is_some())
+    var quotient: u32 = 0
+    try await task::scope(world.exec, body: fn[mut listener, mut quotient](s: task::Scope) fails DialError uses wait {
+        discard s.spawn(fn() fails DialError uses wait {
+            try await sys::run_headed(sys::Header(bytes: Array[u8, 32].filled(7)), body: fn() fails DialError uses wait {
+                try await called(net, clock, log)
+            })
+        })
+        var conn = try await mut listener.accept()
+        defer take conn.abandon()
+        loop {
+            let read = try await heard(mut conn)
+            log.info("server read", value: read)
+            if read == 0 {
+                break
+            }
+            discard try await mut conn.write(b"echo")
+        }
+        quotient = 100 / input
+    })
+    return quotient
+} main
+
+/// Whether nothing listens on `port` of `host`, rather than `host` being unreachable.
+fn refused(net: sys::Net, host: Str, port: u16) -> bool fails DialError uses wait {
+    match attempt await net.connect(host, port) {
+        Ok(conn) => {
+            take conn.abandon()
+            return false
+        }
+        Err(error) => match error {
+            sys::net::NetError.Refused => return true
+            sys::net::NetError.Unreachable => return false
+            else => fail DialError.Net(take error)
+        }
+    }
+} refused
+
+/// Connects, reads the echo of what it writes, gives up on a read nothing answers, then reads the
+/// echo of a later write whole and closes the connection.
+fn called(net: sys::Net, clock: sys::Clock, log: sys::Log) fails DialError uses wait {
+    var conn = try await net.connect("peer", port: LISTENED)
+    let exchanged = attempt await exchange(mut conn, clock, log)
+    try await take conn.close()
+    match exchanged {
+        Ok(_) => {}
+        Err(error) => fail error
+    }
+} called
+
+fn exchange(mut conn: sys::net::Conn, clock: sys::Clock, log: sys::Log) fails DialError uses wait {
+    discard try await mut conn.write(b"ping!")
+    log.info("client read", value: try await heard(mut conn))
+    let hurried = try await task::within(clock, ms: PATIENCE_MS, body: fn[mut conn]() -> usize fails DialError uses wait {
+        return try await heard(mut conn)
+    })
+    log.info("client read before a write", value: hurried.is_some())
+    discard try await mut conn.write(b"late")
+    log.info("client read", value: try await heard(mut conn))
+} exchange
+
+/// How many bytes a read of `conn` gives.
+fn heard(mut conn: sys::net::Conn) -> usize fails DialError uses wait {
+    var buf = Untrusted.of(Array[u8, 16].filled(0))
+    return try await mut conn.read(mut buf.view_mut())
+} heard

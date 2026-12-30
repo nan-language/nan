@@ -1003,24 +1003,19 @@ fn carve_from(
             let taken = fx.b.ins().select(shared, bytes, rounded);
             let least = fx.ptr(GRANULE);
             let aligned = fx.b.ins().umax(align, least);
-            let address = fresh(lo, fx, pool, handle, taken, aligned, domain);
-            let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, address, 0);
-            fx.when(present, |fx| {
-                let record = fx.load(PTR, pool, pool::CHUNK);
-                let mark = mark_at(fx, record, address);
-                let named = fx.b.ins().iadd_imm_s(index, 1);
-                let unshared = fx.ptr(UNSHARED as u64);
-                let named = fx.b.ins().select(shared, named, unshared);
-                let named = fx.b.ins().ireduce(types::I8, named);
-                fx.store(named, mark, 0);
-            });
-            vec![address]
+            let named = fx.b.ins().iadd_imm_s(index, 1);
+            let unshared = fx.ptr(UNSHARED as u64);
+            let named = fx.b.ins().select(shared, named, unshared);
+            let named = fx.b.ins().ireduce(types::I8, named);
+            vec![fresh(lo, fx, pool, handle, taken, aligned, named, domain)]
         },
     )[0]
 }
 
-/// Carves `size` fresh bytes aligned to `align` from the chunk a pool holds, drawing a new chunk
-/// with its marks when it lacks room; zero on exhaustion.
+/// Carves `size` fresh bytes aligned to `align`, marked `named`, from the chunk a pool holds, or
+/// from a new chunk when it lacks room; zero on exhaustion. The pool then holds the one of both
+/// with the most room left.
+#[allow(clippy::too_many_arguments)]
 fn fresh(
     lo: &mut Lowering,
     fx: &mut Fx,
@@ -1028,6 +1023,7 @@ fn fresh(
     handle: Value,
     size: Value,
     align: Value,
+    named: Value,
     domain: Value,
 ) -> Value {
     let current = fx.load(PTR, pool, pool::CHUNK);
@@ -1075,14 +1071,30 @@ fn fresh(
             let live = fx.load(PTR, record, chunk::LIVE);
             let live = fx.b.ins().iadd_imm_s(live, 1);
             fx.store(live, record, chunk::LIVE);
+            let drawn = fx.b.ins().bxor_imm_s(fits, 1);
+            fx.when(drawn, |fx| {
+                let roomier = fx.choose(
+                    has_chunk,
+                    &[types::I8],
+                    |fx| {
+                        let used = fx.load(PTR, current, chunk::USED);
+                        vec![fx.b.ins().icmp(IntCC::UnsignedLessThan, end, used)]
+                    },
+                    |fx| vec![fx.int(types::I8, 1)],
+                )[0];
+                fx.when(roomier, |fx| fx.store(record, pool, pool::CHUNK));
+            });
             let base = fx.load(PTR, record, chunk::BASE);
-            vec![fx.b.ins().iadd(base, offset)]
+            let address = fx.b.ins().iadd(base, offset);
+            let mark = mark_at(fx, record, address);
+            fx.store(named, mark, 0);
+            vec![address]
         },
         |fx| vec![fx.ptr(0)],
     )[0]
 }
 
-/// Makes a chunk just drawn, with its marks, the one a pool carves.
+/// Gives a pool a chunk just drawn, with its marks.
 fn join_pool(lo: &mut Lowering, fx: &mut Fx, record: Value, pool: Value) {
     let size = fx.ptr(GRANULES);
     let marks = lo.record_alloc(fx, size);
@@ -1092,7 +1104,6 @@ fn join_pool(lo: &mut Lowering, fx: &mut Fx, record: Value, pool: Value) {
     });
     fx.store(marks, record, chunk::MARKS);
     fx.store(pool, record, chunk::POOL);
-    fx.store(record, pool, pool::CHUNK);
     let count = fx.load(PTR, pool, pool::COUNT);
     let count = fx.b.ins().iadd_imm_s(count, 1);
     fx.store(count, pool, pool::COUNT);
@@ -1142,6 +1153,7 @@ fn add_pool(lo: &mut Lowering, fx: &mut Fx, domain: Value, handle: Value) -> Val
         |lo, fx| {
             let pool = pool_record(lo, fx);
             join_pool(lo, fx, record, pool);
+            fx.store(record, pool, pool::CHUNK);
             fx.store(handle, pool, pool::CELL);
             fx.store(domain, pool, pool::DOMAIN);
             let cell = cell_record(lo, fx, handle);

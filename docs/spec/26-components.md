@@ -1008,7 +1008,7 @@ operation_param = IDENT ":" type_expr ;
 - The clause region of an operation holds `requires`, `ensures`, `undo` and `todo` clauses, over the operation's parameters and, in `ensures`, `result`. Any other clause, or a `todo` clause holding an example clause, is an error (`component.operation-clause`).
 - The **summary type**, written after `summary`, implements Encode and is Copy; any other is an error (`component.summary-type`).
 
-A protocol P is a type with no generic parameters. It is Send, never linear, Copy, a view or AnyBits, and Inert when the parameter types of its operations are. A value of P is a message of one of its one-way operations: `P.op(p: v, ...)` builds the message of the one-way operation `op` holding its arguments, labelled by the operation's parameter names and marked as construction values are ([construction](04-types.md#construction)), where the operation is visible. Naming a request so is an error (`component.request-value`). In patterns, P is an [open enum](04-types.md#closed-and-open-types) whose variants are its operations, each holding its parameters as labelled payloads, or nothing without parameters: `P.op(p: q, ...)` matches the messages of `op` where the operation is visible, such as those [`decode_any`](#wire-encoding) gives.
+A protocol P is a type with no generic parameters. It is Send, never linear, Copy, a view or AnyBits, and Inert when the parameter types of its operations are. A value of P is a message of one of its one-way operations: `P.op(p: v, ...)` builds the message of the one-way operation `op` holding its arguments, labelled by the operation's parameter names and marked as construction values are ([construction](04-types.md#construction)), those after the first [punned](06-statements-expressions.md#arguments-and-labels) as a call's are, where the operation is visible. Naming a request so is an error (`component.request-value`). In patterns, P is an [open enum](04-types.md#closed-and-open-types) whose variants are its operations, each holding its parameters as labelled payloads, or nothing without parameters: `P.op(p: q, ...)` matches the messages of `op` where the operation is visible, such as those [`decode_any`](#wire-encoding) gives.
 
 ```nan
 pub closed enum Missing derives Render, Encode {
@@ -1065,6 +1065,16 @@ pub fn added(message: Tally) -> u32
         Tally.reset => 0
     }
 } added
+```
+
+```nan
+pub protocol Timer {
+    pub fn begin(id: u32, version: u64) limits traceless
+} Timer
+
+pub fn beginning(id: u32, version: u64) -> Timer = Timer.begin(id: id, version)
+
+pub fn restarting(id: u32) -> Timer = Timer.begin(id, version: 0) // error: type.unlabelled-field
 ```
 
 ```nan

@@ -2499,8 +2499,15 @@ impl Body<'_, '_> {
         let mut named: Vec<String> = Vec::new();
         let mut failed = false;
         let mut wrapped = false;
-        for arg in args {
-            let (name, ty) = if labelled {
+        let message = matches!(sig.kind, SigKind::Protocol { .. });
+        for (index, arg) in args.iter().enumerate() {
+            let punned = (message && index > 0 && arg.label.is_none())
+                .then(|| self.punned_name(&arg.value))
+                .flatten()
+                .and_then(|name| fields.iter().find(|(field, _)| field == name));
+            let (name, ty) = if let Some((name, ty)) = punned {
+                (name.clone(), ty.clone())
+            } else if labelled {
                 let Some(label) = arg.label_name() else {
                     let named_elsewhere = |name: &str| {
                         args.iter()
@@ -2548,15 +2555,17 @@ impl Body<'_, '_> {
                     };
                     self.ck.record_label(item, name, label);
                 }
-                if named.contains(name) {
-                    self.report(arg.token, Code::TypeDuplicateLabel);
-                    failed = true;
-                }
-                named.push(name.clone());
                 (name.clone(), ty.clone())
             } else {
                 fields[0].clone()
             };
+            if labelled {
+                if named.contains(&name) {
+                    self.report(arg.token, Code::TypeDuplicateLabel);
+                    failed = true;
+                }
+                named.push(name.clone());
+            }
             let (marker, value) = self.marked_value(&arg.value);
             let chain = marker.is_some() && self.is_chain(value);
             let pattern = infer.subst.ty(&ty);

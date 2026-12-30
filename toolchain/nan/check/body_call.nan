@@ -65,10 +65,12 @@ enum UnknownCall {
     Typed(TExpr)
 } UnknownCall
 
-/// The fields a construction gives values to, and whether its values are labelled.
+/// The fields a construction gives values to, whether its values are labelled, and whether those
+/// after the first may be punned, as a message's may.
 struct ConstructionFields {
     fields: mem::List[LabelledTy]
     labelled: bool
+    punned: bool
 } ConstructionFields
 
 /// The field of a DMA buffer's bytes layout an access names: its index and type.
@@ -3324,7 +3326,7 @@ fn Body.construction_fields(
                         mut fields.push(LabelledTy(name: text::String.of(field.name.as_str(), alloc), ty: field.ty))
                     }
                 }
-                return Some(ConstructionFields(fields: take fields, labelled: true))
+                return Some(ConstructionFields(fields: take fields, labelled: true, punned: false))
             }
         }
         SigKind.Layout(fields: declared, tags: _, bits: _) => {
@@ -3332,7 +3334,7 @@ fn Body.construction_fields(
                 for field in declared {
                     mut fields.push(LabelledTy(name: text::String.of(field.name.as_str(), alloc), ty: field.ty))
                 }
-                return Some(ConstructionFields(fields: take fields, labelled: true))
+                return Some(ConstructionFields(fields: take fields, labelled: true, punned: false))
             }
         }
         SigKind.Enum(variants: variants) => {
@@ -3356,7 +3358,7 @@ fn Body.construction_fields(
                         }
                         else => {}
                     }
-                    return Some(ConstructionFields(fields: take fields, labelled: true))
+                    return Some(ConstructionFields(fields: take fields, labelled: true, punned: true))
                 }
                 None => {}
             }
@@ -3386,7 +3388,7 @@ fn Body.construction_payload(mut self, token: u32, payload: Payload, args: Slice
                 return None
             }
             mut fields.push(LabelledTy(name: text::String.empty(alloc), ty: ty))
-            return Some(ConstructionFields(fields: take fields, labelled: false))
+            return Some(ConstructionFields(fields: take fields, labelled: false, punned: false))
         }
         Payload.Labelled(labelled) => {
             if args.len() == 0 {
@@ -3396,7 +3398,7 @@ fn Body.construction_payload(mut self, token: u32, payload: Payload, args: Slice
             for field in labelled {
                 mut fields.push(LabelledTy(name: text::String.of(field.name.as_str(), alloc), ty: field.ty))
             }
-            return Some(ConstructionFields(fields: take fields, labelled: true))
+            return Some(ConstructionFields(fields: take fields, labelled: true, punned: false))
         }
     }
 } Body.construction_payload
@@ -3417,10 +3419,11 @@ fn Body.construction_values(
     var values = mem::List[TLabelled].empty(alloc)
     var named = mem::List[text::String].empty(alloc)
     var failed = false
-    for arg in args {
+    for at in 0..<args.len() {
+        let arg = args[at]
         var field: usize = 0
         if fields.labelled {
-            let Some(index) = mut self.labelled_value(item, variant, arg, args, fields: fields.fields.view()) else {
+            let Some(index) = mut self.labelled_value(item, variant, arg, args, fields: fields.fields.view(), punned: fields.punned and at > 0) else {
                 failed = true
                 continue
             }
@@ -3449,8 +3452,8 @@ fn Body.construction_values(
 } Body.construction_values
 
 /// The field a labelled construction value gives, by the index among `fields` of the field
-/// its label names, recording the label of a struct field; none when it has no label or names
-/// no field, which is reported, its value skimmed.
+/// its label names, or its value when `punned`, recording the label of a struct field; none when it
+/// has no label or names no field, which is reported, its value skimmed.
 fn Body.labelled_value(
     mut self,
     item: ty::ItemId,
@@ -3458,6 +3461,7 @@ fn Body.labelled_value(
     arg: ast::Arg,
     args: Slice[ast::Arg],
     fields: Slice[LabelledTy],
+    punned: bool,
     ) -> Option[usize]
     ensures match result {
         Some(index) => index < fields.len()
@@ -3465,6 +3469,13 @@ fn Body.labelled_value(
     }
 {
     let ck = self.ck.share()
+    if punned and arg.label.is_none() {
+        for index in 0..<fields.len() {
+            if self.punned(arg.value, name: fields[index].name.as_str()) {
+                return Some(index)
+            }
+        }
+    }
     let Some(label) = arg.label_name() else {
         var fixes = mem::List[diagnostic::Fix].empty(ck.alloc())
         match arg.value.kind {

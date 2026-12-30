@@ -174,6 +174,22 @@ pub fn next(count: u32) -> u32 {
 } next
 ```
 
+```nan
+pub interface Leveled {
+    fn level(self) -> u32
+} Leveled
+
+pub closed struct Gauge {
+    pub held: u32
+} Gauge
+
+impl Gauge: Leveled
+
+pub fn Gauge.level(self) -> u32 {
+    let = self.held // error: syntax.unexpected-token
+} Gauge.level
+```
+
 ## Order and names
 
 Item order carries no meaning. An item may name any item of its module and any item of another module visible to it, wherever that item is written. Moving an item within its file or to another source file of the same module changes the meaning and acceptance of no item.

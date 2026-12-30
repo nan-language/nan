@@ -105,7 +105,9 @@ impl Checker<'_> {
                 .collect(),
         };
         if (required.iter()).any(|name| self.implementing_function(item, name).is_none()) {
-            self.report(item, token, Code::InterfaceMissingMethod);
+            if !self.silenced_in(item, module) {
+                self.report(item, token, Code::InterfaceMissingMethod);
+            }
             return true;
         }
         let target_package = target_module.map(|target| self.db.module(target).package);

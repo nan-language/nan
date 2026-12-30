@@ -52,13 +52,7 @@ fn a_bundle_build_reports_the_errors_of_its_package_before_encoding_it() {
     let reported: Vec<(Code, Option<u32>)> = (built.diagnostics.iter())
         .map(|diagnostic| (diagnostic.code, diagnostic.line))
         .collect();
-    assert_eq!(
-        reported,
-        [
-            (Code::SyntaxUnexpectedToken, Some(4)),
-            (Code::InterfaceMissingMethod, Some(19))
-        ]
-    );
+    assert_eq!(reported, [(Code::SyntaxUnexpectedToken, Some(4))]);
     assert!(built.image.is_none());
 }
 

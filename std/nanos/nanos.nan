@@ -129,12 +129,13 @@ pub open linear struct Instance derives Send {
     alloc: mem::Alloc
 } Instance
 
-/// The inbox of an instance, carrying encoded calls to it, and where the instance runs when it runs
-/// in an isolated space.
+/// The inbox of an instance, carrying encoded calls and messages to it, and where the instance runs
+/// when it runs in an isolated space.
 pub open struct Inbox derives Send {
     calls: task::Sender[Called]
     waits: task::Cown[Waits]
     placed: Option[Placement]
+    alloc: mem::Alloc
 } Inbox
 
 pub closed struct Checkpoint derives Encode {
@@ -150,10 +151,11 @@ pub closed struct Stepped {
 } Stepped
 
 /// A message an instance's component sent itself, taken before any handler ran for it: its
-/// operation's number, its header, the nanoseconds left before it would enter the intake, and the
-/// encoding of the call it makes.
+/// operation's number and class, its header, the nanoseconds left before it would enter the intake,
+/// and the encoding of the call it makes.
 pub closed struct SentCall {
     pub operation: u16
+    pub class: sys::Reversibility
     pub header: Option[sys::Header]
     pub delay_ns: u64
     pub encoding: sys::Encoded
@@ -197,7 +199,7 @@ pub fn Instance.domain(self) -> mem::Shared[sys::Abandoner] {
 } Instance.domain
 
 pub fn Instance.inbox(self) -> Inbox {
-    return Inbox(calls: self.calls.split(), waits: self.waits.share(), placed: self.placed)
+    return Inbox(calls: self.calls.split(), waits: self.waits.share(), placed: self.placed, alloc: self.alloc)
 } Instance.inbox
 
 pub fn Instance.step(mut self) -> bool fails InstanceError uses wait {
@@ -309,11 +311,21 @@ pub fn Instance.abandon(take self) {
 } Instance.abandon
 
 pub fn Inbox.call(self, hash: sys::ProtocolHash, request: u64, take encoding: sys::Encoded, alloc: mem::Alloc) -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
+    return try await self.carry(Some(Terms(hash: hash, request: request)), take encoding, alloc)
+} Inbox.call
+
+pub fn Inbox.post(self, take encoding: sys::Encoded) fails sys::CallError[Never] uses wait {
+    discard try await self.carry(None, take encoding, alloc: self.alloc)
+} Inbox.post
+
+/// Has the instance serve the call `encoding` on `terms`, or take the message it encodes when `terms`
+/// is none, under the calling task's header, giving the reply of a call.
+fn Inbox.carry(self, terms: Option[Terms], take encoding: sys::Encoded, alloc: mem::Alloc) -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
     let Some(awaited) = try await awaiting(self.waits, alloc) else {
         fail sys::CallError.Closed(task::SendError.Closed)
     }
     let Awaited(id: id, answers: receiver) = awaited
-    try await self.calls.send(Called(id: id, hash: hash, request: request, header: sys::current_header(), encoding: take encoding, alloc: alloc))
+    try await self.calls.send(Called(id: id, terms: terms, header: sys::current_header(), encoding: take encoding, alloc: alloc))
     var answers = receiver
     let Some(Answer.Served(served)) = try await mut answers.receive() else {
         fail sys::CallError.Closed(task::SendError.Closed)
@@ -322,9 +334,9 @@ pub fn Inbox.call(self, hash: sys::ProtocolHash, request: u64, take encoding: sy
         Ok(reply) => return reply
         Err(failure) => fail failure
     }
-} Inbox.call
+} Inbox.carry
 
-/// The encoded calls an instance's inboxes may hold before its task takes them.
+/// The encoded calls and messages an instance's inboxes may hold before its task takes them.
 const QUEUED_CALLS: usize = 16
 
 /// What `hold` gives the task of an instance's domain.
@@ -412,13 +424,18 @@ enum Answer {
     Served(Result[Option[sys::Encoded], sys::CallError[Never]])
 } Answer
 
-/// An encoded call an inbox carries: the number of its wait, its protocol hash, the number its
-/// holder gives it, the header it is served under, its encoding and the allocator its reply is
-/// drawn through.
-struct Called {
-    id: u64
+/// The terms an encoded call is served on: its protocol hash and the number its holder gives it.
+struct Terms derives Copy, Encode {
     hash: sys::ProtocolHash
     request: u64
+} Terms
+
+/// An encoded call an inbox carries: the number of its wait, the terms it is served on, none for the
+/// encoding of a message posted, the header it is served or posted under, its encoding and the
+/// allocator its reply is drawn through.
+struct Called {
+    id: u64
+    terms: Option[Terms]
     header: Option[sys::Header]
     encoding: sys::Encoded
     alloc: mem::Alloc
@@ -616,7 +633,7 @@ fn serving[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: s
         }
         let replies = answers.split()
         discard s.spawn(fn[take inbox, take replies]() fails task::Cancelled uses wait {
-            try await dispatched(out, calls: take inbox, answers: replies, exec)
+            try await dispatched(out, calls: take inbox, answers: replies, exec, alloc)
         })
         loop {
             let Some(next) = try await mut asked.receive() else {
@@ -631,9 +648,10 @@ fn serving[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: s
 } serving
 
 /// Serves each encoded call `calls` carries through `out` on a task of its own under the call's
-/// header, sending its reply, none when its handler postponed it, through `answers`, until every
-/// sender of `calls` is released.
-fn dispatched[P: sys::Protocol and Send](out: sys::Outbox[P], take calls: task::Receiver[Called], answers: task::Sender[Routed], exec: task::Executor) fails task::Cancelled uses wait {
+/// header, or posts the message it encodes, decoded through `alloc`, sending its reply, none for a
+/// message or a call its handler postponed, through `answers`, until every sender of `calls` is
+/// released.
+fn dispatched[P: sys::Protocol and Send](out: sys::Outbox[P], take calls: task::Receiver[Called], answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = calls
     try await task::scope(exec, body: fn[mut receiver](s: task::Scope) fails task::Cancelled uses wait {
         loop {
@@ -642,16 +660,29 @@ fn dispatched[P: sys::Protocol and Send](out: sys::Outbox[P], take calls: task::
             }
             let replies = answers.split()
             discard s.spawn(fn[take called, take replies]() fails task::Cancelled uses wait {
-                let Called(id: id, hash: hash, request: request, header: header, encoding: encoding, alloc: alloc) = called
-                let peers = mem::List[sys::ProtocolSchema].empty(alloc)
+                let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
                 let served = attempt await under_header(header, body: fn() -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
-                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc)
+                    let Some(Terms(hash: hash, request: request)) = terms else {
+                        try await message_posted(out, encoding, alloc)
+                        return None
+                    }
+                    let peers = mem::List[sys::ProtocolSchema].empty(drawn)
+                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc: drawn)
                 })
                 discard attempt await replies.send(Routed.Answered(Replied(id: id, answer: Answer.Served(take served))))
             })
         }
     })
 } dispatched
+
+/// Posts through `out` the message of any operation whose call `encoding` holds, decoded through
+/// `alloc`.
+fn message_posted[P: sys::Protocol and Send](out: sys::Outbox[P], encoding: sys::Encoded, alloc: mem::Alloc) fails sys::CallError[Never] uses wait {
+    match attempt sys::Wire[P].decode_any(Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc) {
+        Ok(message) => try await out.post(take message)
+        Err(error) => fail sys::CallError.Malformed(error)
+    }
+} message_posted
 
 /// Calls `body` under `header`, or under the running task's own header when `header` is none.
 fn under_header[T, E](header: Option[sys::Header], body: fn() -> T fails E uses wait) -> T fails E uses wait {
@@ -682,7 +713,8 @@ fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: s
             }
             var encoding = sys::Encoded.empty(alloc)
             let operation = sys::Wire[P].encode_any(message, out: mut encoding)
-            return Answer.Taken(Some(SentCall(operation: operation, header: header, delay_ns: delay_ns, encoding: take encoding)))
+            let class = sys::Wire[P].operations(alloc)[usize.widen(operation)].class
+            return Answer.Taken(Some(SentCall(operation: operation, class: class, header: header, delay_ns: delay_ns, encoding: take encoding)))
         }
         Request.Held => return Answer.HeldTasks(stepper.held(alloc))
         Request.StartHeld(key) => return Answer.Flag(mut stepper.start_held(key))

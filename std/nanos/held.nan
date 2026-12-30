@@ -228,7 +228,7 @@ fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes]
         let Some(called) = try await mut receiver.receive() else {
             return
         }
-        let Called(id: id, hash: hash, request: request, header: header, encoding: encoding, alloc: drawn) = called
+        let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
         let Some(crossing) = table.admitted(job, handles: encoding.handles.view(), alloc) else {
             discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: Answer.Served(Err(sys::CallError.Malformed(core::DecodeError.Invalid))))))
             continue
@@ -237,7 +237,7 @@ fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes]
             discard mut allocs.insert(id, value: drawn)
         }
         let sys::Encoded(bytes: bytes, handles: _) = encoding
-        discard attempt await out.send(framed(Down.Call(Calling(id: id, hash: hash, request: request, header: header_bytes(header), bytes: take bytes, handles: take crossing)), alloc))
+        discard attempt await out.send(framed(Down.Call(Calling(id: id, terms: terms, header: header_bytes(header), bytes: take bytes, handles: take crossing)), alloc))
     }
 } called_down
 
@@ -464,8 +464,8 @@ fn answer_of(take sent: Sent, table: Table, alloc: mem::Alloc) -> Answer {
             return Answer.Stepped(Some(Stepped(handled: handled, encoding: encoding_handed(take made, table, alloc))))
         }
         Sent.Taken(None) => return Answer.Taken(None)
-        Sent.Taken(Some(Taking(operation: operation, header: header, delay_ns: delay_ns, call: made))) => {
-            return Answer.Taken(Some(SentCall(operation: operation, header: header_of(header), delay_ns: delay_ns, encoding: encoding_handed(take made, table, alloc))))
+        Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: made))) => {
+            return Answer.Taken(Some(SentCall(operation: operation, class: class, header: header_of(header), delay_ns: delay_ns, encoding: encoding_handed(take made, table, alloc))))
         }
         Sent.HeldTasks(keys) => {
             var tasks = mem::List[sys::HeldTask].empty(alloc)
@@ -565,13 +565,12 @@ enum Order derives Copy, Encode {
     Wake
 } Order
 
-/// A call of an instance's inbox: the number of its wait, its protocol hash, the number its holder
-/// gives it, the bytes of the header it is served under, its bytes and what the space receives of
-/// its handles.
+/// A call of an instance's inbox: the number of its wait, the terms it is served on, none for the
+/// encoding of a message posted, the bytes of the header it is served or posted under, its bytes and
+/// what the space receives of its handles.
 struct Calling derives Encode {
     id: u64
-    hash: sys::ProtocolHash
-    request: u64
+    terms: Option[Terms]
     header: Option[Array[u8, 32]]
     bytes: mem::Bytes
     handles: mem::List[Carried]
@@ -674,10 +673,11 @@ struct Stepping derives Encode {
     call: Naming
 } Stepping
 
-/// A message an instance's component sent itself as its space sends it: its operation's number,
-/// the bytes of its header, its delay and the call it makes.
+/// A message an instance's component sent itself as its space sends it: its operation's number and
+/// class, the bytes of its header, its delay and the call it makes.
 struct Taking derives Encode {
     operation: u16
+    class: sys::Reversibility
     header: Option[Array[u8, 32]]
     delay_ns: u64
     call: Naming
@@ -804,7 +804,7 @@ fn trimmed(take sent: Sent, alloc: mem::Alloc) -> Sent {
     match sent {
         Sent.Served(_) => return Sent.Refused(Refusal.Malformed(decode_code(core::DecodeError.Invalid)))
         Sent.Stepped(Some(Stepping(header: header, operation: operation, call: _))) => return Sent.Stepped(Some(Stepping(header: header, operation: operation, call: Naming.empty(alloc))))
-        Sent.Taken(Some(Taking(operation: operation, header: header, delay_ns: delay_ns, call: _))) => return Sent.Taken(Some(Taking(operation: operation, header: header, delay_ns: delay_ns, call: Naming.empty(alloc))))
+        Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: _))) => return Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: Naming.empty(alloc))))
         else => return sent
     }
 } trimmed
@@ -1022,7 +1022,7 @@ fn port_replied(take reply: PortReply, waits: task::Cown[PortWaits]) fails task:
 /// The call of an inbox the kernel sends, with the handles the runtime holds through `base` for what
 /// the kernel carried into the space's table, a handle it cannot hold left out.
 fn called_in(take calling: Calling, base: Remote, alloc: mem::Alloc) -> Called {
-    let Calling(id: id, hash: hash, request: request, header: header, bytes: bytes, handles: crossing) = calling
+    let Calling(id: id, terms: terms, header: header, bytes: bytes, handles: crossing) = calling
     var encoding = sys::Encoded.empty(alloc)
     mut encoding.bytes.append(bytes.view())
     for crossed in crossing {
@@ -1031,7 +1031,7 @@ fn called_in(take calling: Calling, base: Remote, alloc: mem::Alloc) -> Called {
             None => {}
         }
     }
-    return Called(id: id, hash: hash, request: request, header: header_of(header), encoding: take encoding, alloc: alloc)
+    return Called(id: id, terms: terms, header: header_of(header), encoding: take encoding, alloc: alloc)
 } called_in
 
 /// The request of an order, a waiting one's with the receiver whose sender `stops` keeps under the
@@ -1346,8 +1346,8 @@ fn sent_of(take answer: Answer, base: Remote, alloc: mem::Alloc) -> Sent {
             return Sent.Stepped(Some(Stepping(header: header_bytes(handled.header), operation: handled.operation, call: naming_of(encoding, base, alloc))))
         }
         Answer.Taken(None) => return Sent.Taken(None)
-        Answer.Taken(Some(SentCall(operation: operation, header: header, delay_ns: delay_ns, encoding: encoding))) => {
-            return Sent.Taken(Some(Taking(operation: operation, header: header_bytes(header), delay_ns: delay_ns, call: naming_of(encoding, base, alloc))))
+        Answer.Taken(Some(SentCall(operation: operation, class: class, header: header, delay_ns: delay_ns, encoding: encoding))) => {
+            return Sent.Taken(Some(Taking(operation: operation, class: class, header: header_bytes(header), delay_ns: delay_ns, call: naming_of(encoding, base, alloc))))
         }
         Answer.HeldTasks(tasks) => {
             var keys = mem::List[HeldKey].empty(alloc)

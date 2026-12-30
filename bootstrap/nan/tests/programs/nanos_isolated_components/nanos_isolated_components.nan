@@ -1124,7 +1124,7 @@ fn say_teller(take ended: nanos::Ended, alloc: mem::Alloc) {
 fn started(take instance: nanos::Instance, grants: Grants, gauging: sys::Minter[gauges::Gauge, gauges::Gauged, u64], gauges: Gauges) -> nanos::Checkpoint fails nanos::InstanceError uses wait {
     var book = instance
     defer take book.abandon()
-    try await ticked(mut book, reason: sys::ResumeReason.Started, by_key: false)
+    try await ticked(mut book, reason: sys::ResumeReason.Started, by_key: false, grants)
     try await added(mut book, amount: 5, grants)
     try await noted(mut book, grants)
     try await summed(mut book, grants)
@@ -1416,7 +1416,7 @@ fn lent(runner: Lending) -> Option[sys::Log] {
 fn restored(take instance: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
     var book = instance
     defer take book.abandon()
-    try await ticked(mut book, reason: sys::ResumeReason.Restored, by_key: true)
+    try await ticked(mut book, reason: sys::ResumeReason.Restored, by_key: true, grants)
     try await added(mut book, amount: 7, grants)
     undefer book
     say(text: "book ")
@@ -1515,11 +1515,11 @@ fn reheld(take instance: nanos::Instance, grants: Grants) fails nanos::InstanceE
 
 /// Resumes the book for a reason, takes the tick it sends itself and lists the keyed task its
 /// resume spawns, then starts that task, by its key once dropped and spawned again by another
-/// resume when `by_key`, and steps the tick that task posts, writing its operation and the length
-/// of its encoding.
-fn ticked(mut book: nanos::Instance, reason: sys::ResumeReason, by_key: bool) fails nanos::InstanceError uses wait {
+/// resume when `by_key`, giving back the tick that one sends, and steps the tick that task posts,
+/// writing its operation and the length of its encoding.
+fn ticked(mut book: nanos::Instance, reason: sys::ResumeReason, by_key: bool, grants: Grants) fails nanos::InstanceError uses wait {
     try await mut book.resumed(reason)
-    try await took_sent(mut book)
+    discard try await took_sent(mut book)
     say(text: "book held")
     for task in try await book.held() {
         say(text: " ")
@@ -1530,7 +1530,10 @@ fn ticked(mut book: nanos::Instance, reason: sys::ResumeReason, by_key: bool) fa
         say(text: "book dropped ")
         say_flag(try await mut book.drop_held(1))
         try await mut book.resumed(reason)
-        try await took_sent(mut book)
+        match try await took_sent(mut book) {
+            Some(message) => try await reposted(mut book, take message, grants)
+            None => {}
+        }
         say(text: "book started ")
         say_flag(try await mut book.start_held(1))
     } else {
@@ -1551,22 +1554,71 @@ fn ticked(mut book: nanos::Instance, reason: sys::ResumeReason, by_key: bool) fa
     say(text: "\n")
 } ticked
 
-/// Takes the message the book sent itself, writing its operation, its delay and the length of its
-/// encoding.
-fn took_sent(mut book: nanos::Instance) fails nanos::InstanceError uses wait {
+/// Takes the message the book sent itself, writing its operation, its class, its delay and the length
+/// of its encoding, which it gives.
+fn took_sent(mut book: nanos::Instance) -> Option[sys::Encoded] fails nanos::InstanceError uses wait {
     say(text: "book sent ")
     let Some(taken) = try await mut book.take_sent() else {
         say(text: "nothing\n")
-        return
+        return None
     }
     say(text: "operation ")
     say_number(u64.widen(taken.operation))
+    match taken.class {
+        sys::Reversibility.Traceless => say(text: " traceless")
+        else => say(text: " otherwise")
+    }
     say(text: " delay ")
     say_number(taken.delay_ns)
     say(text: " bytes ")
     say_number(u64.widen(taken.encoding.bytes.len()))
     say(text: "\n")
+    return Some(take taken.encoding)
 } took_sent
+
+/// Posts to the book a message it sent itself, under a header, and steps it, writing its operation,
+/// whether it was handled under that header and whether the post ended, then posts an encoding that
+/// holds no message, writing whether it was refused.
+fn reposted(mut book: nanos::Instance, take message: sys::Encoded, grants: Grants) fails nanos::InstanceError uses wait {
+    let header = sys::Header(bytes: Array[u8, 32].filled(9))
+    let inbox = book.inbox()
+    var given = Some(take message)
+    try await task::scope(grants.exec, body: fn[mut book, mut given](s: task::Scope) fails nanos::InstanceError uses wait {
+        let Some(encoding) = mut given.extract() else {
+            return
+        }
+        let posting = book.inbox()
+        let posted = s.spawn(fn[take posting, take encoding]() -> bool fails task::Cancelled uses wait limits stack 16_384 {
+            var held = Some(take encoding)
+            return try await sys::run_headed(header, body: fn[mut held]() -> bool fails task::Cancelled uses wait {
+                let Some(sending) = mut held.extract() else {
+                    return false
+                }
+                let outcome = attempt await posting.post(take sending)
+                return outcome.is_ok()
+            })
+        })
+        try await book.incoming()
+        say(text: "book reposted ")
+        match try await mut book.step_encoded() {
+            Some(stepped) => {
+                say(text: "operation ")
+                say_number(u64.widen(stepped.handled.operation))
+                say(text: " headed ")
+                say_flag(stepped.handled.header == Some(header))
+            }
+            None => say(text: "nothing\n")
+        }
+        say(text: "book repost ended ")
+        say_flag(try await take posted.join())
+    })
+    let outcome = attempt await inbox.post(sys::Encoded.empty(grants.alloc))
+    say(text: "book empty post refused ")
+    match outcome {
+        Err(sys::CallError.Malformed(_)) => say_flag(true)
+        else => say_flag(false)
+    }
+} reposted
 
 /// Writes whether an operation did what it was asked.
 fn say_flag(flag: bool) {

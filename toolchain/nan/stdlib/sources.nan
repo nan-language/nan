@@ -20024,7 +20024,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        routes.next += 1
     \\        discard mut routes.waiting.insert(id, value: Route(pump: pump.share(), call: caller))
     \\    }
-    \\    discard attempt await calls.send(Called(id: id, hash: hash, request: id, header: header_of(header), encoding: take encoding, alloc: alloc))
+    \\    discard attempt await calls.send(Called(id: id, terms: Some(Terms(hash: hash, request: id)), header: header_of(header), encoding: take encoding, alloc: alloc))
     \\    return None
     \\} call_heard
     \\
@@ -20672,7 +20672,7 @@ const TEXT_NANOS_HELD: Str =
     \\        let Some(called) = try await mut receiver.receive() else {
     \\            return
     \\        }
-    \\        let Called(id: id, hash: hash, request: request, header: header, encoding: encoding, alloc: drawn) = called
+    \\        let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
     \\        let Some(crossing) = table.admitted(job, handles: encoding.handles.view(), alloc) else {
     \\            discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: Answer.Served(Err(sys::CallError.Malformed(core::DecodeError.Invalid))))))
     \\            continue
@@ -20681,7 +20681,7 @@ const TEXT_NANOS_HELD: Str =
     \\            discard mut allocs.insert(id, value: drawn)
     \\        }
     \\        let sys::Encoded(bytes: bytes, handles: _) = encoding
-    \\        discard attempt await out.send(framed(Down.Call(Calling(id: id, hash: hash, request: request, header: header_bytes(header), bytes: take bytes, handles: take crossing)), alloc))
+    \\        discard attempt await out.send(framed(Down.Call(Calling(id: id, terms: terms, header: header_bytes(header), bytes: take bytes, handles: take crossing)), alloc))
     \\    }
     \\} called_down
     \\
@@ -20908,8 +20908,8 @@ const TEXT_NANOS_HELD: Str =
     \\            return Answer.Stepped(Some(Stepped(handled: handled, encoding: encoding_handed(take made, table, alloc))))
     \\        }
     \\        Sent.Taken(None) => return Answer.Taken(None)
-    \\        Sent.Taken(Some(Taking(operation: operation, header: header, delay_ns: delay_ns, call: made))) => {
-    \\            return Answer.Taken(Some(SentCall(operation: operation, header: header_of(header), delay_ns: delay_ns, encoding: encoding_handed(take made, table, alloc))))
+    \\        Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: made))) => {
+    \\            return Answer.Taken(Some(SentCall(operation: operation, class: class, header: header_of(header), delay_ns: delay_ns, encoding: encoding_handed(take made, table, alloc))))
     \\        }
     \\        Sent.HeldTasks(keys) => {
     \\            var tasks = mem::List[sys::HeldTask].empty(alloc)
@@ -21009,13 +21009,12 @@ const TEXT_NANOS_HELD: Str =
     \\    Wake
     \\} Order
     \\
-    \\/// A call of an instance's inbox: the number of its wait, its protocol hash, the number its holder
-    \\/// gives it, the bytes of the header it is served under, its bytes and what the space receives of
-    \\/// its handles.
+    \\/// A call of an instance's inbox: the number of its wait, the terms it is served on, none for the
+    \\/// encoding of a message posted, the bytes of the header it is served or posted under, its bytes and
+    \\/// what the space receives of its handles.
     \\struct Calling derives Encode {
     \\    id: u64
-    \\    hash: sys::ProtocolHash
-    \\    request: u64
+    \\    terms: Option[Terms]
     \\    header: Option[Array[u8, 32]]
     \\    bytes: mem::Bytes
     \\    handles: mem::List[Carried]
@@ -21118,10 +21117,11 @@ const TEXT_NANOS_HELD: Str =
     \\    call: Naming
     \\} Stepping
     \\
-    \\/// A message an instance's component sent itself as its space sends it: its operation's number,
-    \\/// the bytes of its header, its delay and the call it makes.
+    \\/// A message an instance's component sent itself as its space sends it: its operation's number and
+    \\/// class, the bytes of its header, its delay and the call it makes.
     \\struct Taking derives Encode {
     \\    operation: u16
+    \\    class: sys::Reversibility
     \\    header: Option[Array[u8, 32]]
     \\    delay_ns: u64
     \\    call: Naming
@@ -21248,7 +21248,7 @@ const TEXT_NANOS_HELD: Str =
     \\    match sent {
     \\        Sent.Served(_) => return Sent.Refused(Refusal.Malformed(decode_code(core::DecodeError.Invalid)))
     \\        Sent.Stepped(Some(Stepping(header: header, operation: operation, call: _))) => return Sent.Stepped(Some(Stepping(header: header, operation: operation, call: Naming.empty(alloc))))
-    \\        Sent.Taken(Some(Taking(operation: operation, header: header, delay_ns: delay_ns, call: _))) => return Sent.Taken(Some(Taking(operation: operation, header: header, delay_ns: delay_ns, call: Naming.empty(alloc))))
+    \\        Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: _))) => return Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: Naming.empty(alloc))))
     \\        else => return sent
     \\    }
     \\} trimmed
@@ -21466,7 +21466,7 @@ const TEXT_NANOS_HELD: Str =
     \\/// The call of an inbox the kernel sends, with the handles the runtime holds through `base` for what
     \\/// the kernel carried into the space's table, a handle it cannot hold left out.
     \\fn called_in(take calling: Calling, base: Remote, alloc: mem::Alloc) -> Called {
-    \\    let Calling(id: id, hash: hash, request: request, header: header, bytes: bytes, handles: crossing) = calling
+    \\    let Calling(id: id, terms: terms, header: header, bytes: bytes, handles: crossing) = calling
     \\    var encoding = sys::Encoded.empty(alloc)
     \\    mut encoding.bytes.append(bytes.view())
     \\    for crossed in crossing {
@@ -21475,7 +21475,7 @@ const TEXT_NANOS_HELD: Str =
     \\            None => {}
     \\        }
     \\    }
-    \\    return Called(id: id, hash: hash, request: request, header: header_of(header), encoding: take encoding, alloc: alloc)
+    \\    return Called(id: id, terms: terms, header: header_of(header), encoding: take encoding, alloc: alloc)
     \\} called_in
     \\
     \\/// The request of an order, a waiting one's with the receiver whose sender `stops` keeps under the
@@ -21790,8 +21790,8 @@ const TEXT_NANOS_HELD: Str =
     \\            return Sent.Stepped(Some(Stepping(header: header_bytes(handled.header), operation: handled.operation, call: naming_of(encoding, base, alloc))))
     \\        }
     \\        Answer.Taken(None) => return Sent.Taken(None)
-    \\        Answer.Taken(Some(SentCall(operation: operation, header: header, delay_ns: delay_ns, encoding: encoding))) => {
-    \\            return Sent.Taken(Some(Taking(operation: operation, header: header_bytes(header), delay_ns: delay_ns, call: naming_of(encoding, base, alloc))))
+    \\        Answer.Taken(Some(SentCall(operation: operation, class: class, header: header, delay_ns: delay_ns, encoding: encoding))) => {
+    \\            return Sent.Taken(Some(Taking(operation: operation, class: class, header: header_bytes(header), delay_ns: delay_ns, call: naming_of(encoding, base, alloc))))
     \\        }
     \\        Answer.HeldTasks(tasks) => {
     \\            var keys = mem::List[HeldKey].empty(alloc)
@@ -26726,12 +26726,13 @@ const TEXT_NANOS_NANOS: Str =
     \\    alloc: mem::Alloc
     \\} Instance
     \\
-    \\/// The inbox of an instance, carrying encoded calls to it, and where the instance runs when it runs
-    \\/// in an isolated space.
+    \\/// The inbox of an instance, carrying encoded calls and messages to it, and where the instance runs
+    \\/// when it runs in an isolated space.
     \\pub open struct Inbox derives Send {
     \\    calls: task::Sender[Called]
     \\    waits: task::Cown[Waits]
     \\    placed: Option[Placement]
+    \\    alloc: mem::Alloc
     \\} Inbox
     \\
     \\pub closed struct Checkpoint derives Encode {
@@ -26747,10 +26748,11 @@ const TEXT_NANOS_NANOS: Str =
     \\} Stepped
     \\
     \\/// A message an instance's component sent itself, taken before any handler ran for it: its
-    \\/// operation's number, its header, the nanoseconds left before it would enter the intake, and the
-    \\/// encoding of the call it makes.
+    \\/// operation's number and class, its header, the nanoseconds left before it would enter the intake,
+    \\/// and the encoding of the call it makes.
     \\pub closed struct SentCall {
     \\    pub operation: u16
+    \\    pub class: sys::Reversibility
     \\    pub header: Option[sys::Header]
     \\    pub delay_ns: u64
     \\    pub encoding: sys::Encoded
@@ -26794,7 +26796,7 @@ const TEXT_NANOS_NANOS: Str =
     \\} Instance.domain
     \\
     \\pub fn Instance.inbox(self) -> Inbox {
-    \\    return Inbox(calls: self.calls.split(), waits: self.waits.share(), placed: self.placed)
+    \\    return Inbox(calls: self.calls.split(), waits: self.waits.share(), placed: self.placed, alloc: self.alloc)
     \\} Instance.inbox
     \\
     \\pub fn Instance.step(mut self) -> bool fails InstanceError uses wait {
@@ -26906,11 +26908,21 @@ const TEXT_NANOS_NANOS: Str =
     \\} Instance.abandon
     \\
     \\pub fn Inbox.call(self, hash: sys::ProtocolHash, request: u64, take encoding: sys::Encoded, alloc: mem::Alloc) -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
+    \\    return try await self.carry(Some(Terms(hash: hash, request: request)), take encoding, alloc)
+    \\} Inbox.call
+    \\
+    \\pub fn Inbox.post(self, take encoding: sys::Encoded) fails sys::CallError[Never] uses wait {
+    \\    discard try await self.carry(None, take encoding, alloc: self.alloc)
+    \\} Inbox.post
+    \\
+    \\/// Has the instance serve the call `encoding` on `terms`, or take the message it encodes when `terms`
+    \\/// is none, under the calling task's header, giving the reply of a call.
+    \\fn Inbox.carry(self, terms: Option[Terms], take encoding: sys::Encoded, alloc: mem::Alloc) -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
     \\    let Some(awaited) = try await awaiting(self.waits, alloc) else {
     \\        fail sys::CallError.Closed(task::SendError.Closed)
     \\    }
     \\    let Awaited(id: id, answers: receiver) = awaited
-    \\    try await self.calls.send(Called(id: id, hash: hash, request: request, header: sys::current_header(), encoding: take encoding, alloc: alloc))
+    \\    try await self.calls.send(Called(id: id, terms: terms, header: sys::current_header(), encoding: take encoding, alloc: alloc))
     \\    var answers = receiver
     \\    let Some(Answer.Served(served)) = try await mut answers.receive() else {
     \\        fail sys::CallError.Closed(task::SendError.Closed)
@@ -26919,9 +26931,9 @@ const TEXT_NANOS_NANOS: Str =
     \\        Ok(reply) => return reply
     \\        Err(failure) => fail failure
     \\    }
-    \\} Inbox.call
+    \\} Inbox.carry
     \\
-    \\/// The encoded calls an instance's inboxes may hold before its task takes them.
+    \\/// The encoded calls and messages an instance's inboxes may hold before its task takes them.
     \\const QUEUED_CALLS: usize = 16
     \\
     \\/// What `hold` gives the task of an instance's domain.
@@ -27009,13 +27021,18 @@ const TEXT_NANOS_NANOS: Str =
     \\    Served(Result[Option[sys::Encoded], sys::CallError[Never]])
     \\} Answer
     \\
-    \\/// An encoded call an inbox carries: the number of its wait, its protocol hash, the number its
-    \\/// holder gives it, the header it is served under, its encoding and the allocator its reply is
-    \\/// drawn through.
-    \\struct Called {
-    \\    id: u64
+    \\/// The terms an encoded call is served on: its protocol hash and the number its holder gives it.
+    \\struct Terms derives Copy, Encode {
     \\    hash: sys::ProtocolHash
     \\    request: u64
+    \\} Terms
+    \\
+    \\/// An encoded call an inbox carries: the number of its wait, the terms it is served on, none for the
+    \\/// encoding of a message posted, the header it is served or posted under, its encoding and the
+    \\/// allocator its reply is drawn through.
+    \\struct Called {
+    \\    id: u64
+    \\    terms: Option[Terms]
     \\    header: Option[sys::Header]
     \\    encoding: sys::Encoded
     \\    alloc: mem::Alloc
@@ -27213,7 +27230,7 @@ const TEXT_NANOS_NANOS: Str =
     \\        }
     \\        let replies = answers.split()
     \\        discard s.spawn(fn[take inbox, take replies]() fails task::Cancelled uses wait {
-    \\            try await dispatched(out, calls: take inbox, answers: replies, exec)
+    \\            try await dispatched(out, calls: take inbox, answers: replies, exec, alloc)
     \\        })
     \\        loop {
     \\            let Some(next) = try await mut asked.receive() else {
@@ -27228,9 +27245,10 @@ const TEXT_NANOS_NANOS: Str =
     \\} serving
     \\
     \\/// Serves each encoded call `calls` carries through `out` on a task of its own under the call's
-    \\/// header, sending its reply, none when its handler postponed it, through `answers`, until every
-    \\/// sender of `calls` is released.
-    \\fn dispatched[P: sys::Protocol and Send](out: sys::Outbox[P], take calls: task::Receiver[Called], answers: task::Sender[Routed], exec: task::Executor) fails task::Cancelled uses wait {
+    \\/// header, or posts the message it encodes, decoded through `alloc`, sending its reply, none for a
+    \\/// message or a call its handler postponed, through `answers`, until every sender of `calls` is
+    \\/// released.
+    \\fn dispatched[P: sys::Protocol and Send](out: sys::Outbox[P], take calls: task::Receiver[Called], answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var receiver = calls
     \\    try await task::scope(exec, body: fn[mut receiver](s: task::Scope) fails task::Cancelled uses wait {
     \\        loop {
@@ -27239,16 +27257,29 @@ const TEXT_NANOS_NANOS: Str =
     \\            }
     \\            let replies = answers.split()
     \\            discard s.spawn(fn[take called, take replies]() fails task::Cancelled uses wait {
-    \\                let Called(id: id, hash: hash, request: request, header: header, encoding: encoding, alloc: alloc) = called
-    \\                let peers = mem::List[sys::ProtocolSchema].empty(alloc)
+    \\                let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
     \\                let served = attempt await under_header(header, body: fn() -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
-    \\                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc)
+    \\                    let Some(Terms(hash: hash, request: request)) = terms else {
+    \\                        try await message_posted(out, encoding, alloc)
+    \\                        return None
+    \\                    }
+    \\                    let peers = mem::List[sys::ProtocolSchema].empty(drawn)
+    \\                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc: drawn)
     \\                })
     \\                discard attempt await replies.send(Routed.Answered(Replied(id: id, answer: Answer.Served(take served))))
     \\            })
     \\        }
     \\    })
     \\} dispatched
+    \\
+    \\/// Posts through `out` the message of any operation whose call `encoding` holds, decoded through
+    \\/// `alloc`.
+    \\fn message_posted[P: sys::Protocol and Send](out: sys::Outbox[P], encoding: sys::Encoded, alloc: mem::Alloc) fails sys::CallError[Never] uses wait {
+    \\    match attempt sys::Wire[P].decode_any(Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc) {
+    \\        Ok(message) => try await out.post(take message)
+    \\        Err(error) => fail sys::CallError.Malformed(error)
+    \\    }
+    \\} message_posted
     \\
     \\/// Calls `body` under `header`, or under the running task's own header when `header` is none.
     \\fn under_header[T, E](header: Option[sys::Header], body: fn() -> T fails E uses wait) -> T fails E uses wait {
@@ -27279,7 +27310,8 @@ const TEXT_NANOS_NANOS: Str =
     \\            }
     \\            var encoding = sys::Encoded.empty(alloc)
     \\            let operation = sys::Wire[P].encode_any(message, out: mut encoding)
-    \\            return Answer.Taken(Some(SentCall(operation: operation, header: header, delay_ns: delay_ns, encoding: take encoding)))
+    \\            let class = sys::Wire[P].operations(alloc)[usize.widen(operation)].class
+    \\            return Answer.Taken(Some(SentCall(operation: operation, class: class, header: header, delay_ns: delay_ns, encoding: take encoding)))
     \\        }
     \\        Request.Held => return Answer.HeldTasks(stepper.held(alloc))
     \\        Request.StartHeld(key) => return Answer.Flag(mut stepper.start_held(key))

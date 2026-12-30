@@ -372,7 +372,7 @@ fn say_left(count: usize) {
 fn started(take instance: nanos::Instance, grants: Grants) -> nanos::Checkpoint fails nanos::InstanceError uses wait {
     var held = instance
     defer take held.abandon()
-    try await ticked(mut held, reason: sys::ResumeReason.Started, by_key: false)
+    try await ticked(mut held, reason: sys::ResumeReason.Started, by_key: false, grants)
     var five = sys::Encoded.empty(grants.alloc)
     let first_add = sys::Wire[Counter].add(mut five, amount: 5)
     let reply = try await called(mut held, hash: sys::Wire[Counter].hash(), request: take five, grants)
@@ -449,7 +449,7 @@ fn started(take instance: nanos::Instance, grants: Grants) -> nanos::Checkpoint 
 fn restored(take instance: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
     var held = instance
     defer take held.abandon()
-    try await ticked(mut held, reason: sys::ResumeReason.Restored, by_key: true)
+    try await ticked(mut held, reason: sys::ResumeReason.Restored, by_key: true, grants)
     var one = sys::Encoded.empty(grants.alloc)
     let add = sys::Wire[Counter].add(mut one, amount: 1)
     let reply = try await called(mut held, hash: sys::Wire[Counter].hash(), request: take one, grants)
@@ -504,11 +504,11 @@ fn trapped(take instance: nanos::Instance, grants: Grants) fails nanos::Instance
 
 /// Resumes the tally for a reason, takes the tick it sends itself and lists the keyed task its
 /// resume spawns, then starts that task, by its key once dropped and spawned again by another
-/// resume when `by_key`, and steps the tick that task posts, writing its operation and the length
-/// of its encoding.
-fn ticked(mut instance: nanos::Instance, reason: sys::ResumeReason, by_key: bool) fails nanos::InstanceError uses wait {
+/// resume when `by_key`, giving back the tick that one sends, and steps the tick that task posts,
+/// writing its operation and the length of its encoding.
+fn ticked(mut instance: nanos::Instance, reason: sys::ResumeReason, by_key: bool, grants: Grants) fails nanos::InstanceError uses wait {
     try await mut instance.resumed(reason)
-    try await took_sent(mut instance)
+    discard try await took_sent(mut instance)
     say(text: "held")
     for task in try await instance.held() {
         say(text: " ")
@@ -519,7 +519,10 @@ fn ticked(mut instance: nanos::Instance, reason: sys::ResumeReason, by_key: bool
         say(text: "dropped ")
         say_flag(try await mut instance.drop_held(1))
         try await mut instance.resumed(reason)
-        try await took_sent(mut instance)
+        match try await took_sent(mut instance) {
+            Some(message) => try await reposted(mut instance, take message, grants)
+            None => {}
+        }
         say(text: "started ")
         say_flag(try await mut instance.start_held(1))
     } else {
@@ -540,22 +543,71 @@ fn ticked(mut instance: nanos::Instance, reason: sys::ResumeReason, by_key: bool
     say(text: "\n")
 } ticked
 
-/// Takes the message the tally sent itself, writing its operation, its delay and the length of its
-/// encoding.
-fn took_sent(mut instance: nanos::Instance) fails nanos::InstanceError uses wait {
+/// Takes the message the tally sent itself, writing its operation, its class, its delay and the length
+/// of its encoding, which it gives.
+fn took_sent(mut instance: nanos::Instance) -> Option[sys::Encoded] fails nanos::InstanceError uses wait {
     say(text: "sent ")
     let Some(taken) = try await mut instance.take_sent() else {
         say(text: "nothing\n")
-        return
+        return None
     }
     say(text: "operation ")
     say_number(u64.widen(taken.operation))
+    match taken.class {
+        sys::Reversibility.Traceless => say(text: " traceless")
+        else => say(text: " otherwise")
+    }
     say(text: " delay ")
     say_number(taken.delay_ns)
     say(text: " bytes ")
     say_number(u64.widen(taken.encoding.bytes.len()))
     say(text: "\n")
+    return Some(take taken.encoding)
 } took_sent
+
+/// Posts to the tally a message it sent itself, under a header, and steps it, writing its operation,
+/// whether it was handled under that header and whether the post ended, then posts an encoding that
+/// holds no message, writing whether it was refused.
+fn reposted(mut instance: nanos::Instance, take message: sys::Encoded, grants: Grants) fails nanos::InstanceError uses wait {
+    let header = sys::Header(bytes: Array[u8, 32].filled(9))
+    let inbox = instance.inbox()
+    var given = Some(take message)
+    try await task::scope(grants.exec, body: fn[mut instance, mut given](s: task::Scope) fails nanos::InstanceError uses wait {
+        let Some(encoding) = mut given.extract() else {
+            return
+        }
+        let posting = instance.inbox()
+        let posted = s.spawn(fn[take posting, take encoding]() -> bool fails task::Cancelled uses wait limits stack 16_384 {
+            var held = Some(take encoding)
+            return try await sys::run_headed(header, body: fn[mut held]() -> bool fails task::Cancelled uses wait {
+                let Some(sending) = mut held.extract() else {
+                    return false
+                }
+                let outcome = attempt await posting.post(take sending)
+                return outcome.is_ok()
+            })
+        })
+        try await instance.incoming()
+        say(text: "reposted ")
+        match try await mut instance.step_encoded() {
+            Some(stepped) => {
+                say(text: "operation ")
+                say_number(u64.widen(stepped.handled.operation))
+                say(text: " headed ")
+                say_flag(stepped.handled.header == Some(header))
+            }
+            None => say(text: "nothing\n")
+        }
+        say(text: "repost ended ")
+        say_flag(try await take posted.join())
+    })
+    let outcome = attempt await inbox.post(sys::Encoded.empty(grants.alloc))
+    say(text: "empty post refused ")
+    match outcome {
+        Err(sys::CallError.Malformed(_)) => say_flag(true)
+        else => say_flag(false)
+    }
+} reposted
 
 /// The reply of the held instance to a call made under the protocol hash `hash`, which the
 /// instance handles in the next step its holder takes, closed when the instance postpones it.

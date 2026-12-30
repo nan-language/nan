@@ -556,7 +556,8 @@ fn serve(cpu: hw::Ring0, loader: sys::load::Loader, grants: Grants, mut frames: 
 /// gives back, lent logs through its runner, gauged, refused a call carrying a clock, checkpointed
 /// and ended, then restored from that checkpoint, a handler that traps, a handler that never
 /// returns until the instance is abandoned, an add on that instance's link, and, held on an
-/// executor drawing from a budget, a handler flooding a port its runner stalls with calls.
+/// executor drawing from a budget, a handler flooding a port its runner stalls with calls, then
+/// books held on a budget their replies spend and on one closed while they run.
 fn booked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
     let Some(schema) = job.schema("Book", alloc: grants.alloc) else {
         stop(text: "no schema\n")
@@ -616,6 +617,8 @@ fn booked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frames: 
         discard attempt await nanos::hold_isolated(space, job, component: "Book", link: flooding, services: services(grants), caps: later, checkpoint: None, runner, frames: mut loan, exec: account.executor(), alloc: grants.alloc, body: fn(take instance: nanos::Instance) fails nanos::InstanceError uses wait {
             try await flooded(take instance, grants)
         })
+        try await starved(space, job, link: flooding, caps: later, runner, closing: false, grants, frames: mut loan)
+        try await starved(space, job, link: flooding, caps: later, runner, closing: true, grants, frames: mut loan)
     })
     take account.close()
     take budget.close()
@@ -1467,6 +1470,65 @@ fn flooded(take instance: nanos::Instance, grants: Grants) fails nanos::Instance
     discard attempt await book.incoming()
     undefer book
     say(text: "flooding book ")
+    try await say_exhausted(take book, grants)
+} flooded
+
+/// The bytes the kernel's domain of a starved book draws from, fewer than a fill of `STARVING_FILL`
+/// KiB takes.
+const HELD_BYTES: usize = 524_288
+
+const STARVING_FILL: u32 = 1_000
+
+/// Holds a book on a budget its reply spends or, when `closing`, that closes while it runs.
+fn starved(space: nanos::Isolation, job: sys::load::Isolated, link: nanos::Link, caps: nanos::Caps, runner: sys::Runner, closing: bool, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
+    let budget = grants.alloc.split(HELD_BYTES)
+    let drawn = budget.alloc()
+    var held = Some(take budget)
+    discard attempt await nanos::hold_isolated(space, job, component: "Book", link, services: services(grants), caps, checkpoint: None, runner, frames: mut frames, exec: grants.exec, alloc: drawn, body: fn[mut held](take instance: nanos::Instance) fails nanos::InstanceError uses wait {
+        try await overdrawn(take instance, mut held, closing, grants)
+    })
+    match held {
+        Some(left) => take left.close()
+        None => {}
+    }
+} starved
+
+/// Has a book held on the budget `held` reply with more than it holds or, when `closing`, closes the
+/// budget once the call has come, and writes how it ended.
+fn overdrawn(take instance: nanos::Instance, mut held: Option[mem::Budget], closing: bool, grants: Grants) fails nanos::InstanceError uses wait {
+    var book = instance
+    defer take book.abandon()
+    var fill = sys::Encoded.empty(grants.alloc)
+    discard sys::Wire[Ledger].fill(mut fill, kibibytes: STARVING_FILL)
+    var pending = Some(take fill)
+    discard attempt await task::scope(grants.exec, body: fn[mut book, mut pending, mut held](s: task::Scope) fails nanos::InstanceError uses wait {
+        let Some(call) = mut pending.extract() else {
+            return
+        }
+        let inbox = book.inbox()
+        discard s.spawn(fn[take inbox, take call]() fails task::Cancelled uses wait limits stack 16_384 {
+            discard attempt await inbox.call(sys::Wire[Ledger].hash(), request: 0, encoding: take call, alloc: grants.alloc)
+        })
+        try await book.incoming()
+        if closing {
+            match mut held.extract() {
+                Some(budget) => take budget.close()
+                None => {}
+            }
+        }
+        discard try await mut book.step()
+    })
+    undefer book
+    if closing {
+        say(text: "book on a closed budget ")
+    } else {
+        say(text: "book on a spent budget ")
+    }
+    try await say_exhausted(take book, grants)
+} overdrawn
+
+/// Writes whether an instance ended on a trap of kind `trap.exhausted`, or the trap that ended it.
+fn say_exhausted(take book: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
     match try await take book.end() {
         nanos::Ended.Trapped(trap) => match trap.kind() {
             sys::TrapKind.Exhausted => say(text: "trapped trap.exhausted\n")
@@ -1474,7 +1536,7 @@ fn flooded(take instance: nanos::Instance, grants: Grants) fails nanos::Instance
         }
         else => say(text: "ended otherwise\n")
     }
-} flooded
+} say_exhausted
 
 /// Calls a handler of the book that never returns, abandoning the instance from a task of its own
 /// while its holder steps the call.

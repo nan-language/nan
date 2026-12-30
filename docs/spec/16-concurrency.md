@@ -14,6 +14,8 @@ pub open view struct Scope {
 
 pub fn scope[E](exec: Executor, body: fn(s: Scope) fails E uses wait) fails E uses wait
 
+pub fn scope_on[E](exec: Executor, alloc: mem::Alloc, body: fn(s: Scope) fails E uses wait) fails E uses wait
+
 pub fn Scope.cancel(self)
 
 pub fn Scope.is_cancelled(self) -> bool
@@ -28,6 +30,7 @@ The **body closure** of a scope is the closure written as the `body` argument of
 - Cancelling S makes it a cancelling construct that has cancelled ([origin and absorption](11-errors-domains.md#origin-and-absorption)). Its region is the calling task while it runs `b`, and the children of S. The calls in that region are then cancelled ([acknowledged cancellation](17-suspension-io.md#acknowledged-cancellation)).
 - `s.cancel()` cancels S without recording a failure, so a scope ended by `cancel` alone returns. Cancelling a cancelled scope has no effect.
 - `s.is_cancelled()` is true exactly when S, or a cancelling construct whose region holds the children of S, has cancelled.
+- `task::scope_on(exec, alloc, body: b)` is `task::scope(exec, body: b)` with the stacks and task records of the children of S drawn through `alloc`, not through the allocator of `exec`. What this specification says of a call of `task::scope` holds for one of `scope_on`.
 - Scopes nest: the children of a scope opened by `b` or by a child of S lie in the region of S.
 - `task::Scope` is a base type: a [view](05-properties.md#views), Send, and never linear, Copy, Inert or AnyBits.
 
@@ -76,7 +79,7 @@ pub fn Scope.spawn_sized[T: Any and Send, E: Send](self, take child: task fn() -
 pub fn Join.join(take self) -> T fails E uses wait
 ```
 
-- `spawn` never waits. It draws the child's stack and [task record](#task-closures) through the allocator of the executor that S runs its children on ([executors](#executors)), and traps when that allocator is exhausted (`trap.exhausted`). The child is ready at once, even when S has cancelled; its calls are then cancelled from its start.
+- `spawn` never waits. It draws the child's stack and [task record](#task-closures) through the allocator given to `scope_on`, or else that of the executor that S runs its children on ([executors](#executors)), and traps when that allocator is exhausted (`trap.exhausted`). The child is ready at once, even when S has cancelled; its calls are then cancelled from its start.
 - `s.spawn_sized(c, stack)` spawns as `s.spawn(c)` does, except that the child's stack holds at least `stack` bytes ([task stacks](17-suspension-io.md#task-stacks)), so that a child whose depth no [stack limit](10-effects-digests.md#stack-limits) bounds, such as a recursive one, can run beside its scope's body off the machine targets, whose task entries state [static bounds](17-suspension-io.md#static-bounds). Every rule of this chapter on `spawn` holds for `spawn_sized`.
 - A **lexical spawn** is a call of `spawn` or `spawn_sized` whose receiver is the parameter of a body closure B and that is written in B, or in a closure nested in B that is not a task closure. At a lexical spawn, a child failure type E that does not convert to the failure type of B's `task::scope` call is an error (`error.unconvertible`). At any other spawn, an E other than `task::Cancelled` is an error (`task.unscoped-failure`).
 - A child's failure always reaches S as step 2 of [task scopes](#task-scopes) states; a join handle never yields it.
@@ -816,7 +819,7 @@ pub fn Account.close(take self)
 - `task::Executor` is a primitive capability: Copy and Send, and never linear, a view, Inert or AnyBits. `task::Account` is a primitive capability: linear and Send, and never Copy, a view, Inert or AnyBits.
 - An executor is revoked as [revocation](14-authority.md#revocation) states.
 - An executor has a resolution, 1 ns for a root grant's. `exec.coarse(ns)` returns an executor running on the same allocator and recording the same clock with the greater of `exec`'s resolution and `ns` ([attenuation](14-authority.md#attenuation)), and fails with `sys::Revoked.Stale` when `exec` is stale. A delay timed on the clock an executor records ends only when that clock's elapsed nanoseconds are a multiple of the executor's resolution ([component context](26-components.md#component-context)), so nothing an executor offers times finer than its resolution.
-- A root grant mints its executor together with its allocator ([root grants](14-authority.md#root-grants)). `spawn` and `task::race` draw the stacks and task records of the tasks they start on an executor through that allocator.
+- A root grant mints its executor together with its allocator ([root grants](14-authority.md#root-grants)). `task::race`, and `spawn` on a scope that `task::scope` opened, draw the stacks and task records of the tasks they start on an executor through that allocator.
 - An executor runs its ready tasks concurrently, on one or more processors. A task is ready when it has not ended and is not suspended at a [suspension point](17-suspension-io.md#stackful-tasks). The runtime chooses which ready task runs, on which processor and for how long; on the seeded scheduler of tests the seed fixes that choice ([replay](22-testing.md#replay)), and on a kernel its [policy](24-kernel.md#policies) does.
 - An executor has a **share**, `Share(weight: 1, class: 0, reserve_ppm: 0)` for a root grant's, which the executors deriving from it keep unless `split` gives them another. The runtime interprets none of its fields; a kernel's policy reads the share of each task's executor to weigh, class and reserve processor time.
 - `exec.split(share)` returns an **account** owning a new executor deriving from `exec`, on the same allocator, recording the same clock and resolution, with the share `share`; `exec.split_on(share, alloc)` does the same on the allocator `alloc`. `exec.serial(seed)` returns an account owning a new executor deriving from `exec`, with its share, that is serial with that seed. All three trap when the capability table is exhausted (`trap.exhausted`), and for a stale `exec` return an account whose executor is `exec`.

@@ -10,6 +10,9 @@ const RING_DATA: u64 = 64
 
 const RING_BYTES: u64 = 4_096 - RING_DATA
 
+/// The most bytes a channel's ring holds, as a length.
+const PIECE_BYTES: usize = 4_032
+
 /// The offset in the doorbell frame of the word the kernel sets bits of.
 const BELL_WORD: u64 = 0
 
@@ -137,6 +140,42 @@ pub fn Link.send(self, channel: usize, data: Slice[u8]) -> usize fails LinkError
 } Link.send
 
 pub fn Link.receive(self, channel: usize, alloc: mem::Alloc) -> Untrusted[mem::Bytes] fails LinkError uses wait {
+    let count = try await self.arrived(channel)
+    var bytes = mem::Bytes.zeroed(count, alloc)
+    self.taken_into(channel, into: mut bytes.view_mut())
+    return Untrusted.of(take bytes)
+} Link.receive
+
+/// Bytes a space sent over a channel of a link, the first `len` of `bytes`.
+struct Piece {
+    bytes: Array[u8, PIECE_BYTES]
+    len: usize
+} Piece
+
+/// Waits until the space has sent bytes over a channel, and gives them.
+fn Link.piece(self, channel: usize) -> Untrusted[Piece] fails LinkError uses wait {
+    let count = try await self.arrived(channel)
+    var piece = Piece(bytes: Array[u8, PIECE_BYTES].filled(0), len: count)
+    let Some(room) = mut piece.bytes.view_mut().prefix_mut(count) else {
+        return Untrusted.of(take piece)
+    }
+    var into = room
+    self.taken_into(channel, into: mut into)
+    return Untrusted.of(take piece)
+} Link.piece
+
+/// Adds the bytes of a piece to `to`, which the kernel gives on as they are.
+validator fn piece_added(raw: Untrusted[Piece], mut to: mem::Bytes) {
+    let piece = raw.inspect()
+    let Some(sent) = piece.bytes.view().prefix(piece.len) else {
+        return
+    }
+    mut to.append(sent)
+} piece_added
+
+/// Waits until the space has sent bytes over a channel that the kernel has not read, and gives how
+/// many, at most `PIECE_BYTES`.
+fn Link.arrived(self, channel: usize) -> usize fails LinkError uses wait {
     let Some(held) = self.channels.get(channel) else {
         fail LinkError.NoChannel
     }
@@ -144,23 +183,30 @@ pub fn Link.receive(self, channel: usize, alloc: mem::Alloc) -> Untrusted[mem::B
         let taken = held.taken.load()
         let written = word_of(held.outbound.load(hw::Offset[u64](bytes: RING_WRITTEN)))
         if written > taken and written - taken <= RING_BYTES {
-            let count = written - taken
-            var bytes = mem::Bytes.zeroed(usize.widen(count), alloc)
-            let into = hw::Ptr.of_view_mut(mut bytes.view_mut())
-            let ring = held.outbound.base() + RING_DATA
-            each_piece(at: taken, count, body: fn(offset: u64, from: u64, len: u64) {
-                trusted "the outbound frame is the link's, and `into` holds `count` bytes" {
-                    hw::Ptr[u8].of_addr(usize.widen(ring + offset)).copy(into.offset(isize.fit(from)), count: usize.widen(len))
-                }
-            })
-            held.outbound.store(hw::Offset[u64](bytes: RING_READ), value: written)
-            held.taken.store(written)
-            self.ring(channel_bit(channel))
-            return Untrusted.of(take bytes)
+            return usize.widen(written - taken)
         }
         discard try await held.heard.wait()
     }
-} Link.receive
+} Link.arrived
+
+/// Reads into `into` as many bytes the space sent over a channel as it holds, which have arrived.
+fn Link.taken_into(self, channel: usize, mut into: SliceMut[u8]) {
+    let Some(held) = self.channels.get(channel) else {
+        return
+    }
+    let taken = held.taken.load()
+    let count = u64.widen(into.len())
+    let ring = held.outbound.base() + RING_DATA
+    let target = hw::Ptr.of_view_mut(mut into)
+    each_piece(at: taken, count, body: fn(offset: u64, from: u64, len: u64) {
+        trusted "the outbound frame is the link's, and `into` holds `count` bytes" {
+            hw::Ptr[u8].of_addr(usize.widen(ring + offset)).copy(target.offset(isize.fit(from)), count: usize.widen(len))
+        }
+    })
+    held.outbound.store(hw::Offset[u64](bytes: RING_READ), value: taken + count)
+    held.taken.store(taken + count)
+    self.ring(channel_bit(channel))
+} Link.taken_into
 
 pub fn Link.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]]) {
     let Link(bell: bell, channels: channels, rung: _, alloc: _) = self

@@ -2702,7 +2702,7 @@ fn secret_conversion(path: Str, source: ty::Scalar, target: ty::Scalar) -> Optio
 } secret_conversion
 
 /// The role of a closure written as the argument for a parameter of a call to `callee`: the
-/// body of a `task::scope` call, or the task closure of a lexical spawn.
+/// body of a `task::scope` or `scope_on` call, or the task closure of a lexical spawn.
 fn Body.written_as(self, callee: Callee, receiver: Slice[TArg], param: Str) -> Written {
     let Callee.Function(item: item) = callee else {
         return Written.Other
@@ -2712,7 +2712,7 @@ fn Body.written_as(self, callee: Callee, receiver: Slice[TArg], param: Str) -> W
         return Written.Other
     }
     let path = db.canonical(item)
-    if path.as_str() == "task::scope" and param == "body" {
+    if (path.as_str() == "task::scope" or path.as_str() == "task::scope_on") and param == "body" {
         return Written.ScopeBody
     }
     let spawning = path.as_str() == "task::Scope.spawn" or path.as_str() == "task::Scope.spawn_sized"
@@ -2751,7 +2751,7 @@ fn Body.lexical_scope(self, receiver: TExpr) -> Option[u32] {
 } Body.lexical_scope
 
 /// The failure type of a spawned child: at a lexical spawn it converts to the failure type of
-/// its scope's `task::scope` call, checked once that call is typed; elsewhere it is
+/// the call opening its scope, checked once that call is typed; elsewhere it is
 /// `task::Cancelled`.
 fn Body.check_spawn(mut self, token: u32, callable: Callable, args: Slice[TArg]) {
     let ck = self.ck.share()
@@ -2786,20 +2786,24 @@ fn Body.check_spawn(mut self, token: u32, callable: Callable, args: Slice[TArg])
     }
 } Body.check_spawn
 
-/// At a `task::scope` call whose body is a closure, the lexical spawns on that closure: each
-/// child failure type converts to the call's failure type.
+/// At a `task::scope` or `scope_on` call whose body is a closure, the lexical spawns on that
+/// closure: each child failure type converts to the call's failure type.
 fn Body.check_lexical_spawns(mut self, callable: Callable, args: Slice[TArg]) {
     let ck = self.ck.share()
     let Callee.Function(item: item) = callable.callee else {
         return
     }
-    if not ck.db().is_std(item) or ck.db().canonical(item).as_str() != "task::scope" {
+    if not ck.db().is_std(item) {
+        return
+    }
+    let path = ck.db().canonical(item)
+    if path.as_str() != "task::scope" and path.as_str() != "task::scope_on" {
         return
     }
     if args.len() < 2 {
         return
     }
-    let TKind.Closure(closure) = args[1].expr.contents().kind else {
+    let TKind.Closure(closure) = args[args.len() - 1].expr.contents().kind else {
         return
     }
     let own = callable.head.own_generics()

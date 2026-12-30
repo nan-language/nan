@@ -26,7 +26,7 @@ mod scope {
     pub const LOCK: u64 = 40;
     pub const FAILED: u64 = 48;
     pub const ORIGIN: u64 = 56;
-    /// The cell its executor draws through, and that executor's handle.
+    /// The cell its children's stacks and records are drawn through, and its executor's handle.
     pub const EXECUTOR: u64 = 64;
     pub const HANDLE: u64 = 72;
     pub const REFS: u64 = 80;
@@ -49,7 +49,11 @@ mod race {
 
 pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     match supply.path.as_str() {
-        "task::scope" => scope_call(lo, fx, supply),
+        "task::scope" => scope_call(lo, fx, supply, None),
+        "task::scope_on" => {
+            let cell = fx.load(PTR, supply.param(1).address(), 0);
+            scope_call(lo, fx, supply, Some(cell));
+        }
         "task::race" => race_call(lo, fx, supply),
         "task::Scope.cancel" => {
             let record = fx.load(PTR, supply.param(0).address(), 0);
@@ -171,8 +175,8 @@ fn lexical_scope(body: &Body, receiver: &Operand) -> Option<Ty> {
     }
 }
 
-/// The failure type of the `task::scope` call whose body argument is the closure of index
-/// `closure`, written there.
+/// The failure type of the `task::scope` or `scope_on` call whose body argument is the closure of
+/// index `closure`, written there.
 fn scope_failure(body: &Body, unit: &crate::nir::Unit, closure: u32) -> Option<Ty> {
     for function in &unit.functions {
         let insts = function.blocks.iter().flat_map(|block| &block.insts);
@@ -227,7 +231,10 @@ fn scope_failure(body: &Body, unit: &crate::nir::Unit, closure: u32) -> Option<T
             let Callable::Item { item, .. } = fn_ref.callable else {
                 continue;
             };
-            if body.lo.ck.db.canonical(item) == "task::scope" && call.args.get(1).is_some_and(names)
+            if matches!(
+                body.lo.ck.db.canonical(item).as_str(),
+                "task::scope" | "task::scope_on"
+            ) && call.args.last().is_some_and(names)
             {
                 return fn_ref
                     .args
@@ -240,11 +247,14 @@ fn scope_failure(body: &Body, unit: &crate::nir::Unit, closure: u32) -> Option<T
     None
 }
 
-/// `task::scope(exec, body: b)`.
-fn scope_call(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
+/// `task::scope(exec, body: b)`, and `task::scope_on(exec, alloc, body: b)` with the cell of
+/// `alloc`, through which its children's stacks and records are drawn rather than through the
+/// executor's.
+fn scope_call(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, cell: Option<Value>) {
     let fails = supply.type_arg(0);
-    let body_ty = fn_param(supply, 1);
-    let (live, [cell, _, _, _]) = super::executor(lo, fx, supply.param(0).address());
+    let body_at = supply.params.len() - 1;
+    let body_ty = fn_param(supply, body_at);
+    let (live, [own, _, _, _]) = super::executor(lo, fx, supply.param(0).address());
     let stale = fx.b.ins().bxor_imm_s(live, 1);
     fx.when(stale, |fx| {
         let none = fx.ptr(0);
@@ -253,7 +263,7 @@ fn scope_call(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let layout = lo.layout(&fails);
     let size = fx.ptr(scope::FAILURE + layout.size.max(8));
     let record = lo.call_routine(fx, Routine::RegionOpen, &[size])[0];
-    fx.store(cell, record, scope::EXECUTOR);
+    fx.store(cell.unwrap_or(own), record, scope::EXECUTOR);
     let handle = fx.load(PTR, supply.param(0).address(), 0);
     fx.store(handle, record, scope::HANDLE);
     let one = fx.ptr(1);
@@ -266,7 +276,7 @@ fn scope_call(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let called = lo.call_value(
         fx,
         &body_ty,
-        supply.param(1).address(),
+        supply.param(body_at).address(),
         &[Held::Address(value)],
     );
     fx.store(enclosing, current, task::REGION);

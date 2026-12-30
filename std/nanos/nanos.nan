@@ -361,16 +361,27 @@ fn Inbox.carry(self, terms: Option[Terms], take encoding: sys::Encoded, alloc: m
         fail sys::CallError.Closed(task::SendError.Closed)
     }
     let Awaited(id: id, answers: receiver) = awaited
-    try await self.calls.send(Called(id: id, terms: terms, header: sys::current_header(), encoding: take encoding, alloc: alloc))
+    try await self.calls.send(Called(id: id, terms: terms, header: sys::current_header(), encoding: take encoding))
     var answers = receiver
     let Some(Answer.Served(served)) = try await mut answers.receive() else {
         fail sys::CallError.Closed(task::SendError.Closed)
     }
     match served {
-        Ok(reply) => return reply
+        Ok(Some(reply)) => return Some(recopied(reply, alloc))
+        Ok(None) => return None
         Err(failure) => fail failure
     }
 } Inbox.carry
+
+/// A copy of an encoded call or reply drawn through `alloc`.
+fn recopied(encoding: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded {
+    var copy = sys::Encoded.empty(alloc)
+    mut copy.bytes.append(encoding.bytes.view())
+    for handle in encoding.handles {
+        mut copy.handles.push(handle)
+    }
+    return copy
+} recopied
 
 /// The encoded calls and messages an instance's inboxes may hold before its task takes them.
 const QUEUED_CALLS: usize = 16
@@ -474,14 +485,12 @@ struct Terms derives Copy, Encode {
 } Terms
 
 /// An encoded call an inbox carries: the number of its wait, the terms it is served on, none for the
-/// encoding of a message posted, the header it is served or posted under, its encoding and the
-/// allocator its reply is drawn through.
+/// encoding of a message posted, the header it is served or posted under and its encoding.
 struct Called {
     id: u64
     terms: Option[Terms]
     header: Option[sys::Header]
     encoding: sys::Encoded
-    alloc: mem::Alloc
 } Called
 
 /// What an instance's domain sends its kernel: an answer to the wait of a number, or, from the
@@ -726,14 +735,14 @@ fn dispatched[P: sys::Protocol and Send](out: sys::Outbox[P], take calls: task::
             }
             let replies = answers.split()
             discard s.spawn(fn[take called, take replies]() fails task::Cancelled uses wait {
-                let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
+                let Called(id: id, terms: terms, header: header, encoding: encoding) = called
                 let served = attempt await under_header(header, body: fn() -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
                     let Some(Terms(hash: hash, request: request)) = terms else {
                         try await message_posted(out, encoding, alloc)
                         return None
                     }
-                    let peers = mem::List[sys::ProtocolSchema].empty(drawn)
-                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc: drawn)
+                    let peers = mem::List[sys::ProtocolSchema].empty(alloc)
+                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc)
                 })
                 discard attempt await replies.send(Routed.Answered(Replied(id: id, answer: Answer.Served(take served))))
             })
@@ -1181,6 +1190,54 @@ test instances_answer_calls_and_end_with_their_state for Hosted.run {
     }
     expect last.total == 5
 } instances_answer_calls_and_end_with_their_state
+
+test an_instance_outlives_a_caller_that_cannot_draw_its_reply for Inbox.call {
+    let world = testing::world()
+    var trapped = false
+    var answered = false
+    try await task::scope(world.exec, body: fn[mut trapped, mut answered](s: task::Scope) fails InstanceError uses wait {
+        let budget = world.alloc.split(65_536)
+        defer take budget.close()
+        let drawn = budget.alloc()
+        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: world.clock, placed: None, alloc: world.alloc)
+        let granted = tested(world)
+        discard s.spawn(fn[take granted, take launch, take ending, take last]() fails task::Cancelled uses wait {
+            let given = try await Hosted[Count, CountedEnv, Counted].run(take granted, take launch)
+            discard attempt await ending.send(Routed.Ended)
+            discard attempt await last.send(take given)
+        })
+        var instance = opening
+        defer take instance.abandon()
+        var request = sys::Encoded.empty(world.alloc)
+        discard sys::Wire[Counted].add(mut request, amount: 5)
+        let caller = instance.inbox()
+        let calling = s.spawn(fn[take caller, take request]() -> bool fails task::Cancelled uses wait {
+            let ran = attempt await sys::Domain.run(fn[take caller, take request]() fails task::Cancelled uses wait {
+                discard attempt await caller.call(sys::Wire[Counted].hash(), request: 1, encoding: take request, alloc: drawn)
+            }, exec: world.exec, alloc: world.alloc)
+            return match ran {
+                Ok(Err(_)) => true
+                else => false
+            }
+        })
+        try await instance.incoming()
+        undefer budget
+        take budget.close()
+        discard try await mut instance.step()
+        trapped = try await take calling.join()
+        var another = sys::Encoded.empty(world.alloc)
+        discard sys::Wire[Counted].add(mut another, amount: 5)
+        let asker = instance.inbox()
+        let asking = s.spawn(fn[take asker, take another]() -> bool fails task::Cancelled uses wait {
+            let reply = attempt await asker.call(sys::Wire[Counted].hash(), request: 2, encoding: take another, alloc: world.alloc)
+            return reply.is_ok()
+        })
+        try await instance.incoming()
+        discard try await mut instance.step()
+        answered = try await take asking.join()
+    })
+    expect trapped and answered
+} an_instance_outlives_a_caller_that_cannot_draw_its_reply
 
 test calls_are_handled_under_the_header_they_are_made_under for Inbox.call {
     let world = testing::world()

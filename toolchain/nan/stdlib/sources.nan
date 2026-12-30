@@ -20024,7 +20024,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        routes.next += 1
     \\        discard mut routes.waiting.insert(id, value: Route(pump: pump.share(), call: caller))
     \\    }
-    \\    discard attempt await calls.send(Called(id: id, terms: Some(Terms(hash: hash, request: id)), header: header_of(header), encoding: take encoding, alloc: alloc))
+    \\    discard attempt await calls.send(Called(id: id, terms: Some(Terms(hash: hash, request: id)), header: header_of(header), encoding: take encoding))
     \\    return None
     \\} call_heard
     \\
@@ -20451,12 +20451,13 @@ const TEXT_NANOS_HELD: Str =
     \\    if job.component(component).is_none() {
     \\        return None
     \\    }
+    \\    let own = space.alloc
     \\    var given = Some(take checkpoint)
-    \\    var named = Some(text::String.of(component, alloc))
-    \\    var lent = Some(frames_taken(mut frames, alloc))
-    \\    let task::Channel(sender: giving_back, receiver: given_back) = task::Channel[mem::List[hw::PhysFrame[4_096]]].bounded(1, alloc)
+    \\    var named = Some(text::String.of(component, alloc: own))
+    \\    var lent = Some(frames_taken(mut frames, alloc: own))
+    \\    let task::Channel(sender: giving_back, receiver: given_back) = task::Channel[mem::List[hw::PhysFrame[4_096]]].bounded(1, alloc: own)
     \\    var result: Option[T] = None
-    \\    let scoped = attempt await task::scope(exec, body: fn[mut given, mut named, mut lent, mut result](s: task::Scope) fails E uses wait {
+    \\    let scoped = attempt await task::scope_on(exec, alloc: own, body: fn[mut given, mut named, mut lent, mut result](s: task::Scope) fails E uses wait {
     \\        let Some(from) = mut given.extract() else {
     \\            return
     \\        }
@@ -20467,14 +20468,14 @@ const TEXT_NANOS_HELD: Str =
     \\            return
     \\        }
     \\        let id = space.number()
-    \\        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: space.clock, placed: Some(Placement(door: space.way, id: id)), alloc)
+    \\        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: space.clock, placed: Some(Placement(door: space.way, id: id)), alloc: own)
     \\        let abandoning = instance.abandoner.share()
     \\        let back = giving_back.split()
     \\        discard s.spawn(fn[take from, take name, take launch, take ending, take last, take abandoning, take drawn_from, take back]() fails task::Cancelled uses wait {
     \\            var held = drawn_from
     \\            let ended = match attempt await held_in(space, id, job, component: take name, runner, link, services, caps, checkpoint: take from, take launch, abandoner: take abandoning, frames: mut held, exec, alloc) {
     \\                Ok(how) => how
-    \\                Err(cancelled) => failed(take cancelled, alloc)
+    \\                Err(cancelled) => failed(take cancelled, alloc: own)
     \\            }
     \\            discard attempt await back.send(take held)
     \\            discard attempt await ending.send(Routed.Ended)
@@ -20501,51 +20502,68 @@ const TEXT_NANOS_HELD: Str =
     \\/// capabilities of `caps` that cross, acting through `runner`, until it ends, and gives how it ended: failed with the rendering of an
     \\/// `IsolatedError` when `link` has no channel or the instance cannot be placed. It empties the
     \\/// first channel of `link` before relaying over it, and lends the isolation the frames of
-    \\/// `frames` while it runs, its relays running on `exec`.
+    \\/// `frames` while it runs. The kernel's tasks for it run on `exec`, what its space and holder send
+    \\/// drawn through `alloc` and the rest through the allocator of the isolation.
     \\fn held_in(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take checkpoint: Option[Checkpoint], take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Ended fails task::Cancelled uses wait {
+    \\    let own = isolation.alloc
     \\    if link.channels.len() == 0 or link.channels[0].port.is_some() {
-    \\        return failed(IsolatedError.NoChannel, alloc)
+    \\        return failed(IsolatedError.NoChannel, alloc: own)
     \\    }
     \\    link.emptied(0)
-    \\    match try await relayed(isolation, id, job, take component, runner, link, services, caps, input: encoded(checkpoint, alloc), take launch, take abandoner, mut frames, exec, alloc) {
+    \\    match try await relayed(isolation, id, job, take component, runner, link, services, caps, input: encoded(checkpoint, alloc: own), take launch, take abandoner, mut frames, exec, alloc) {
     \\        Ok(how) => return how
-    \\        Err(error) => return failed(IsolatedError.Unplaced(error), alloc)
+    \\        Err(error) => return failed(IsolatedError.Unplaced(error), alloc: own)
     \\    }
     \\} held_in
     \\
-    \\/// What the kernel's relays of an instance hold: the receivers of its holder's requests, of its
-    \\/// inboxes' calls and of the frames to send down, the receiver whose sender stays held while the
-    \\/// instance runs, and the abandoner of its domain.
+    \\/// What the kernel relays between an instance's holder and the first channel of its link: the
+    \\/// receivers of the holder's requests, of the calls of its inboxes and of what the space sends up,
+    \\/// and the senders of the instance's answers and of the work its space and holder ask for.
     \\struct Relays {
     \\    requests: task::Receiver[Asked]
     \\    calls: task::Receiver[Called]
+    \\    heard: task::Receiver[Untrusted[Piece]]
+    \\    answers: task::Sender[Routed]
+    \\    work: task::Sender[Work]
+    \\} Relays
+    \\
+    \\/// What the kernel's tasks carrying the first channel of an instance's link take as they start: the
+    \\/// receiver of the frames to send down it, the sender of what the space sends up it, what the
+    \\/// domain of the kernel's work relays over it with the channel of that work, the receiver whose
+    \\/// sender stays held while the instance runs, and the abandoner of its domain.
+    \\struct Carriers {
     \\    outgoing: task::Receiver[mem::Bytes]
+    \\    hearing: task::Sender[Untrusted[Piece]]
+    \\    relays: Relays
+    \\    work: task::Channel[Work]
     \\    parked: task::Receiver[u8]
     \\    abandoner: mem::Shared[sys::Abandoner]
-    \\} Relays
+    \\} Carriers
     \\
     \\/// Has the space of `isolation` run an instance of the component entry `component` of `job`,
     \\/// numbered `id`, on `input` with a world reaching `services` and the capabilities of `caps` that
-    \\/// cross, sending its holder's requests and its inboxes' calls down the first channel of `link` and
-    \\/// routing the answers the space sends up it, calling through `runner` the ports the instance calls
-    \\/// as work `run_watched` serves, ending each wait of the holder's there too, and gives how it ended
-    \\/// or why it could not be placed once the space's table has taken back every entry added for it,
-    \\/// those its relays add once it has ended included, the instance lending the isolation the frames of
-    \\/// `frames` while it runs, its relays running on `exec`; once `abandoner` abandons, the space
-    \\/// abandons the instance, which ends abandoned.
+    \\/// cross, carrying the first channel of `link` between the space and the domain of the kernel's
+    \\/// work, which relays what `launch` carries over it, calls through `runner` the ports the instance
+    \\/// calls and draws through `alloc`, and gives how it ended or why it could not be placed once the
+    \\/// space's table has taken back every entry added for it, those its relays add once it has ended
+    \\/// included, the instance lending the isolation the frames of `frames` while it runs; once
+    \\/// `abandoner` abandons, the space abandons the instance, which ends abandoned. Its tasks run on
+    \\/// `exec`, drawing their stacks through the allocator of the isolation.
     \\fn relayed(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take input: mem::Bytes, take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Result[Ended, sys::load::LoadError] fails task::Cancelled uses wait {
-    \\    let table = isolation.door.contents().table
+    \\    let own = isolation.alloc
     \\    let Launch(checkpoint: _, runner: _, pace: _, requests: requests, calls: calls, answers: answers) = launch
-    \\    let task::Channel(sender: down, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc)
-    \\    let task::Channel(sender: parking, receiver: parked) = task::Channel[u8].bounded(1, alloc)
-    \\    let allocs = task::Cown.of(mem::Map[u64, mem::Alloc].empty(alloc), alloc)
-    \\    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
-    \\    var relays = Some(Relays(requests: take requests, calls: take calls, outgoing: take outgoing, parked: take parked, abandoner: take abandoner))
+    \\    let task::Channel(sender: down, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc: own)
+    \\    let task::Channel(sender: parking, receiver: parked) = task::Channel[u8].bounded(1, alloc: own)
+    \\    let task::Channel(sender: hearing, receiver: heard) = task::Channel[Untrusted[Piece]].bounded(1, alloc: own)
+    \\    let work = task::Channel[Work].bounded(QUEUED_CALLS, alloc: own)
+    \\    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc: own)
+    \\    let relays = Relays(requests: take requests, calls: take calls, heard: take heard, answers: take answers, work: work.sender.split())
+    \\    var carriers = Some(Carriers(outgoing: take outgoing, hearing: take hearing, relays: take relays, work: take work, parked: take parked, abandoner: take abandoner))
     \\    var given = Some(take component)
     \\    var feeding = Some(take input)
     \\    var outcome: Result[Ended, sys::load::LoadError] = Err(sys::load::LoadError.Unplaceable)
-    \\    let relaying = attempt await task::scope(exec, body: fn[mut relays, mut given, mut feeding, mut outcome, mut frames](s: task::Scope) fails task::Cancelled uses wait {
-    \\        let Some(Relays(requests: asked, calls: called, outgoing: sending, parked: waiting, abandoner: domain)) = mut relays.extract() else {
+    \\    let relaying = attempt await task::scope_on(exec, alloc: own, body: fn[mut carriers, mut given, mut feeding, mut outcome, mut frames](s: task::Scope) fails task::Cancelled uses wait {
+    \\        let Some(Carriers(outgoing: sending, hearing: listening, relays: relayed_over, work: works, parked: waiting, abandoner: domain)) = mut carriers.extract() else {
     \\            return
     \\        }
     \\        let Some(name) = mut given.extract() else {
@@ -20554,50 +20572,72 @@ const TEXT_NANOS_HELD: Str =
     \\        let Some(fed) = mut feeding.extract() else {
     \\            return
     \\        }
-    \\        let requests_down = down.split()
-    \\        let calls_down = down.split()
-    \\        let replies = answers.split()
-    \\        let answered = answers.split()
-    \\        let routing = allocs.share()
-    \\        let drawing = allocs.share()
     \\        let watching = halted.share()
-    \\        let work = task::Channel[Work].bounded(QUEUED_CALLS, alloc)
-    \\        let waits = work.sender.split()
-    \\        let calls_up = work.sender.split()
     \\        discard s.spawn(fn[take sending]() fails task::Cancelled uses wait {
     \\            try await sent_down(link, outgoing: take sending)
     \\        })
-    \\        discard s.spawn(fn[take asked, take requests_down, take waits]() fails task::Cancelled uses wait {
-    \\            try await asked_down(take asked, out: requests_down, work: waits, alloc)
-    \\        })
-    \\        discard s.spawn(fn[take called, take calls_down, take replies, take drawing]() fails task::Cancelled uses wait {
-    \\            try await called_down(take called, out: calls_down, answers: replies, allocs: drawing, table, job: id, alloc)
-    \\        })
-    \\        discard s.spawn(fn[take answered, take routing, take calls_up]() fails task::Cancelled uses wait {
-    \\            try await answered_up(isolation, link, answers: answered, allocs: routing, table, job: id, work: calls_up, alloc)
+    \\        discard s.spawn(fn[take listening]() fails task::Cancelled uses wait {
+    \\            try await heard_up(link, pieces: listening)
     \\        })
     \\        discard s.spawn(fn[take waiting, take domain, take watching]() fails task::Cancelled uses wait {
     \\            let domain_ran = attempt await domain.contents().run(fn[take waiting]() fails task::Cancelled uses wait {
     \\                var held = waiting
     \\                discard try await mut held.receive()
-    \\            }, exec, alloc)
+    \\            }, exec, alloc: own)
     \\            let Ok(Err(_)) = domain_ran else {
     \\                return
     \\            }
     \\            watching.contents().store(true)
     \\            isolation.wake(WOKE_ORDERS)
     \\        })
-    \\        let Joined(outcome: how, cancelled: _) = try await joined(isolation, id, job, component: Some(take name), link, services, caps, input: take fed, runner, halted, working: Working(work: take work, down: down.split()), mut frames, exec, alloc)
+    \\        let Joined(outcome: how, cancelled: _) = try await joined(isolation, id, job, component: Some(take name), link, services, caps, input: take fed, runner, halted, working: Working(work: take works, down: down.split(), relays: Some(take relayed_over), alloc: alloc), mut frames, exec)
     \\        outcome = how
     \\        s.cancel()
     \\    })
-    \\    table.taken_back(id)
+    \\    isolation.door.contents().table.taken_back(id)
     \\    discard parking
     \\    match relaying {
     \\        Ok(_) => return outcome
     \\        Err(cancelled) => fail cancelled
     \\    }
     \\} relayed
+    \\
+    \\/// Sends the requests of an instance's holder and the calls of its inboxes that `relays` carries
+    \\/// through `down`, and routes the answers its space sends up, giving `relays` the calls it makes,
+    \\/// the space being that of the isolation of `door`, which runs the instance numbered `job`.
+    \\fn relays_run(take relays: Relays, down: task::Sender[mem::Bytes], door: Door, job: u64, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\    var given = Some(take relays)
+    \\    try await task::scope(exec, body: fn[mut given](s: task::Scope) fails task::Cancelled uses wait {
+    \\        let Some(Relays(requests: asked, calls: called, heard: pieces, answers: answers, work: work)) = mut given.extract() else {
+    \\            return
+    \\        }
+    \\        let calls_down = down.split()
+    \\        let replies = answers.split()
+    \\        let waits = work.split()
+    \\        discard s.spawn(fn[take asked, take waits]() fails task::Cancelled uses wait {
+    \\            try await asked_down(take asked, out: down, work: waits, alloc)
+    \\        })
+    \\        discard s.spawn(fn[take called, take calls_down, take replies]() fails task::Cancelled uses wait {
+    \\            try await called_down(take called, out: calls_down, answers: replies, table: door.table, job, alloc)
+    \\        })
+    \\        try await answered_up(door, take pieces, answers, job, work, alloc)
+    \\    })
+    \\} relays_run
+    \\
+    \\/// Gives `pieces` what the space sends up the first channel of `link`, as it comes.
+    \\fn heard_up(link: Link, pieces: task::Sender[Untrusted[Piece]]) fails task::Cancelled uses wait {
+    \\    loop {
+    \\        match attempt await link.piece(0) {
+    \\            Ok(piece) => {
+    \\                let Ok(_) = attempt await pieces.send(take piece) else {
+    \\                    return
+    \\                }
+    \\            }
+    \\            Err(LinkError.Cancelled(cancelled)) => fail cancelled
+    \\            Err(LinkError.NoChannel) => return
+    \\        }
+    \\    }
+    \\} heard_up
     \\
     \\/// Sends each frame `outgoing` carries down the first channel of `link`.
     \\fn sent_down(link: Link, take outgoing: task::Receiver[mem::Bytes]) fails task::Cancelled uses wait {
@@ -20664,40 +20704,35 @@ const TEXT_NANOS_HELD: Str =
     \\} asked_down
     \\
     \\/// Sends `out` the frame of each call of an instance's inboxes, its handles added to the space's
-    \\/// `table`, keeping in `allocs` the allocator its reply is drawn through; a call carrying a handle
-    \\/// the space cannot hold is answered at once as malformed.
-    \\fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes], answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\/// `table`; a call carrying a handle the space cannot hold is answered at once as malformed.
+    \\fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes], answers: task::Sender[Routed], table: Table, job: u64, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var receiver = calls
     \\    loop {
     \\        let Some(called) = try await mut receiver.receive() else {
     \\            return
     \\        }
-    \\        let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
+    \\        let Called(id: id, terms: terms, header: header, encoding: encoding) = called
     \\        let Some(crossing) = table.admitted(job, handles: encoding.handles.view(), alloc) else {
     \\            discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: Answer.Served(Err(sys::CallError.Malformed(core::DecodeError.Invalid))))))
     \\            continue
-    \\        }
-    \\        await when mut allocs {
-    \\            discard mut allocs.insert(id, value: drawn)
     \\        }
     \\        let sys::Encoded(bytes: bytes, handles: _) = encoding
     \\        discard attempt await out.send(framed(Down.Call(Calling(id: id, terms: terms, header: header_bytes(header), bytes: take bytes, handles: take crossing)), alloc))
     \\    }
     \\} called_down
     \\
-    \\/// Routes through `answers` each answer the space sends up the first channel of `link`, or moves to
-    \\/// the kernel when too long for it, a call's reply drawn through the allocator `allocs` keeps for it
-    \\/// and its handles those of the entries of the space's `table` it names, and gives `work` each call
-    \\/// the instance makes through a port; once the space frames a message it cannot decode or longer
-    \\/// than `MOST_BYTES`, names wrongly where one moved, or frames an operation its runner capability
-    \\/// sends, it stops hearing it and has `isolation` end the instance numbered `job` for that breach of
-    \\/// the channel.
-    \\fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
-    \\    let door = isolation.door.contents()
+    \\/// Routes through `answers` each answer the space sends up the first channel of its link, of whose
+    \\/// bytes `pieces` carries, or moves to the kernel when too long for it, a reply's handles those of
+    \\/// the entries of the space's table it names, and gives `work` each call the instance makes through
+    \\/// a port; once the space frames a message it cannot decode or longer than `MOST_BYTES`, names
+    \\/// wrongly where one moved, or frames an operation its runner capability sends, it stops hearing it
+    \\/// and has the isolation of `door` end the instance numbered `job` for that breach of the channel.
+    \\fn answered_up(door: Door, take pieces: task::Receiver[Untrusted[Piece]], answers: task::Sender[Routed], job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\    var heard = pieces
     \\    var pending = mem::Bytes.empty(alloc)
     \\    loop {
-    \\        let heard = try await next_up(link, mut pending, alloc)
-    \\        let up = match try await moved_heard(door, take heard, table, job, alloc) {
+    \\        let next = try await next_up(mut heard, mut pending, alloc)
+    \\        let up = match try await moved_heard(door, heard: take next, table: door.table, job, alloc) {
     \\            Heard.Up(up) => up
     \\            Heard.Breach(flaw) => {
     \\                try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Own(0), flaw: flaw))))
@@ -20707,8 +20742,7 @@ const TEXT_NANOS_HELD: Str =
     \\        }
     \\        match up {
     \\            Up.Answered(Answering(id: id, answer: sent)) => {
-    \\                let drawn = await when mut allocs => mut allocs.remove(id)
-    \\                discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: answer_of(take sent, table, alloc: drawn.value_or(alloc)))))
+    \\                discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: answer_of(take sent, table: door.table, alloc))))
     \\            }
     \\            Up.Called(called) => {
     \\                discard attempt await work.send(Work.Called(take called))
@@ -20722,15 +20756,16 @@ const TEXT_NANOS_HELD: Str =
     \\} answered_up
     \\
     \\/// What the kernel hears next up the first channel of a link: a message, a breach, by its flaw, or
-    \\/// nothing more once the link has no channel.
+    \\/// nothing more once it is no longer heard.
     \\enum Heard {
     \\    Up(Up)
     \\    Breach(Flaw)
     \\    Gone
     \\} Heard
     \\
-    \\/// What the space sends next up the first channel of `link`, after what `pending` holds of it.
-    \\fn next_up(link: Link, mut pending: mem::Bytes, alloc: mem::Alloc) -> Heard fails task::Cancelled uses wait {
+    \\/// What the space sends next up the first channel of its link, whose bytes `pieces` carries, after
+    \\/// what `pending` holds of it.
+    \\fn next_up(mut pieces: task::Receiver[Untrusted[Piece]], mut pending: mem::Bytes, alloc: mem::Alloc) -> Heard fails task::Cancelled uses wait {
     \\    loop {
     \\        match frame_len(pending) {
     \\            Some(len) => {
@@ -20744,12 +20779,10 @@ const TEXT_NANOS_HELD: Str =
     \\            }
     \\            None => {}
     \\        }
-    \\        let received = match attempt await link.receive(0, alloc) {
-    \\            Ok(bytes) => bytes
-    \\            Err(LinkError.Cancelled(cancelled)) => fail cancelled
-    \\            Err(LinkError.NoChannel) => return Heard.Gone
+    \\        let Some(piece) = try await mut pieces.receive() else {
+    \\            return Heard.Gone
     \\        }
-    \\        mut pending.append(bytes_of(received.view(), alloc).view())
+    \\        piece_added(piece, to: mut pending)
     \\    }
     \\} next_up
     \\
@@ -20934,9 +20967,7 @@ const TEXT_NANOS_HELD: Str =
     \\            let Some(handed) = table.handed(handles, alloc) else {
     \\                return Answer.Served(Err(sys::CallError.Malformed(core::DecodeError.Invalid)))
     \\            }
-    \\            var reply = sys::Encoded(bytes: mem::Bytes.empty(alloc), handles: take handed)
-    \\            mut reply.bytes.append(bytes.view())
-    \\            return Answer.Served(Ok(Some(take reply)))
+    \\            return Answer.Served(Ok(Some(sys::Encoded(bytes: take bytes, handles: take handed))))
     \\        }
     \\        Sent.Postponed => return Answer.Served(Ok(None))
     \\        Sent.Refused(Refusal.Malformed(code)) => return Answer.Served(Err(sys::CallError.Malformed(decode_error(code))))
@@ -20951,9 +20982,7 @@ const TEXT_NANOS_HELD: Str =
     \\    let Some(handed) = table.handed(handles, alloc) else {
     \\        return sys::Encoded.empty(alloc)
     \\    }
-    \\    var encoding = sys::Encoded(bytes: mem::Bytes.empty(alloc), handles: take handed)
-    \\    mut encoding.bytes.append(bytes.view())
-    \\    return encoding
+    \\    return sys::Encoded(bytes: take bytes, handles: take handed)
     \\} encoding_handed
     \\
     \\/// The header whose bytes cross a space's link or a bridge.
@@ -21500,7 +21529,7 @@ const TEXT_NANOS_HELD: Str =
     \\            None => {}
     \\        }
     \\    }
-    \\    return Called(id: id, terms: terms, header: header_of(header), encoding: take encoding, alloc: alloc)
+    \\    return Called(id: id, terms: terms, header: header_of(header), encoding: take encoding)
     \\} called_in
     \\
     \\/// The request of an order, a waiting one's with the receiver whose sender `stops` keeps under the
@@ -22390,9 +22419,9 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    if job.job().is_none() {
     \\        fail IsolatedError.NoJob
     \\    }
-    \\    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
-    \\    let working = Working(work: task::Channel[Work].bounded(QUEUED_CALLS, alloc), down: task::Channel[mem::Bytes].bounded(1, alloc).sender)
-    \\    let Joined(outcome: outcome, cancelled: cancelled) = try await joined(space, id: space.number(), job, component: None, link, services, caps, take input, runner: sys::Runner.denied(), halted, take working, mut frames, exec, alloc)
+    \\    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc: space.alloc)
+    \\    let working = Working(work: task::Channel[Work].bounded(QUEUED_CALLS, alloc: space.alloc), down: task::Channel[mem::Bytes].bounded(1, alloc: space.alloc).sender, relays: None, alloc: alloc)
+    \\    let Joined(outcome: outcome, cancelled: cancelled) = try await joined(space, id: space.number(), job, component: None, link, services, caps, take input, runner: sys::Runner.denied(), halted, take working, mut frames, exec)
     \\    match cancelled {
     \\        Some(cancellation) => fail IsolatedError.Cancelled(take cancellation)
     \\        None => {}
@@ -22547,8 +22576,10 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// owes it, all it lent the isolation once it was placed when the space tells none. While it runs,
     \\/// it is watched as `run_watched` watches it on `exec`, which serves the work of `working`, and
     \\/// tasks of `exec` run the space's thread while it runs the job's or instance's tasks; once
-    \\/// `halted` holds true, or this call is cancelled, the space abandons it.
-    \\fn joined(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: Option[text::String], link: Link, services: Services, caps: Caps, take input: mem::Bytes, runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take working: Working, mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Joined fails task::Cancelled uses wait {
+    \\/// `halted` holds true, or this call is cancelled, the space abandons it. It draws through the
+    \\/// allocator of the isolation.
+    \\fn joined(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: Option[text::String], link: Link, services: Services, caps: Caps, take input: mem::Bytes, runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take working: Working, mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor) -> Joined fails task::Cancelled uses wait {
+    \\    let alloc = isolation.alloc
     \\    if id == 0 {
     \\        return Joined(outcome: Err(sys::load::LoadError.Unplaceable), cancelled: None)
     \\    }
@@ -22599,7 +22630,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        }
     \\        discard attempt await isolation.door.contents().asked(Ask.Open(Opening(id: id, ends: take ends)))
     \\    }
-    \\    let ran = attempt await run_watched(isolation, id, link, keyed, runner, halted, receivers: Receivers(noticed: take noticed, stopping: take stopping, ending: take ending), take working, take stop, mut owed, exec, alloc)
+    \\    let ran = attempt await run_watched(isolation, id, link, keyed, runner, halted, receivers: Receivers(noticed: take noticed, stopping: take stopping, ending: take ending), take working, take stop, mut owed, exec)
     \\    for far in remote {
     \\        discard attempt await far_closed(far, alloc)
     \\    }
@@ -22670,21 +22701,23 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// space moved bytes through, whose indices in `link` `keyed` gives, are heard from, and the work
     \\/// of `working`, each message its space sends through its runner capability among it, is served
     \\/// in a domain of its own as `worked` serves it, acting through `runner`; once `halted` holds true,
-    \\/// or this call is cancelled, the space abandons it, and once a trap ends that domain, the space
-    \\/// abandons it too and it ends `Trapped` with that trap; once it has ended, `stop` tells so and
-    \\/// `owed` holds the frames the space tells it owes it. Its tasks, and the domain's, run on `exec`.
-    \\fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize], runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take receivers: Receivers, take working: Working, take stop: task::Sender[u8], mut owed: u64, exec: task::Executor, alloc: mem::Alloc) -> Joined fails task::Cancelled uses wait {
+    \\/// or this call is cancelled, the space abandons it, and once a trap ends that domain before, the
+    \\/// space abandons it too and it ends `Trapped` with that trap; once it has ended, `stop` tells so and
+    \\/// `owed` holds the frames the space tells it owes it. Its tasks, and the domain's, run on `exec`,
+    \\/// its own and the domain's first drawing their stacks through the allocator of the isolation.
+    \\fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize], runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take receivers: Receivers, take working: Working, take stop: task::Sender[u8], mut owed: u64, exec: task::Executor) -> Joined fails task::Cancelled uses wait {
+    \\    let alloc = isolation.alloc
     \\    var outcome: Result[Ended, sys::load::LoadError] = Err(sys::load::LoadError.Unplaceable)
     \\    var cancelled: Option[task::Cancelled] = None
     \\    var receiving = Some(take receivers)
     \\    var worker = Some(take working)
     \\    let task::Channel(sender: trapping, receiver: trapped) = task::Channel[sys::Trap].bounded(1, alloc)
     \\    var reporting = Some(take trapping)
-    \\    try await task::scope(exec, body: fn[mut outcome, mut cancelled, mut receiving, mut worker, mut reporting, mut owed](s: task::Scope) fails task::Cancelled uses wait {
+    \\    try await task::scope_on(exec, alloc, body: fn[mut outcome, mut cancelled, mut receiving, mut worker, mut reporting, mut owed](s: task::Scope) fails task::Cancelled uses wait {
     \\        let Some(Receivers(noticed: heard, stopping: watched, ending: told)) = mut receiving.extract() else {
     \\            return
     \\        }
-    \\        let Some(Working(work: task::Channel(sender: posting, receiver: works), down: down)) = mut worker.extract() else {
+    \\        let Some(Working(work: task::Channel(sender: posting, receiver: works), down: down, relays: relays, alloc: drawn)) = mut worker.extract() else {
     \\            return
     \\        }
     \\        let Some(reporter) = mut reporting.extract() else {
@@ -22697,16 +22730,14 @@ const TEXT_NANOS_ISOLATED: Str =
     \\            }
     \\        })
     \\        let door = isolation.door.share()
-    \\        discard s.spawn(fn[take works, take down, take door, take reporter]() fails task::Cancelled uses wait {
-    \\            let ran = attempt await sys::Domain.run(fn[take works, take down, take door]() fails task::Cancelled uses wait {
-    \\                try await worked(take works, down, door: door.contents(), job: id, runner, exec, alloc)
+    \\        discard s.spawn(fn[take works, take down, take relays, take door, take reporter]() fails task::Cancelled uses wait {
+    \\            let ran = attempt await sys::Domain.run(fn[take works, take down, take relays, take door]() fails task::Cancelled uses wait {
+    \\                try await worked(take works, down, take relays, door: door.contents(), job: id, runner, exec, alloc: drawn)
     \\            }, exec, alloc)
     \\            let Ok(Err(trap)) = ran else {
     \\                return
     \\            }
-    \\            discard reporter.offer(take trap)
-    \\            halted.contents().store(true)
-    \\            isolation.wake(WOKE_ORDERS)
+    \\            isolation.trapped(halted.contents(), take trap, reporter)
     \\        })
     \\        discard s.spawn(fn[take heard, take posting]() fails task::Cancelled uses wait {
     \\            var hearing = heard
@@ -22755,6 +22786,16 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    return Joined(outcome: trapped_over(take outcome, take trap), cancelled: take cancelled)
     \\} run_watched
     \\
+    \\/// Has the space abandon the job or instance `halted` halts, the domain of whose work `trap` ended,
+    \\/// giving `reporter` the trap unless it was to be abandoned already.
+    \\fn Isolation.trapped(self, halted: core::atomic::AtomicBool, take trap: sys::Trap, reporter: task::Sender[sys::Trap]) {
+    \\    if halted.swap(true) {
+    \\        return
+    \\    }
+    \\    discard reporter.offer(take trap)
+    \\    self.wake(WOKE_ORDERS)
+    \\} Isolation.trapped
+    \\
     \\/// How a job or instance ended, the trap that ended the domain of the kernel's work for it having
     \\/// its space abandon it: `Trapped` with that trap when it ended abandoned, as `outcome` says
     \\/// otherwise.
@@ -22794,21 +22835,34 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    stop: task::Receiver[u8]
     \\} Watch
     \\
-    \\/// The work the kernel does for a job or instance, and the sender of the frames it sends down the
-    \\/// first channel of an instance's link.
+    \\/// The work the kernel does for a job or instance, the sender of the frames it sends down the first
+    \\/// channel of an instance's link, what it relays between that channel and an instance's holder, none
+    \\/// for a job, and the allocator all of that draws through.
     \\struct Working {
     \\    work: task::Channel[Work]
     \\    down: task::Sender[mem::Bytes]
+    \\    relays: Option[Relays]
+    \\    alloc: mem::Alloc
     \\} Working
     \\
     \\/// Serves the works `works` carries for the job or instance numbered `job`, each that waits on a
     \\/// task of its own, calling through `runner` each port its space calls, sending `down` the frame of
     \\/// each reply and of each end of a wait, its space's table and its isolation's asks those of
-    \\/// `door`.
-    \\fn worked(take works: task::Receiver[Work], down: task::Sender[mem::Bytes], door: Door, job: u64, runner: sys::Runner, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\/// `door`, and relays for an instance what `relays` carries.
+    \\fn worked(take works: task::Receiver[Work], down: task::Sender[mem::Bytes], take relays: Option[Relays], door: Door, job: u64, runner: sys::Runner, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var receiver = works
+    \\    var relaying = relays
     \\    let flows = task::Cown.of(Flows.empty(alloc), alloc)
-    \\    try await task::scope(exec, body: fn[mut receiver](s: task::Scope) fails task::Cancelled uses wait {
+    \\    try await task::scope(exec, body: fn[mut receiver, mut relaying](s: task::Scope) fails task::Cancelled uses wait {
+    \\        match mut relaying.extract() {
+    \\            Some(given) => {
+    \\                let out = down.split()
+    \\                discard s.spawn(fn[take given, take out]() fails task::Cancelled uses wait {
+    \\                    try await relays_run(take given, down: out, door, job, exec, alloc)
+    \\                })
+    \\            }
+    \\            None => {}
+    \\        }
     \\        loop {
     \\            let Some(work) = try await mut receiver.receive() else {
     \\                return
@@ -23065,6 +23119,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\
     \\/// Takes turns of the task running the space of `isolation` as `turned` does: while the space's
     \\/// runtime runs the tasks of a job or instance, on a task of the executor its holder gave with it,
+    \\/// whose stack is drawn through the allocator of the isolation,
     \\/// taking turns there until the runtime switches to another's task or to one of its own, waits or
     \\/// ends it; otherwise, or once that executor is stale, one turn on the calling task.
     \\fn charged(cpu: hw::Ring0, tenant: u64, clock: sys::Clock, services: Services, isolation: Isolation, mut placing: mem::List[Placed], mut frames: mem::List[hw::PhysFrame[4_096]], mut extended: Option[hw::ExtendedState]) -> Turned fails task::Cancelled uses wait {
@@ -23072,7 +23127,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        return try await turned(cpu, tenant, clock, services, isolation, mut placing, mut frames, mut extended)
     \\    }
     \\    var taken: Option[Turned] = None
-    \\    discard attempt await task::scope(charge.exec, body: fn[mut placing, mut frames, mut extended, mut taken](s: task::Scope) fails task::Cancelled uses wait {
+    \\    discard attempt await task::scope_on(charge.exec, alloc: isolation.alloc, body: fn[mut placing, mut frames, mut extended, mut taken](s: task::Scope) fails task::Cancelled uses wait {
     \\        let turning = s.spawn(fn[mut placing, mut frames, mut extended]() -> Turned fails task::Cancelled uses wait {
     \\            loop {
     \\                let turn = try await turned(cpu, tenant, clock, services, isolation, mut placing, mut frames, mut extended)
@@ -26229,6 +26284,9 @@ const TEXT_NANOS_LINK: Str =
     \\
     \\const RING_BYTES: u64 = 4_096 - RING_DATA
     \\
+    \\/// The most bytes a channel's ring holds, as a length.
+    \\const PIECE_BYTES: usize = 4_032
+    \\
     \\/// The offset in the doorbell frame of the word the kernel sets bits of.
     \\const BELL_WORD: u64 = 0
     \\
@@ -26356,6 +26414,42 @@ const TEXT_NANOS_LINK: Str =
     \\} Link.send
     \\
     \\pub fn Link.receive(self, channel: usize, alloc: mem::Alloc) -> Untrusted[mem::Bytes] fails LinkError uses wait {
+    \\    let count = try await self.arrived(channel)
+    \\    var bytes = mem::Bytes.zeroed(count, alloc)
+    \\    self.taken_into(channel, into: mut bytes.view_mut())
+    \\    return Untrusted.of(take bytes)
+    \\} Link.receive
+    \\
+    \\/// Bytes a space sent over a channel of a link, the first `len` of `bytes`.
+    \\struct Piece {
+    \\    bytes: Array[u8, PIECE_BYTES]
+    \\    len: usize
+    \\} Piece
+    \\
+    \\/// Waits until the space has sent bytes over a channel, and gives them.
+    \\fn Link.piece(self, channel: usize) -> Untrusted[Piece] fails LinkError uses wait {
+    \\    let count = try await self.arrived(channel)
+    \\    var piece = Piece(bytes: Array[u8, PIECE_BYTES].filled(0), len: count)
+    \\    let Some(room) = mut piece.bytes.view_mut().prefix_mut(count) else {
+    \\        return Untrusted.of(take piece)
+    \\    }
+    \\    var into = room
+    \\    self.taken_into(channel, into: mut into)
+    \\    return Untrusted.of(take piece)
+    \\} Link.piece
+    \\
+    \\/// Adds the bytes of a piece to `to`, which the kernel gives on as they are.
+    \\validator fn piece_added(raw: Untrusted[Piece], mut to: mem::Bytes) {
+    \\    let piece = raw.inspect()
+    \\    let Some(sent) = piece.bytes.view().prefix(piece.len) else {
+    \\        return
+    \\    }
+    \\    mut to.append(sent)
+    \\} piece_added
+    \\
+    \\/// Waits until the space has sent bytes over a channel that the kernel has not read, and gives how
+    \\/// many, at most `PIECE_BYTES`.
+    \\fn Link.arrived(self, channel: usize) -> usize fails LinkError uses wait {
     \\    let Some(held) = self.channels.get(channel) else {
     \\        fail LinkError.NoChannel
     \\    }
@@ -26363,23 +26457,30 @@ const TEXT_NANOS_LINK: Str =
     \\        let taken = held.taken.load()
     \\        let written = word_of(held.outbound.load(hw::Offset[u64](bytes: RING_WRITTEN)))
     \\        if written > taken and written - taken <= RING_BYTES {
-    \\            let count = written - taken
-    \\            var bytes = mem::Bytes.zeroed(usize.widen(count), alloc)
-    \\            let into = hw::Ptr.of_view_mut(mut bytes.view_mut())
-    \\            let ring = held.outbound.base() + RING_DATA
-    \\            each_piece(at: taken, count, body: fn(offset: u64, from: u64, len: u64) {
-    \\                trusted "the outbound frame is the link's, and `into` holds `count` bytes" {
-    \\                    hw::Ptr[u8].of_addr(usize.widen(ring + offset)).copy(into.offset(isize.fit(from)), count: usize.widen(len))
-    \\                }
-    \\            })
-    \\            held.outbound.store(hw::Offset[u64](bytes: RING_READ), value: written)
-    \\            held.taken.store(written)
-    \\            self.ring(channel_bit(channel))
-    \\            return Untrusted.of(take bytes)
+    \\            return usize.widen(written - taken)
     \\        }
     \\        discard try await held.heard.wait()
     \\    }
-    \\} Link.receive
+    \\} Link.arrived
+    \\
+    \\/// Reads into `into` as many bytes the space sent over a channel as it holds, which have arrived.
+    \\fn Link.taken_into(self, channel: usize, mut into: SliceMut[u8]) {
+    \\    let Some(held) = self.channels.get(channel) else {
+    \\        return
+    \\    }
+    \\    let taken = held.taken.load()
+    \\    let count = u64.widen(into.len())
+    \\    let ring = held.outbound.base() + RING_DATA
+    \\    let target = hw::Ptr.of_view_mut(mut into)
+    \\    each_piece(at: taken, count, body: fn(offset: u64, from: u64, len: u64) {
+    \\        trusted "the outbound frame is the link's, and `into` holds `count` bytes" {
+    \\            hw::Ptr[u8].of_addr(usize.widen(ring + offset)).copy(target.offset(isize.fit(from)), count: usize.widen(len))
+    \\        }
+    \\    })
+    \\    held.outbound.store(hw::Offset[u64](bytes: RING_READ), value: taken + count)
+    \\    held.taken.store(taken + count)
+    \\    self.ring(channel_bit(channel))
+    \\} Link.taken_into
     \\
     \\pub fn Link.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]]) {
     \\    let Link(bell: bell, channels: channels, rung: _, alloc: _) = self
@@ -26985,16 +27086,27 @@ const TEXT_NANOS_NANOS: Str =
     \\        fail sys::CallError.Closed(task::SendError.Closed)
     \\    }
     \\    let Awaited(id: id, answers: receiver) = awaited
-    \\    try await self.calls.send(Called(id: id, terms: terms, header: sys::current_header(), encoding: take encoding, alloc: alloc))
+    \\    try await self.calls.send(Called(id: id, terms: terms, header: sys::current_header(), encoding: take encoding))
     \\    var answers = receiver
     \\    let Some(Answer.Served(served)) = try await mut answers.receive() else {
     \\        fail sys::CallError.Closed(task::SendError.Closed)
     \\    }
     \\    match served {
-    \\        Ok(reply) => return reply
+    \\        Ok(Some(reply)) => return Some(recopied(reply, alloc))
+    \\        Ok(None) => return None
     \\        Err(failure) => fail failure
     \\    }
     \\} Inbox.carry
+    \\
+    \\/// A copy of an encoded call or reply drawn through `alloc`.
+    \\fn recopied(encoding: sys::Encoded, alloc: mem::Alloc) -> sys::Encoded {
+    \\    var copy = sys::Encoded.empty(alloc)
+    \\    mut copy.bytes.append(encoding.bytes.view())
+    \\    for handle in encoding.handles {
+    \\        mut copy.handles.push(handle)
+    \\    }
+    \\    return copy
+    \\} recopied
     \\
     \\/// The encoded calls and messages an instance's inboxes may hold before its task takes them.
     \\const QUEUED_CALLS: usize = 16
@@ -27098,14 +27210,12 @@ const TEXT_NANOS_NANOS: Str =
     \\} Terms
     \\
     \\/// An encoded call an inbox carries: the number of its wait, the terms it is served on, none for the
-    \\/// encoding of a message posted, the header it is served or posted under, its encoding and the
-    \\/// allocator its reply is drawn through.
+    \\/// encoding of a message posted, the header it is served or posted under and its encoding.
     \\struct Called {
     \\    id: u64
     \\    terms: Option[Terms]
     \\    header: Option[sys::Header]
     \\    encoding: sys::Encoded
-    \\    alloc: mem::Alloc
     \\} Called
     \\
     \\/// What an instance's domain sends its kernel: an answer to the wait of a number, or, from the
@@ -27350,14 +27460,14 @@ const TEXT_NANOS_NANOS: Str =
     \\            }
     \\            let replies = answers.split()
     \\            discard s.spawn(fn[take called, take replies]() fails task::Cancelled uses wait {
-    \\                let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
+    \\                let Called(id: id, terms: terms, header: header, encoding: encoding) = called
     \\                let served = attempt await under_header(header, body: fn() -> Option[sys::Encoded] fails sys::CallError[Never] uses wait {
     \\                    let Some(Terms(hash: hash, request: request)) = terms else {
     \\                        try await message_posted(out, encoding, alloc)
     \\                        return None
     \\                    }
-    \\                    let peers = mem::List[sys::ProtocolSchema].empty(drawn)
-    \\                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc: drawn)
+    \\                    let peers = mem::List[sys::ProtocolSchema].empty(alloc)
+    \\                    return try await sys::Wire[P].serve(out, request, hash, peers: peers.view(), raw: Untrusted.of(encoding.bytes.view()), handles: encoding.handles.view(), alloc)
     \\                })
     \\                discard attempt await replies.send(Routed.Answered(Replied(id: id, answer: Answer.Served(take served))))
     \\            })
@@ -27805,6 +27915,54 @@ const TEXT_NANOS_NANOS: Str =
     \\    }
     \\    expect last.total == 5
     \\} instances_answer_calls_and_end_with_their_state
+    \\
+    \\test an_instance_outlives_a_caller_that_cannot_draw_its_reply for Inbox.call {
+    \\    let world = testing::world()
+    \\    var trapped = false
+    \\    var answered = false
+    \\    try await task::scope(world.exec, body: fn[mut trapped, mut answered](s: task::Scope) fails InstanceError uses wait {
+    \\        let budget = world.alloc.split(65_536)
+    \\        defer take budget.close()
+    \\        let drawn = budget.alloc()
+    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: world.clock, placed: None, alloc: world.alloc)
+    \\        let granted = tested(world)
+    \\        discard s.spawn(fn[take granted, take launch, take ending, take last]() fails task::Cancelled uses wait {
+    \\            let given = try await Hosted[Count, CountedEnv, Counted].run(take granted, take launch)
+    \\            discard attempt await ending.send(Routed.Ended)
+    \\            discard attempt await last.send(take given)
+    \\        })
+    \\        var instance = opening
+    \\        defer take instance.abandon()
+    \\        var request = sys::Encoded.empty(world.alloc)
+    \\        discard sys::Wire[Counted].add(mut request, amount: 5)
+    \\        let caller = instance.inbox()
+    \\        let calling = s.spawn(fn[take caller, take request]() -> bool fails task::Cancelled uses wait {
+    \\            let ran = attempt await sys::Domain.run(fn[take caller, take request]() fails task::Cancelled uses wait {
+    \\                discard attempt await caller.call(sys::Wire[Counted].hash(), request: 1, encoding: take request, alloc: drawn)
+    \\            }, exec: world.exec, alloc: world.alloc)
+    \\            return match ran {
+    \\                Ok(Err(_)) => true
+    \\                else => false
+    \\            }
+    \\        })
+    \\        try await instance.incoming()
+    \\        undefer budget
+    \\        take budget.close()
+    \\        discard try await mut instance.step()
+    \\        trapped = try await take calling.join()
+    \\        var another = sys::Encoded.empty(world.alloc)
+    \\        discard sys::Wire[Counted].add(mut another, amount: 5)
+    \\        let asker = instance.inbox()
+    \\        let asking = s.spawn(fn[take asker, take another]() -> bool fails task::Cancelled uses wait {
+    \\            let reply = attempt await asker.call(sys::Wire[Counted].hash(), request: 2, encoding: take another, alloc: world.alloc)
+    \\            return reply.is_ok()
+    \\        })
+    \\        try await instance.incoming()
+    \\        discard try await mut instance.step()
+    \\        answered = try await take asking.join()
+    \\    })
+    \\    expect trapped and answered
+    \\} an_instance_outlives_a_caller_that_cannot_draw_its_reply
     \\
     \\test calls_are_handled_under_the_header_they_are_made_under for Inbox.call {
     \\    let world = testing::world()
@@ -34916,6 +35074,8 @@ const TEXT_TASK_TASK: Str =
     \\
     \\pub fn scope[E](exec: Executor, body: fn(s: Scope) fails E uses wait) fails E uses wait
     \\
+    \\pub fn scope_on[E](exec: Executor, alloc: mem::Alloc, body: fn(s: Scope) fails E uses wait) fails E uses wait
+    \\
     \\pub fn Scope.cancel(self)
     \\
     \\pub fn Scope.is_cancelled(self) -> bool
@@ -35240,6 +35400,30 @@ const TEXT_TASK_TASK: Str =
     \\    let peak = budget.peak()
     \\    expect peak > 0
     \\} split_on_account_draws_stacks_through_its_allocator
+    \\
+    \\test scope_on_draws_stacks_through_the_allocator_it_is_given for scope_on {
+    \\    let world = testing::world()
+    \\    let budget = world.alloc.split(1_048_576)
+    \\    let closed = budget.alloc()
+    \\    take budget.close()
+    \\    let account = world.exec.split_on(Share(weight: 1, class: 0, reserve_ppm: 0), alloc: closed)
+    \\    defer take account.close()
+    \\    var product: u32 = 0
+    \\    let outcome = attempt await scope_on(account.executor(), alloc: world.alloc, body: fn[mut product](s: Scope) fails SendError uses wait {
+    \\        let job = s.spawn(fn() -> u32 {
+    \\            return 6 * 7
+    \\        })
+    \\        product = try await take job.join()
+    \\        discard s.spawn(fn() fails SendError {
+    \\            fail SendError.Closed
+    \\        })
+    \\    })
+    \\    let closed_by_child = match outcome {
+    \\        Err(SendError.Closed) => true
+    \\        else => false
+    \\    }
+    \\    expect product == 42 and closed_by_child
+    \\} scope_on_draws_stacks_through_the_allocator_it_is_given
     \\
     \\test serial_account_runs_every_task for Executor.serial {
     \\    let world = testing::world()

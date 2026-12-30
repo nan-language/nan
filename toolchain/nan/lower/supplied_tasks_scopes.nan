@@ -6,7 +6,7 @@ const SCOPES_SCOPE_FAILED: u64 = 48
 
 const SCOPES_SCOPE_ORIGIN: u64 = 56
 
-/// The cell its executor draws through, and that executor's handle.
+/// The cell its children's stacks and records are drawn through, and its executor's handle.
 const SCOPES_SCOPE_EXECUTOR: u64 = 64
 
 const SCOPES_SCOPE_HANDLE: u64 = 72
@@ -45,7 +45,11 @@ struct CaptureSite derives Copy {
 
 fn scopes_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     match supply.path.as_str() {
-        "task::scope" => scope_call(mut lo, mut fx, supply)
+        "task::scope" => scope_call(mut lo, mut fx, supply, drawn: None)
+        "task::scope_on" => {
+            let cell = mut fx.load(PTR, addr: supply.param(1).address_value(), offset: 0)
+            scope_call(mut lo, mut fx, supply, drawn: Some(cell))
+        }
         "task::race" => race_call(mut lo, mut fx, supply)
         "task::Scope.cancel" => {
             let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
@@ -244,7 +248,7 @@ fn scope_failure(body: Body, lo: Lowering, unit: nir::NirUnit, closure: u32) -> 
     return None
 } scope_failure
 
-/// Whether a call is of `task::scope` with a body argument that one of `holders` names.
+/// Whether a call is of `task::scope` or `scope_on` with a body argument that one of `holders` names.
 fn is_scope_body_call(lo: Lowering, call: nir::Call, holders: Slice[nir::Value]) -> bool {
     let nir::Callee.Fn(fn_ref) = call.callee else {
         return false
@@ -252,10 +256,11 @@ fn is_scope_body_call(lo: Lowering, call: nir::Call, holders: Slice[nir::Value])
     let nir::Callable.Item(item: item, role: _, index: _) = fn_ref.callable else {
         return false
     }
-    if lo.ck.db().canonical(item).as_str() != "task::scope" {
+    let path = lo.ck.db().canonical(item)
+    if path.as_str() != "task::scope" and path.as_str() != "task::scope_on" {
         return false
     }
-    let Some(argument) = call.args.get(1) else {
+    let Some(argument) = call.args.get(call.args.len().saturating_sub(1)) else {
         return false
     }
     return match first argument {
@@ -275,7 +280,7 @@ fn holds_value(holders: Slice[nir::Value], value: nir::Value) -> bool {
     return false
 } holds_value
 
-/// The failure type a `task::scope` call states, in the body's instantiation.
+/// The failure type a `task::scope` or `scope_on` call states, in the body's instantiation.
 fn scope_body_failure(body: Body, lo: Lowering, call: nir::Call) -> Option[ty::Ty] {
     let nir::Callee.Fn(fn_ref) = call.callee else {
         return None
@@ -290,10 +295,13 @@ fn scope_body_failure(body: Body, lo: Lowering, call: nir::Call) -> Option[ty::T
     return Some(body.subst.ty(lo.ck.types(), ty: stated))
 } scope_body_failure
 
-/// `task::scope(exec, body: b)`.
-fn scope_call(mut lo: Lowering, mut fx: Fx, supply: Supply) {
+/// `task::scope(exec, body: b)`, and `task::scope_on(exec, alloc, body: b)` with `drawn` the cell of
+/// `alloc`, through which its children's stacks and records are drawn rather than through the
+/// executor's.
+fn scope_call(mut lo: Lowering, mut fx: Fx, supply: Supply, drawn: Option[clif::Value]) {
     let failure_ty = supply.type_arg(lo, index: 0)
-    let body_ty = fn_param(lo, supply, index: 1)
+    let body_at = supply.params.len() - 1
+    let body_ty = fn_param(lo, supply, index: body_at)
     let executor = tasks_executor(mut lo, mut fx, address: supply.param(0).address_value())
     let stale = mut fx.b.bxor_imm_s(executor.live, y: 1)
     mut fx.if_true(stale, then: fn[mut lo](mut fx1: Fx) {
@@ -309,7 +317,7 @@ fn scope_call(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let record_values = mut lo.call_routine(mut fx, routine: Routine.RegionOpen, args: Array[clif::Value, 1].filled(size).view())
     expect record_values.len() == 1
     let record = record_values[0]
-    mut fx.store(executor.words[0], addr: record, offset: SCOPES_SCOPE_EXECUTOR)
+    mut fx.store(drawn.value_or(executor.words[0]), addr: record, offset: SCOPES_SCOPE_EXECUTOR)
     let handle = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
     mut fx.store(handle, addr: record, offset: SCOPES_SCOPE_HANDLE)
     let one = mut fx.ptr(1)
@@ -319,7 +327,7 @@ fn scope_call(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     mut fx.store(record, addr: current, offset: TASKS_TASK_REGION)
     let value = mut fx.slot(8, align: 8)
     mut fx.store(record, addr: value, offset: 0)
-    let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(1).address_value(), args: Array[Held, 1].filled(Held.Address(value)).view())
+    let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(body_at).address_value(), args: Array[Held, 1].filled(Held.Address(value)).view())
     mut fx.store(enclosing, addr: current, offset: TASKS_TASK_REGION)
     match called.failed {
         Some(failed) => {

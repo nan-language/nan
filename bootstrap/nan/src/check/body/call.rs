@@ -1958,7 +1958,7 @@ impl Body<'_, '_> {
     }
 
     /// The role of a closure written as the argument for a parameter of a call: the body of a
-    /// `task::scope` call, or the task closure of a lexical spawn.
+    /// `task::scope` or `scope_on` call, or the task closure of a lexical spawn.
     fn written_as(&self, callable: &Callable, receiver: &[TArg], param: &str) -> Written {
         let Callee::Function { item, .. } = &callable.callee else {
             return Written::Other;
@@ -1967,7 +1967,7 @@ impl Body<'_, '_> {
             return Written::Other;
         }
         match self.ck.db.canonical(*item).as_str() {
-            "task::scope" if param == "body" => Written::ScopeBody,
+            "task::scope" | "task::scope_on" if param == "body" => Written::ScopeBody,
             "task::Scope.spawn" | "task::Scope.spawn_sized" => receiver
                 .first()
                 .and_then(|receiver| self.lexical_scope(&receiver.expr))
@@ -1998,7 +1998,7 @@ impl Body<'_, '_> {
     }
 
     /// The failure type of a spawned child: at a lexical spawn it converts to the failure type of
-    /// its scope's `task::scope` call, checked once that call is typed; elsewhere it is
+    /// the call opening its scope, checked once that call is typed; elsewhere it is
     /// `task::Cancelled`.
     fn check_spawn(&mut self, token: Tok, callable: &Callable, args: &[TArg]) {
         let Callee::Function { item, .. } = &callable.callee else {
@@ -2036,16 +2036,21 @@ impl Body<'_, '_> {
         }
     }
 
-    /// At a `task::scope` call whose body is a closure, the lexical spawns on that closure: each
-    /// child failure type converts to the call's failure type.
+    /// At a `task::scope` or `scope_on` call whose body is a closure, the lexical spawns on that
+    /// closure: each child failure type converts to the call's failure type.
     fn check_lexical_spawns(&mut self, callable: &Callable, args: &[TArg]) {
         let Callee::Function { item, .. } = &callable.callee else {
             return;
         };
-        if !self.ck.db.is_std(*item) || self.ck.db.canonical(*item) != "task::scope" {
+        if !self.ck.db.is_std(*item)
+            || !matches!(
+                self.ck.db.canonical(*item).as_str(),
+                "task::scope" | "task::scope_on"
+            )
+        {
             return;
         }
-        let Some(TKind::Closure(body)) = args.get(1).map(|arg| &arg.expr.kind) else {
+        let Some(TKind::Closure(body)) = args.last().map(|arg| &arg.expr.kind) else {
             return;
         };
         let Some(Arg::Ty(scope_failure)) = callable

@@ -530,9 +530,9 @@ pub fn run_isolated(space: Isolation, job: sys::load::Isolated, link: Link, serv
     if job.job().is_none() {
         fail IsolatedError.NoJob
     }
-    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
-    let working = Working(work: task::Channel[Work].bounded(QUEUED_CALLS, alloc), down: task::Channel[mem::Bytes].bounded(1, alloc).sender)
-    let Joined(outcome: outcome, cancelled: cancelled) = try await joined(space, id: space.number(), job, component: None, link, services, caps, take input, runner: sys::Runner.denied(), halted, take working, mut frames, exec, alloc)
+    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc: space.alloc)
+    let working = Working(work: task::Channel[Work].bounded(QUEUED_CALLS, alloc: space.alloc), down: task::Channel[mem::Bytes].bounded(1, alloc: space.alloc).sender, relays: None, alloc: alloc)
+    let Joined(outcome: outcome, cancelled: cancelled) = try await joined(space, id: space.number(), job, component: None, link, services, caps, take input, runner: sys::Runner.denied(), halted, take working, mut frames, exec)
     match cancelled {
         Some(cancellation) => fail IsolatedError.Cancelled(take cancellation)
         None => {}
@@ -687,8 +687,10 @@ struct Joined {
 /// owes it, all it lent the isolation once it was placed when the space tells none. While it runs,
 /// it is watched as `run_watched` watches it on `exec`, which serves the work of `working`, and
 /// tasks of `exec` run the space's thread while it runs the job's or instance's tasks; once
-/// `halted` holds true, or this call is cancelled, the space abandons it.
-fn joined(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: Option[text::String], link: Link, services: Services, caps: Caps, take input: mem::Bytes, runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take working: Working, mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Joined fails task::Cancelled uses wait {
+/// `halted` holds true, or this call is cancelled, the space abandons it. It draws through the
+/// allocator of the isolation.
+fn joined(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: Option[text::String], link: Link, services: Services, caps: Caps, take input: mem::Bytes, runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take working: Working, mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor) -> Joined fails task::Cancelled uses wait {
+    let alloc = isolation.alloc
     if id == 0 {
         return Joined(outcome: Err(sys::load::LoadError.Unplaceable), cancelled: None)
     }
@@ -739,7 +741,7 @@ fn joined(isolation: Isolation, id: u64, job: sys::load::Isolated, take componen
         }
         discard attempt await isolation.door.contents().asked(Ask.Open(Opening(id: id, ends: take ends)))
     }
-    let ran = attempt await run_watched(isolation, id, link, keyed, runner, halted, receivers: Receivers(noticed: take noticed, stopping: take stopping, ending: take ending), take working, take stop, mut owed, exec, alloc)
+    let ran = attempt await run_watched(isolation, id, link, keyed, runner, halted, receivers: Receivers(noticed: take noticed, stopping: take stopping, ending: take ending), take working, take stop, mut owed, exec)
     for far in remote {
         discard attempt await far_closed(far, alloc)
     }
@@ -810,21 +812,23 @@ fn Isolation.repaid(self, count: u64, mut frames: mem::List[hw::PhysFrame[4_096]
 /// space moved bytes through, whose indices in `link` `keyed` gives, are heard from, and the work
 /// of `working`, each message its space sends through its runner capability among it, is served
 /// in a domain of its own as `worked` serves it, acting through `runner`; once `halted` holds true,
-/// or this call is cancelled, the space abandons it, and once a trap ends that domain, the space
-/// abandons it too and it ends `Trapped` with that trap; once it has ended, `stop` tells so and
-/// `owed` holds the frames the space tells it owes it. Its tasks, and the domain's, run on `exec`.
-fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize], runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take receivers: Receivers, take working: Working, take stop: task::Sender[u8], mut owed: u64, exec: task::Executor, alloc: mem::Alloc) -> Joined fails task::Cancelled uses wait {
+/// or this call is cancelled, the space abandons it, and once a trap ends that domain before, the
+/// space abandons it too and it ends `Trapped` with that trap; once it has ended, `stop` tells so and
+/// `owed` holds the frames the space tells it owes it. Its tasks, and the domain's, run on `exec`,
+/// its own and the domain's first drawing their stacks through the allocator of the isolation.
+fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize], runner: sys::Runner, halted: mem::Shared[core::atomic::AtomicBool], take receivers: Receivers, take working: Working, take stop: task::Sender[u8], mut owed: u64, exec: task::Executor) -> Joined fails task::Cancelled uses wait {
+    let alloc = isolation.alloc
     var outcome: Result[Ended, sys::load::LoadError] = Err(sys::load::LoadError.Unplaceable)
     var cancelled: Option[task::Cancelled] = None
     var receiving = Some(take receivers)
     var worker = Some(take working)
     let task::Channel(sender: trapping, receiver: trapped) = task::Channel[sys::Trap].bounded(1, alloc)
     var reporting = Some(take trapping)
-    try await task::scope(exec, body: fn[mut outcome, mut cancelled, mut receiving, mut worker, mut reporting, mut owed](s: task::Scope) fails task::Cancelled uses wait {
+    try await task::scope_on(exec, alloc, body: fn[mut outcome, mut cancelled, mut receiving, mut worker, mut reporting, mut owed](s: task::Scope) fails task::Cancelled uses wait {
         let Some(Receivers(noticed: heard, stopping: watched, ending: told)) = mut receiving.extract() else {
             return
         }
-        let Some(Working(work: task::Channel(sender: posting, receiver: works), down: down)) = mut worker.extract() else {
+        let Some(Working(work: task::Channel(sender: posting, receiver: works), down: down, relays: relays, alloc: drawn)) = mut worker.extract() else {
             return
         }
         let Some(reporter) = mut reporting.extract() else {
@@ -837,16 +841,14 @@ fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize
             }
         })
         let door = isolation.door.share()
-        discard s.spawn(fn[take works, take down, take door, take reporter]() fails task::Cancelled uses wait {
-            let ran = attempt await sys::Domain.run(fn[take works, take down, take door]() fails task::Cancelled uses wait {
-                try await worked(take works, down, door: door.contents(), job: id, runner, exec, alloc)
+        discard s.spawn(fn[take works, take down, take relays, take door, take reporter]() fails task::Cancelled uses wait {
+            let ran = attempt await sys::Domain.run(fn[take works, take down, take relays, take door]() fails task::Cancelled uses wait {
+                try await worked(take works, down, take relays, door: door.contents(), job: id, runner, exec, alloc: drawn)
             }, exec, alloc)
             let Ok(Err(trap)) = ran else {
                 return
             }
-            discard reporter.offer(take trap)
-            halted.contents().store(true)
-            isolation.wake(WOKE_ORDERS)
+            isolation.trapped(halted.contents(), take trap, reporter)
         })
         discard s.spawn(fn[take heard, take posting]() fails task::Cancelled uses wait {
             var hearing = heard
@@ -895,6 +897,16 @@ fn run_watched(isolation: Isolation, id: u64, link: Link, keyed: mem::List[usize
     return Joined(outcome: trapped_over(take outcome, take trap), cancelled: take cancelled)
 } run_watched
 
+/// Has the space abandon the job or instance `halted` halts, the domain of whose work `trap` ended,
+/// giving `reporter` the trap unless it was to be abandoned already.
+fn Isolation.trapped(self, halted: core::atomic::AtomicBool, take trap: sys::Trap, reporter: task::Sender[sys::Trap]) {
+    if halted.swap(true) {
+        return
+    }
+    discard reporter.offer(take trap)
+    self.wake(WOKE_ORDERS)
+} Isolation.trapped
+
 /// How a job or instance ended, the trap that ended the domain of the kernel's work for it having
 /// its space abandon it: `Trapped` with that trap when it ended abandoned, as `outcome` says
 /// otherwise.
@@ -934,21 +946,34 @@ struct Watch {
     stop: task::Receiver[u8]
 } Watch
 
-/// The work the kernel does for a job or instance, and the sender of the frames it sends down the
-/// first channel of an instance's link.
+/// The work the kernel does for a job or instance, the sender of the frames it sends down the first
+/// channel of an instance's link, what it relays between that channel and an instance's holder, none
+/// for a job, and the allocator all of that draws through.
 struct Working {
     work: task::Channel[Work]
     down: task::Sender[mem::Bytes]
+    relays: Option[Relays]
+    alloc: mem::Alloc
 } Working
 
 /// Serves the works `works` carries for the job or instance numbered `job`, each that waits on a
 /// task of its own, calling through `runner` each port its space calls, sending `down` the frame of
 /// each reply and of each end of a wait, its space's table and its isolation's asks those of
-/// `door`.
-fn worked(take works: task::Receiver[Work], down: task::Sender[mem::Bytes], door: Door, job: u64, runner: sys::Runner, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+/// `door`, and relays for an instance what `relays` carries.
+fn worked(take works: task::Receiver[Work], down: task::Sender[mem::Bytes], take relays: Option[Relays], door: Door, job: u64, runner: sys::Runner, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = works
+    var relaying = relays
     let flows = task::Cown.of(Flows.empty(alloc), alloc)
-    try await task::scope(exec, body: fn[mut receiver](s: task::Scope) fails task::Cancelled uses wait {
+    try await task::scope(exec, body: fn[mut receiver, mut relaying](s: task::Scope) fails task::Cancelled uses wait {
+        match mut relaying.extract() {
+            Some(given) => {
+                let out = down.split()
+                discard s.spawn(fn[take given, take out]() fails task::Cancelled uses wait {
+                    try await relays_run(take given, down: out, door, job, exec, alloc)
+                })
+            }
+            None => {}
+        }
         loop {
             let Some(work) = try await mut receiver.receive() else {
                 return
@@ -1205,6 +1230,7 @@ struct Charge derives Copy {
 
 /// Takes turns of the task running the space of `isolation` as `turned` does: while the space's
 /// runtime runs the tasks of a job or instance, on a task of the executor its holder gave with it,
+/// whose stack is drawn through the allocator of the isolation,
 /// taking turns there until the runtime switches to another's task or to one of its own, waits or
 /// ends it; otherwise, or once that executor is stale, one turn on the calling task.
 fn charged(cpu: hw::Ring0, tenant: u64, clock: sys::Clock, services: Services, isolation: Isolation, mut placing: mem::List[Placed], mut frames: mem::List[hw::PhysFrame[4_096]], mut extended: Option[hw::ExtendedState]) -> Turned fails task::Cancelled uses wait {
@@ -1212,7 +1238,7 @@ fn charged(cpu: hw::Ring0, tenant: u64, clock: sys::Clock, services: Services, i
         return try await turned(cpu, tenant, clock, services, isolation, mut placing, mut frames, mut extended)
     }
     var taken: Option[Turned] = None
-    discard attempt await task::scope(charge.exec, body: fn[mut placing, mut frames, mut extended, mut taken](s: task::Scope) fails task::Cancelled uses wait {
+    discard attempt await task::scope_on(charge.exec, alloc: isolation.alloc, body: fn[mut placing, mut frames, mut extended, mut taken](s: task::Scope) fails task::Cancelled uses wait {
         let turning = s.spawn(fn[mut placing, mut frames, mut extended]() -> Turned fails task::Cancelled uses wait {
             loop {
                 let turn = try await turned(cpu, tenant, clock, services, isolation, mut placing, mut frames, mut extended)

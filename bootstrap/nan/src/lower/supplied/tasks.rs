@@ -28,7 +28,7 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
         .rsplit_once('.')
         .map_or(supply.path.as_str(), |(owner, _)| owner);
     match owner {
-        "task::scope" | "task::Scope" | "task::Join" | "task::race" => {
+        "task::scope" | "task::scope_on" | "task::Scope" | "task::Join" | "task::race" => {
             scopes::lower(lo, fx, supply)
         }
         "task::within" | "task::within_ns" | "task::paced" | "task::deadline_ns" => {

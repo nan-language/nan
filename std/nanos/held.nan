@@ -7,12 +7,13 @@ pub fn hold_isolated[T, E](space: Isolation, job: sys::load::Isolated, component
     if job.component(component).is_none() {
         return None
     }
+    let own = space.alloc
     var given = Some(take checkpoint)
-    var named = Some(text::String.of(component, alloc))
-    var lent = Some(frames_taken(mut frames, alloc))
-    let task::Channel(sender: giving_back, receiver: given_back) = task::Channel[mem::List[hw::PhysFrame[4_096]]].bounded(1, alloc)
+    var named = Some(text::String.of(component, alloc: own))
+    var lent = Some(frames_taken(mut frames, alloc: own))
+    let task::Channel(sender: giving_back, receiver: given_back) = task::Channel[mem::List[hw::PhysFrame[4_096]]].bounded(1, alloc: own)
     var result: Option[T] = None
-    let scoped = attempt await task::scope(exec, body: fn[mut given, mut named, mut lent, mut result](s: task::Scope) fails E uses wait {
+    let scoped = attempt await task::scope_on(exec, alloc: own, body: fn[mut given, mut named, mut lent, mut result](s: task::Scope) fails E uses wait {
         let Some(from) = mut given.extract() else {
             return
         }
@@ -23,14 +24,14 @@ pub fn hold_isolated[T, E](space: Isolation, job: sys::load::Isolated, component
             return
         }
         let id = space.number()
-        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: space.clock, placed: Some(Placement(door: space.way, id: id)), alloc)
+        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: space.clock, placed: Some(Placement(door: space.way, id: id)), alloc: own)
         let abandoning = instance.abandoner.share()
         let back = giving_back.split()
         discard s.spawn(fn[take from, take name, take launch, take ending, take last, take abandoning, take drawn_from, take back]() fails task::Cancelled uses wait {
             var held = drawn_from
             let ended = match attempt await held_in(space, id, job, component: take name, runner, link, services, caps, checkpoint: take from, take launch, abandoner: take abandoning, frames: mut held, exec, alloc) {
                 Ok(how) => how
-                Err(cancelled) => failed(take cancelled, alloc)
+                Err(cancelled) => failed(take cancelled, alloc: own)
             }
             discard attempt await back.send(take held)
             discard attempt await ending.send(Routed.Ended)
@@ -57,51 +58,68 @@ pub fn hold_isolated[T, E](space: Isolation, job: sys::load::Isolated, component
 /// capabilities of `caps` that cross, acting through `runner`, until it ends, and gives how it ended: failed with the rendering of an
 /// `IsolatedError` when `link` has no channel or the instance cannot be placed. It empties the
 /// first channel of `link` before relaying over it, and lends the isolation the frames of
-/// `frames` while it runs, its relays running on `exec`.
+/// `frames` while it runs. The kernel's tasks for it run on `exec`, what its space and holder send
+/// drawn through `alloc` and the rest through the allocator of the isolation.
 fn held_in(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take checkpoint: Option[Checkpoint], take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Ended fails task::Cancelled uses wait {
+    let own = isolation.alloc
     if link.channels.len() == 0 or link.channels[0].port.is_some() {
-        return failed(IsolatedError.NoChannel, alloc)
+        return failed(IsolatedError.NoChannel, alloc: own)
     }
     link.emptied(0)
-    match try await relayed(isolation, id, job, take component, runner, link, services, caps, input: encoded(checkpoint, alloc), take launch, take abandoner, mut frames, exec, alloc) {
+    match try await relayed(isolation, id, job, take component, runner, link, services, caps, input: encoded(checkpoint, alloc: own), take launch, take abandoner, mut frames, exec, alloc) {
         Ok(how) => return how
-        Err(error) => return failed(IsolatedError.Unplaced(error), alloc)
+        Err(error) => return failed(IsolatedError.Unplaced(error), alloc: own)
     }
 } held_in
 
-/// What the kernel's relays of an instance hold: the receivers of its holder's requests, of its
-/// inboxes' calls and of the frames to send down, the receiver whose sender stays held while the
-/// instance runs, and the abandoner of its domain.
+/// What the kernel relays between an instance's holder and the first channel of its link: the
+/// receivers of the holder's requests, of the calls of its inboxes and of what the space sends up,
+/// and the senders of the instance's answers and of the work its space and holder ask for.
 struct Relays {
     requests: task::Receiver[Asked]
     calls: task::Receiver[Called]
+    heard: task::Receiver[Untrusted[Piece]]
+    answers: task::Sender[Routed]
+    work: task::Sender[Work]
+} Relays
+
+/// What the kernel's tasks carrying the first channel of an instance's link take as they start: the
+/// receiver of the frames to send down it, the sender of what the space sends up it, what the
+/// domain of the kernel's work relays over it with the channel of that work, the receiver whose
+/// sender stays held while the instance runs, and the abandoner of its domain.
+struct Carriers {
     outgoing: task::Receiver[mem::Bytes]
+    hearing: task::Sender[Untrusted[Piece]]
+    relays: Relays
+    work: task::Channel[Work]
     parked: task::Receiver[u8]
     abandoner: mem::Shared[sys::Abandoner]
-} Relays
+} Carriers
 
 /// Has the space of `isolation` run an instance of the component entry `component` of `job`,
 /// numbered `id`, on `input` with a world reaching `services` and the capabilities of `caps` that
-/// cross, sending its holder's requests and its inboxes' calls down the first channel of `link` and
-/// routing the answers the space sends up it, calling through `runner` the ports the instance calls
-/// as work `run_watched` serves, ending each wait of the holder's there too, and gives how it ended
-/// or why it could not be placed once the space's table has taken back every entry added for it,
-/// those its relays add once it has ended included, the instance lending the isolation the frames of
-/// `frames` while it runs, its relays running on `exec`; once `abandoner` abandons, the space
-/// abandons the instance, which ends abandoned.
+/// cross, carrying the first channel of `link` between the space and the domain of the kernel's
+/// work, which relays what `launch` carries over it, calls through `runner` the ports the instance
+/// calls and draws through `alloc`, and gives how it ended or why it could not be placed once the
+/// space's table has taken back every entry added for it, those its relays add once it has ended
+/// included, the instance lending the isolation the frames of `frames` while it runs; once
+/// `abandoner` abandons, the space abandons the instance, which ends abandoned. Its tasks run on
+/// `exec`, drawing their stacks through the allocator of the isolation.
 fn relayed(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take input: mem::Bytes, take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Result[Ended, sys::load::LoadError] fails task::Cancelled uses wait {
-    let table = isolation.door.contents().table
+    let own = isolation.alloc
     let Launch(checkpoint: _, runner: _, pace: _, requests: requests, calls: calls, answers: answers) = launch
-    let task::Channel(sender: down, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc)
-    let task::Channel(sender: parking, receiver: parked) = task::Channel[u8].bounded(1, alloc)
-    let allocs = task::Cown.of(mem::Map[u64, mem::Alloc].empty(alloc), alloc)
-    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc)
-    var relays = Some(Relays(requests: take requests, calls: take calls, outgoing: take outgoing, parked: take parked, abandoner: take abandoner))
+    let task::Channel(sender: down, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc: own)
+    let task::Channel(sender: parking, receiver: parked) = task::Channel[u8].bounded(1, alloc: own)
+    let task::Channel(sender: hearing, receiver: heard) = task::Channel[Untrusted[Piece]].bounded(1, alloc: own)
+    let work = task::Channel[Work].bounded(QUEUED_CALLS, alloc: own)
+    let halted = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc: own)
+    let relays = Relays(requests: take requests, calls: take calls, heard: take heard, answers: take answers, work: work.sender.split())
+    var carriers = Some(Carriers(outgoing: take outgoing, hearing: take hearing, relays: take relays, work: take work, parked: take parked, abandoner: take abandoner))
     var given = Some(take component)
     var feeding = Some(take input)
     var outcome: Result[Ended, sys::load::LoadError] = Err(sys::load::LoadError.Unplaceable)
-    let relaying = attempt await task::scope(exec, body: fn[mut relays, mut given, mut feeding, mut outcome, mut frames](s: task::Scope) fails task::Cancelled uses wait {
-        let Some(Relays(requests: asked, calls: called, outgoing: sending, parked: waiting, abandoner: domain)) = mut relays.extract() else {
+    let relaying = attempt await task::scope_on(exec, alloc: own, body: fn[mut carriers, mut given, mut feeding, mut outcome, mut frames](s: task::Scope) fails task::Cancelled uses wait {
+        let Some(Carriers(outgoing: sending, hearing: listening, relays: relayed_over, work: works, parked: waiting, abandoner: domain)) = mut carriers.extract() else {
             return
         }
         let Some(name) = mut given.extract() else {
@@ -110,50 +128,72 @@ fn relayed(isolation: Isolation, id: u64, job: sys::load::Isolated, take compone
         let Some(fed) = mut feeding.extract() else {
             return
         }
-        let requests_down = down.split()
-        let calls_down = down.split()
-        let replies = answers.split()
-        let answered = answers.split()
-        let routing = allocs.share()
-        let drawing = allocs.share()
         let watching = halted.share()
-        let work = task::Channel[Work].bounded(QUEUED_CALLS, alloc)
-        let waits = work.sender.split()
-        let calls_up = work.sender.split()
         discard s.spawn(fn[take sending]() fails task::Cancelled uses wait {
             try await sent_down(link, outgoing: take sending)
         })
-        discard s.spawn(fn[take asked, take requests_down, take waits]() fails task::Cancelled uses wait {
-            try await asked_down(take asked, out: requests_down, work: waits, alloc)
-        })
-        discard s.spawn(fn[take called, take calls_down, take replies, take drawing]() fails task::Cancelled uses wait {
-            try await called_down(take called, out: calls_down, answers: replies, allocs: drawing, table, job: id, alloc)
-        })
-        discard s.spawn(fn[take answered, take routing, take calls_up]() fails task::Cancelled uses wait {
-            try await answered_up(isolation, link, answers: answered, allocs: routing, table, job: id, work: calls_up, alloc)
+        discard s.spawn(fn[take listening]() fails task::Cancelled uses wait {
+            try await heard_up(link, pieces: listening)
         })
         discard s.spawn(fn[take waiting, take domain, take watching]() fails task::Cancelled uses wait {
             let domain_ran = attempt await domain.contents().run(fn[take waiting]() fails task::Cancelled uses wait {
                 var held = waiting
                 discard try await mut held.receive()
-            }, exec, alloc)
+            }, exec, alloc: own)
             let Ok(Err(_)) = domain_ran else {
                 return
             }
             watching.contents().store(true)
             isolation.wake(WOKE_ORDERS)
         })
-        let Joined(outcome: how, cancelled: _) = try await joined(isolation, id, job, component: Some(take name), link, services, caps, input: take fed, runner, halted, working: Working(work: take work, down: down.split()), mut frames, exec, alloc)
+        let Joined(outcome: how, cancelled: _) = try await joined(isolation, id, job, component: Some(take name), link, services, caps, input: take fed, runner, halted, working: Working(work: take works, down: down.split(), relays: Some(take relayed_over), alloc: alloc), mut frames, exec)
         outcome = how
         s.cancel()
     })
-    table.taken_back(id)
+    isolation.door.contents().table.taken_back(id)
     discard parking
     match relaying {
         Ok(_) => return outcome
         Err(cancelled) => fail cancelled
     }
 } relayed
+
+/// Sends the requests of an instance's holder and the calls of its inboxes that `relays` carries
+/// through `down`, and routes the answers its space sends up, giving `relays` the calls it makes,
+/// the space being that of the isolation of `door`, which runs the instance numbered `job`.
+fn relays_run(take relays: Relays, down: task::Sender[mem::Bytes], door: Door, job: u64, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var given = Some(take relays)
+    try await task::scope(exec, body: fn[mut given](s: task::Scope) fails task::Cancelled uses wait {
+        let Some(Relays(requests: asked, calls: called, heard: pieces, answers: answers, work: work)) = mut given.extract() else {
+            return
+        }
+        let calls_down = down.split()
+        let replies = answers.split()
+        let waits = work.split()
+        discard s.spawn(fn[take asked, take waits]() fails task::Cancelled uses wait {
+            try await asked_down(take asked, out: down, work: waits, alloc)
+        })
+        discard s.spawn(fn[take called, take calls_down, take replies]() fails task::Cancelled uses wait {
+            try await called_down(take called, out: calls_down, answers: replies, table: door.table, job, alloc)
+        })
+        try await answered_up(door, take pieces, answers, job, work, alloc)
+    })
+} relays_run
+
+/// Gives `pieces` what the space sends up the first channel of `link`, as it comes.
+fn heard_up(link: Link, pieces: task::Sender[Untrusted[Piece]]) fails task::Cancelled uses wait {
+    loop {
+        match attempt await link.piece(0) {
+            Ok(piece) => {
+                let Ok(_) = attempt await pieces.send(take piece) else {
+                    return
+                }
+            }
+            Err(LinkError.Cancelled(cancelled)) => fail cancelled
+            Err(LinkError.NoChannel) => return
+        }
+    }
+} heard_up
 
 /// Sends each frame `outgoing` carries down the first channel of `link`.
 fn sent_down(link: Link, take outgoing: task::Receiver[mem::Bytes]) fails task::Cancelled uses wait {
@@ -220,40 +260,35 @@ fn asked_down(take requests: task::Receiver[Asked], out: task::Sender[mem::Bytes
 } asked_down
 
 /// Sends `out` the frame of each call of an instance's inboxes, its handles added to the space's
-/// `table`, keeping in `allocs` the allocator its reply is drawn through; a call carrying a handle
-/// the space cannot hold is answered at once as malformed.
-fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes], answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, alloc: mem::Alloc) fails task::Cancelled uses wait {
+/// `table`; a call carrying a handle the space cannot hold is answered at once as malformed.
+fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes], answers: task::Sender[Routed], table: Table, job: u64, alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = calls
     loop {
         let Some(called) = try await mut receiver.receive() else {
             return
         }
-        let Called(id: id, terms: terms, header: header, encoding: encoding, alloc: drawn) = called
+        let Called(id: id, terms: terms, header: header, encoding: encoding) = called
         let Some(crossing) = table.admitted(job, handles: encoding.handles.view(), alloc) else {
             discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: Answer.Served(Err(sys::CallError.Malformed(core::DecodeError.Invalid))))))
             continue
-        }
-        await when mut allocs {
-            discard mut allocs.insert(id, value: drawn)
         }
         let sys::Encoded(bytes: bytes, handles: _) = encoding
         discard attempt await out.send(framed(Down.Call(Calling(id: id, terms: terms, header: header_bytes(header), bytes: take bytes, handles: take crossing)), alloc))
     }
 } called_down
 
-/// Routes through `answers` each answer the space sends up the first channel of `link`, or moves to
-/// the kernel when too long for it, a call's reply drawn through the allocator `allocs` keeps for it
-/// and its handles those of the entries of the space's `table` it names, and gives `work` each call
-/// the instance makes through a port; once the space frames a message it cannot decode or longer
-/// than `MOST_BYTES`, names wrongly where one moved, or frames an operation its runner capability
-/// sends, it stops hearing it and has `isolation` end the instance numbered `job` for that breach of
-/// the channel.
-fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
-    let door = isolation.door.contents()
+/// Routes through `answers` each answer the space sends up the first channel of its link, of whose
+/// bytes `pieces` carries, or moves to the kernel when too long for it, a reply's handles those of
+/// the entries of the space's table it names, and gives `work` each call the instance makes through
+/// a port; once the space frames a message it cannot decode or longer than `MOST_BYTES`, names
+/// wrongly where one moved, or frames an operation its runner capability sends, it stops hearing it
+/// and has the isolation of `door` end the instance numbered `job` for that breach of the channel.
+fn answered_up(door: Door, take pieces: task::Receiver[Untrusted[Piece]], answers: task::Sender[Routed], job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    var heard = pieces
     var pending = mem::Bytes.empty(alloc)
     loop {
-        let heard = try await next_up(link, mut pending, alloc)
-        let up = match try await moved_heard(door, take heard, table, job, alloc) {
+        let next = try await next_up(mut heard, mut pending, alloc)
+        let up = match try await moved_heard(door, heard: take next, table: door.table, job, alloc) {
             Heard.Up(up) => up
             Heard.Breach(flaw) => {
                 try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Own(0), flaw: flaw))))
@@ -263,8 +298,7 @@ fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], 
         }
         match up {
             Up.Answered(Answering(id: id, answer: sent)) => {
-                let drawn = await when mut allocs => mut allocs.remove(id)
-                discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: answer_of(take sent, table, alloc: drawn.value_or(alloc)))))
+                discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: answer_of(take sent, table: door.table, alloc))))
             }
             Up.Called(called) => {
                 discard attempt await work.send(Work.Called(take called))
@@ -278,15 +312,16 @@ fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], 
 } answered_up
 
 /// What the kernel hears next up the first channel of a link: a message, a breach, by its flaw, or
-/// nothing more once the link has no channel.
+/// nothing more once it is no longer heard.
 enum Heard {
     Up(Up)
     Breach(Flaw)
     Gone
 } Heard
 
-/// What the space sends next up the first channel of `link`, after what `pending` holds of it.
-fn next_up(link: Link, mut pending: mem::Bytes, alloc: mem::Alloc) -> Heard fails task::Cancelled uses wait {
+/// What the space sends next up the first channel of its link, whose bytes `pieces` carries, after
+/// what `pending` holds of it.
+fn next_up(mut pieces: task::Receiver[Untrusted[Piece]], mut pending: mem::Bytes, alloc: mem::Alloc) -> Heard fails task::Cancelled uses wait {
     loop {
         match frame_len(pending) {
             Some(len) => {
@@ -300,12 +335,10 @@ fn next_up(link: Link, mut pending: mem::Bytes, alloc: mem::Alloc) -> Heard fail
             }
             None => {}
         }
-        let received = match attempt await link.receive(0, alloc) {
-            Ok(bytes) => bytes
-            Err(LinkError.Cancelled(cancelled)) => fail cancelled
-            Err(LinkError.NoChannel) => return Heard.Gone
+        let Some(piece) = try await mut pieces.receive() else {
+            return Heard.Gone
         }
-        mut pending.append(bytes_of(received.view(), alloc).view())
+        piece_added(piece, to: mut pending)
     }
 } next_up
 
@@ -490,9 +523,7 @@ fn answer_of(take sent: Sent, table: Table, alloc: mem::Alloc) -> Answer {
             let Some(handed) = table.handed(handles, alloc) else {
                 return Answer.Served(Err(sys::CallError.Malformed(core::DecodeError.Invalid)))
             }
-            var reply = sys::Encoded(bytes: mem::Bytes.empty(alloc), handles: take handed)
-            mut reply.bytes.append(bytes.view())
-            return Answer.Served(Ok(Some(take reply)))
+            return Answer.Served(Ok(Some(sys::Encoded(bytes: take bytes, handles: take handed))))
         }
         Sent.Postponed => return Answer.Served(Ok(None))
         Sent.Refused(Refusal.Malformed(code)) => return Answer.Served(Err(sys::CallError.Malformed(decode_error(code))))
@@ -507,9 +538,7 @@ fn encoding_handed(take named: Naming, table: Table, alloc: mem::Alloc) -> sys::
     let Some(handed) = table.handed(handles, alloc) else {
         return sys::Encoded.empty(alloc)
     }
-    var encoding = sys::Encoded(bytes: mem::Bytes.empty(alloc), handles: take handed)
-    mut encoding.bytes.append(bytes.view())
-    return encoding
+    return sys::Encoded(bytes: take bytes, handles: take handed)
 } encoding_handed
 
 /// The header whose bytes cross a space's link or a bridge.
@@ -1056,7 +1085,7 @@ fn called_in(take calling: Calling, base: Remote, alloc: mem::Alloc) -> Called {
             None => {}
         }
     }
-    return Called(id: id, terms: terms, header: header_of(header), encoding: take encoding, alloc: alloc)
+    return Called(id: id, terms: terms, header: header_of(header), encoding: take encoding)
 } called_in
 
 /// The request of an order, a waiting one's with the receiver whose sender `stops` keeps under the

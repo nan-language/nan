@@ -1,4 +1,4 @@
-//! Memory: byte copies, fills and comparisons; the cell table with each cell's limit, charge, parent and state; chunks of 64 KiB drawn through a cell and charged to its chain; and the allocations carved from the chunks a domain draws through one cell. A cell handle is the cell's index in its low 32 bits and its generation in its high 32. A cell record is its limit, its charge, its parent's index plus one, its generation, whether it is open, how many hold it, the pools carving for it and, for a chain whose root cell is over a region, the supply of the region's chunks, which each cell of the chain copies from its parent and draws from instead of the platform. Its owner, the cells split from it and the runs of chunks charged to it hold a cell; once none does, its slot joins the list of free ones a new cell takes, unless its generation is the last. Each drawn run of chunks has a record, found from the address of its first chunk through the chunk map: its cell handle, its domain, its live allocation count, the offset of its free bytes, its chunk count, its links in its domain's list, its address, and for a chunk a pool carves, its granule marks and its pool. A cell slot whose charge a task has waited on has an arm record, which it keeps: the band of charges the waiting task waits for the charge to leave, which holds every charge while no task waits, the task, and its link in the list of arms whose charge left their band, whose tasks a routine changing charges wakes under the lock. A run passes to an enclosing domain when a value it holds leaves the domain owning it, charged from then on to that domain's cell when both cells' chains draw from one supply and the new chain has room for it, and the runs a domain still owns are freed when it ends. A carved allocation starts at a granule and rounds up to a size class; the mark of its first granule names its class, with the freed bit once it is freed. A freed allocation joins its pool's free list of its class, through its first two words, and the pool's next allocation of that class takes it, zeroed, before carving fresh bytes; a chunk leaving its pool, returned or passed to another domain, takes its freed allocations out of the lists first. A pool is in the lists of its domain and of its cell until the cell closes, and ends with its last chunk.
+//! Memory: byte copies, fills and comparisons; the cell table with each cell's limit, charge, parent and state; chunks of 64 KiB drawn through a cell and charged to its chain; and the allocations carved from the chunks a domain draws through one cell. A cell handle is the cell's index in its low 32 bits and its generation in its high 32. A cell record is its limit, its charge, its parent's index plus one, its generation, whether it is open, how many hold it, the pools carving for it and, for a chain whose root cell is over a region, the supply of the region's chunks, which each cell of the chain copies from its parent and draws from instead of the platform. Its owner, the cells split from it and the runs of chunks charged to it hold a cell; once none does, its slot joins the list of free ones a new cell takes, unless its generation is the last. Each drawn run of chunks has a record, found from the address of its first chunk through the chunk map: its cell handle, its domain, its live allocation count, the offset of its free bytes, its chunk count, its links in its domain's list, its address, and for a chunk a pool carves, its granule marks and its pool. A cell slot whose charge a task has waited on has an arm record, which it keeps: the band of charges the waiting task waits for the charge to leave, which holds every charge while no task waits, the task, and its link in the list of arms whose charge left their band, whose tasks a routine changing charges wakes under the lock. A run passes to an enclosing domain when a value it holds leaves the domain owning it, charged from then on to that domain's cell when both cells' chains draw from one supply and the new chain has room for it, and the runs a domain still owns are freed when it ends. A carved allocation starts at a granule and rounds up to a size class; the mark of its first granule names its class, with the freed bit once it is freed. A freed allocation joins its pool's free list of its class, through its first two words, and the pool's next allocation of that class takes it, zeroed, before carving fresh bytes; a chunk leaving its pool, returned or passed to another domain, takes its freed allocations out of the lists first. An allocation passing to another domain while others share its chunk passes alone: its mark holds the passed bit, the chunk records the domain as its heir, the outermost one its allocations passed to, and passes to it with them when its own domain ends. A pool is in the lists of its domain and of its cell until the cell closes, and ends with its last chunk.
 
 const MEMORY_CHUNK: u64 = 65_536
 
@@ -79,7 +79,9 @@ const CHUNK_MARKS: u64 = 64
 
 const CHUNK_POOL: u64 = 72
 
-const CHUNK_SIZE: u64 = 80
+const CHUNK_HEIR: u64 = 80
+
+const CHUNK_SIZE: u64 = 88
 
 /// A domain's pool of the chunk it carves for one cell: its links in the domain's list and in the
 /// cell's, the cell handle, the domain, zero once the cell is closed, the chunk's record, the
@@ -117,8 +119,11 @@ const GRANULES: u64 = MEMORY_CHUNK / GRANULE
 const CLASSES: u64 = 44
 
 /// The mark of a granule an allocation aligned beyond a granule starts at, which no other
-/// allocation reuses, and the bit a mark holds while the allocation it names is freed.
-const UNSHARED: i64 = 0x7F
+/// allocation reuses, and the bits a mark holds once the allocation it names has passed to another
+/// domain alone, and while it is freed.
+const UNSHARED: i64 = 0x3F
+
+const PASSED_ALONE: i64 = 0x40
 
 const FREED: i64 = 0x80
 
@@ -199,7 +204,7 @@ fn machine_bytes(mut lo: Lowering, mut fx: Fx, routine: Routine, params: Slice[c
     }
 } machine_bytes
 
-/// The memory routines, `Alloc`, `AllocIn`, `Free` and `Lift` under the lock of allocations
+/// The memory routines, `Alloc`, `AllocIn`, `Free`, `Lift` and `FreeChunks` under the lock of allocations
 /// alone, as on a machine target.
 fn memory_define(mut lo: Lowering, mut fx: Fx, routine: Routine)
     waive length "one arm per memory routine, as the Rust defines them"
@@ -286,6 +291,10 @@ fn memory_define(mut lo: Lowering, mut fx: Fx, routine: Routine)
             discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
             wake_left(mut lo, mut fx)
             mut fx.b.ret(fx.list1(lifted).view())
+        }
+        Routine.FreeChunks => {
+            free_chunks(mut lo, mut fx, domain: params[0])
+            mut fx.b.ret(mem::List[clif::Value].empty(fx.alloc).view())
         }
         else => {
             expect false
@@ -1211,7 +1220,8 @@ fn pool_search(mut fx: Fx, domain: clif::Value, handle: clif::Value) -> clif::Va
 } pool_search
 
 /// Frees an allocation: its chunk returns once none of its allocations is live, and until then a
-/// carved allocation of a size class joins its pool's free list. The caller holds the lock.
+/// carved allocation of a size class joins the free list of the pool carving its chunk, and any
+/// other loses its mark. The caller holds the lock.
 fn memory_release(mut lo: Lowering, mut fx: Fx, address: clif::Value) {
     let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: address, y: 0)
     mut fx.if_true(present, then: fn[mut lo](mut fx1: Fx) {
@@ -1234,24 +1244,21 @@ fn release_in_chunk(mut lo: Lowering, mut fx: Fx, record: clif::Value, address: 
         draw.chunk_return(mut lo1, fx: mut fx1, record)
         return mem::List[clif::Value].empty(fx1.alloc)
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let pool = mut fx1.load(PTR, addr: record, offset: CHUNK_POOL)
-        let pooled = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
-        mut fx1.if_true(pooled, then: fn(mut fx2: Fx) {
-            pool_freed(mut fx2, pool, record, address)
-        })
+        unmark_freed(mut fx1, record, address)
         return mem::List[clif::Value].empty(fx1.alloc)
     })
 } release_in_chunk
 
-/// Puts a freed allocation of a chunk a pool carves on the pool's free list of its size class,
-/// unless the mark of its first granule names no class.
-fn pool_freed(mut fx: Fx, pool: clif::Value, record: clif::Value, address: clif::Value) {
+/// Marks an allocation of a carved chunk freed: one of a size class joins the free list of the
+/// pool carving the chunk, and any other loses its mark.
+fn unmark_freed(mut fx: Fx, record: clif::Value, address: clif::Value) {
+    let pool = mut fx.load(PTR, addr: record, offset: CHUNK_POOL)
+    let pooled = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: pool, y: 0)
     let mark = mark_at(mut fx, record, address)
-    let named = mut fx.load(clif::Type.Int8, addr: mark, offset: 0)
-    let widened = mut fx.b.uextend(PTR, x: named)
-    let index = mut fx.b.iadd_imm_s(widened, y: -1)
+    let index = class_named(mut fx, mark)
     let classed = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedLessThan, x: index, y: i64.fit(CLASSES))
-    mut fx.if_true(classed, then: fn(mut fx1: Fx) {
+    let listed = mut fx.b.band(pooled, y: classed)
+    discard mut fx.choose(listed, results: mem::List[clif::Type].empty(fx.alloc).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
         let head_at = free_head(mut fx1, pool, index)
         let head = mut fx1.load(PTR, addr: head_at, offset: 0)
         mut fx1.store(head, addr: address, offset: 0)
@@ -1262,11 +1269,17 @@ fn pool_freed(mut fx: Fx, pool: clif::Value, record: clif::Value, address: clif:
             mut fx2.store(address, addr: head, offset: 8)
         })
         mut fx1.store(address, addr: head_at, offset: 0)
-        let flagged = mut fx1.b.bor_imm_s(widened, y: FREED)
+        let named = mut fx1.b.iadd_imm_s(index, y: 1)
+        let flagged = mut fx1.b.bor_imm_s(named, y: FREED)
         let narrow = mut fx1.b.ireduce(clif::Type.Int8, x: flagged)
         mut fx1.store(narrow, addr: mark, offset: 0)
+        return mem::List[clif::Value].empty(fx1.alloc)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.int(clif::Type.Int8, value: 0)
+        mut fx1.store(none, addr: mark, offset: 0)
+        return mem::List[clif::Value].empty(fx1.alloc)
     })
-} pool_freed
+} unmark_freed
 
 /// Returns a run of chunks by its record: takes it out of its domain, uncharges its chain,
 /// returns it to its chain's supply, lets its cell go and drops its record. The caller holds the
@@ -1473,7 +1486,7 @@ fn memory_cell_of(mut lo: Lowering, mut fx: Fx, address: clif::Value) -> clif::V
 /// `Lift(address, target) -> address`: moves an allocation to the domain a target names when a
 /// domain nested in it owns the run of chunks it lies in: with `TRANSFER_COPY` set in the
 /// target, a copy replaces a carved allocation that shares its chunk; otherwise, or when no copy
-/// is carved, the run passes to the domain.
+/// is carved, the allocation passes to the domain.
 fn memory_lift(mut lo: Lowering, mut fx: Fx, address: clif::Value, target: clif::Value) -> clif::Value {
     let to = mut fx.b.band_imm_s(target, y: ~TRANSFER_COPY)
     let record = chunk_of(mut lo, mut fx, address)
@@ -1485,7 +1498,7 @@ fn memory_lift(mut lo: Lowering, mut fx: Fx, address: clif::Value, target: clif:
             let copy = copy_out(mut lo2, fx: mut fx2, record, address, target, to)
             let kept = mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: copy, y: 0)
             mut fx2.if_true(kept, then: fn[mut lo2](mut fx3: Fx) {
-                pass_run(mut lo2, fx: mut fx3, record, to)
+                pass_allocation(mut lo2, fx: mut fx3, record, address, to)
             })
             let moved = mut fx2.b.select(kept, x: address, y: copy)
             return fx2.list1(moved)
@@ -1554,10 +1567,16 @@ fn copy_wanted(mut fx: Fx, record: clif::Value, target: clif::Value) -> clif::Va
 /// `CLASSES` when it names none.
 fn carved_class(mut fx: Fx, record: clif::Value, address: clif::Value) -> clif::Value {
     let mark = mark_at(mut fx, record, address)
+    return class_named(mut fx, mark)
+} carved_class
+
+/// The index of the size class a mark names, passed or not, at least `CLASSES` when it names none.
+fn class_named(mut fx: Fx, mark: clif::Value) -> clif::Value {
     let named = mut fx.load(clif::Type.Int8, addr: mark, offset: 0)
     let widened = mut fx.b.uextend(PTR, x: named)
-    return mut fx.b.iadd_imm_s(widened, y: -1)
-} carved_class
+    let unpassed = mut fx.b.band_imm_s(widened, y: PASSED_ALONE - 1)
+    return mut fx.b.iadd_imm_s(unpassed, y: -1)
+} class_named
 
 /// The cells a copy out of a run of chunks is carved for: first the one the run would be charged
 /// to when it passed to a domain, then the run's own.
@@ -1594,10 +1613,95 @@ fn class_bytes(mut fx: Fx, index: clif::Value) -> clif::Value {
     return bytes[0]
 } class_bytes
 
+/// Passes an allocation of a run of chunks to a domain enclosing the run's: alone, its mark
+/// saying so and the domain an heir of the run, when it shares its chunk with others, and
+/// otherwise with the run.
+fn pass_allocation(mut lo: Lowering, mut fx: Fx, record: clif::Value, address: clif::Value, to: clif::Value) {
+    let live = mut fx.load(PTR, addr: record, offset: CHUNK_LIVE)
+    let shared = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: live, y: 1)
+    discard mut fx.choose_in(mut lo, condition: shared, results: mem::List[clif::Type].empty(fx.alloc).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let mark = mark_at(mut fx1, record, address)
+        let named = mut fx1.load(clif::Type.Int8, addr: mark, offset: 0)
+        let passed = mut fx1.b.bor_imm_s(named, y: PASSED_ALONE)
+        mut fx1.store(passed, addr: mark, offset: 0)
+        let heir = mut fx1.load(PTR, addr: record, offset: CHUNK_HEIR)
+        let none = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: heir, y: 0)
+        let widens = mut fx1.choose(none, results: fx1.types1(clif::Type.Int8).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let first_heir = mut fx2.int(clif::Type.Int8, value: 1)
+            return fx2.list1(first_heir)
+        }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let outer = nested_in(mut fx2, inner: heir, outer: to)
+            return fx2.list1(outer)
+        })
+        mut fx1.if_true(widens[0], then: fn(mut fx2: Fx) {
+            mut fx2.store(to, addr: record, offset: CHUNK_HEIR)
+        })
+        return mem::List[clif::Value].empty(fx1.alloc)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        pass_run(mut lo1, fx: mut fx1, record, to)
+        return mem::List[clif::Value].empty(fx1.alloc)
+    })
+} pass_allocation
+
+/// Takes a run of chunks out of its domain, which ends: it passes to its heir with the
+/// allocations that passed alone, the others dropped, and returns when none is left. The caller
+/// holds the lock.
+fn leave_domain(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
+    let heir = mut fx.load(PTR, addr: record, offset: CHUNK_HEIR)
+    let inherited = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: heir, y: 0)
+    let live = mut fx.choose(inherited, results: fx.types1(PTR).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let count = keep_passed(mut fx1, record)
+        return fx1.list1(count)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
+    })
+    let left = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: live[0], y: 0)
+    discard mut fx.choose_in(mut lo, condition: left, results: mem::List[clif::Type].empty(fx.alloc).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        mut fx1.store(live[0], addr: record, offset: CHUNK_LIVE)
+        pass_run(mut lo1, fx: mut fx1, record, to: heir)
+        return mem::List[clif::Value].empty(fx1.alloc)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return_chunk(mut lo1, fx: mut fx1, record)
+        return mem::List[clif::Value].empty(fx1.alloc)
+    })
+} leave_domain
+
+/// Drops the live allocations of a carved chunk that did not pass alone, their marks with them,
+/// and takes the passed bit out of the marks of the others; gives how many those are.
+fn keep_passed(mut fx: Fx, record: clif::Value) -> clif::Value {
+    let marks = mut fx.load(PTR, addr: record, offset: CHUNK_MARKS)
+    let zero = mut fx.ptr(0)
+    let kept = mut fx.repeat(fx.list2(zero, b: zero).view(), body: fn(mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
+        expect state.len() > 1
+        let mark = mut fx1.b.iadd(marks, y: state[0])
+        let narrow = mut fx1.load(clif::Type.Int8, addr: mark, offset: 0)
+        let named = mut fx1.b.uextend(PTR, x: narrow)
+        let flagged = mut fx1.b.band_imm_s(named, y: FREED)
+        let passed_bit = mut fx1.b.band_imm_s(named, y: PASSED_ALONE)
+        let passed = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: passed_bit, y: 0)
+        let class = mut fx1.b.band_imm_s(named, y: PASSED_ALONE - 1)
+        let none = mut fx1.ptr(0)
+        let kept_class = mut fx1.b.select(passed, x: class, y: none)
+        let listed = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: flagged, y: 0)
+        let settled = mut fx1.b.select(listed, x: named, y: kept_class)
+        let stored = mut fx1.b.ireduce(clif::Type.Int8, x: settled)
+        mut fx1.store(stored, addr: mark, offset: 0)
+        let one = mut fx1.b.uextend(PTR, x: passed)
+        let count = mut fx1.b.iadd(state[1], y: one)
+        let next = mut fx1.b.iadd_imm_s(state[0], y: 1)
+        let more = mut fx1.b.icmp_imm_s(clif::IntCC.UnsignedLessThan, x: next, y: i64.fit(GRANULES))
+        return Pass(again: more, next: fx1.list2(next, b: count))
+    })
+    return kept[1]
+} keep_passed
+
 /// Passes a run of chunks to a domain, out of its pool, charged as `recharge` charges it.
 fn pass_run(mut lo: Lowering, mut fx: Fx, record: clif::Value, to: clif::Value) {
     detach(mut lo, mut fx, record)
     mut fx.store(to, addr: record, offset: CHUNK_DOMAIN)
+    let none = mut fx.ptr(0)
+    mut fx.store(none, addr: record, offset: CHUNK_HEIR)
     let chunks = mut fx.offset(to, offset: DOMAIN_CHUNKS)
     link_first(mut fx, record, head_at: chunks, links: CHUNK_LINKS)
     recharge(mut lo, mut fx, record, to)
@@ -1651,7 +1755,7 @@ fn joining(mut lo: Lowering, mut fx: Fx, old: clif::Value, new: clif::Value) -> 
     return joined[0]
 } joining
 
-/// Frees every run of chunks a domain owns, with which its pools end.
+/// Takes every run of chunks out of a domain that ends, with which its pools end.
 fn free_chunks(mut lo: Lowering, mut fx: Fx, domain: clif::Value) {
     let state_address = mut lo.state(mut fx)
     let lock = mut fx.offset(state_address, offset: STATE_LOCK)
@@ -1660,7 +1764,7 @@ fn free_chunks(mut lo: Lowering, mut fx: Fx, domain: clif::Value) {
         let head = mut fx1.load(PTR, addr: domain, offset: DOMAIN_CHUNKS)
         let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: head, y: 0)
         mut fx1.if_true(present, then: fn[mut lo](mut fx2: Fx) {
-            return_chunk(mut lo, fx: mut fx2, record: head)
+            leave_domain(mut lo, fx: mut fx2, record: head)
         })
         return Pass(again: present, next: mem::List[clif::Value].empty(fx1.alloc))
     })

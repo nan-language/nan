@@ -26,7 +26,10 @@
 //! granule names its class, with the freed bit once it is freed. A freed allocation joins its
 //! pool's free list of its class, through its first two words, and the pool's next allocation of
 //! that class takes it, zeroed, before carving fresh bytes; a chunk leaving its pool, returned
-//! or passed to another domain, takes its freed allocations out of the lists first. A pool is in
+//! or passed to another domain, takes its freed allocations out of the lists first. An allocation
+//! passing to another domain while others share its chunk passes alone: its mark holds the passed
+//! bit, the chunk records the domain as its heir, the outermost one its allocations passed to, and
+//! passes to it with them when its own domain ends. A pool is in
 //! the lists of its domain and of its cell until the cell closes, and ends with its last chunk.
 
 use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
@@ -96,7 +99,8 @@ pub mod chunk {
     pub const BASE: u64 = 56;
     pub const MARKS: u64 = 64;
     pub const POOL: u64 = 72;
-    pub const SIZE: u64 = 80;
+    pub const HEIR: u64 = 80;
+    pub const SIZE: u64 = 88;
 }
 
 /// A domain's pool of the chunk it carves for one cell: its links in the domain's list and in the
@@ -124,8 +128,10 @@ const GRANULES: u64 = CHUNK / GRANULE;
 const CLASSES: u64 = 44;
 
 /// The mark of a granule an allocation aligned beyond a granule starts at, which no other
-/// allocation reuses, and the bit a mark holds while the allocation it names is freed.
-const UNSHARED: i64 = 0x7F;
+/// allocation reuses, and the bits a mark holds once the allocation it names has passed to another
+/// domain alone, and while it is freed.
+const UNSHARED: i64 = 0x3F;
+const PASSED_ALONE: i64 = 0x40;
 const FREED: i64 = 0x80;
 
 /// The byte routines of `mem_op`: the C library's on a Linux target; on a Windows or machine
@@ -217,6 +223,20 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
             let lock = fx.offset(state_address, state::LOCK);
             lo.call_routine(fx, Routine::Lock, &[lock]);
             release(lo, fx, params[0]);
+            lo.call_routine(fx, Routine::Unlock, &[lock]);
+            wake_left(lo, fx);
+            fx.b.ins().return_(&[]);
+        }
+        Routine::FreeChunks => {
+            let state_address = lo.state(fx);
+            let lock = fx.offset(state_address, state::LOCK);
+            lo.call_routine(fx, Routine::Lock, &[lock]);
+            fx.repeat(&[], |fx, _| {
+                let head = fx.load(PTR, params[0], tasks::domain::CHUNKS);
+                let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
+                fx.when(present, |fx| leave_domain(lo, fx, head));
+                (present, Vec::new())
+            });
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             wake_left(lo, fx);
             fx.b.ins().return_(&[]);
@@ -1194,8 +1214,17 @@ fn pool_record(lo: &mut Lowering, fx: &mut Fx) -> Value {
     )[0]
 }
 
+/// The index of the size class a mark names, passed or not, at least `CLASSES` when it names none.
+fn class_named(fx: &mut Fx, mark: Value) -> Value {
+    let named = fx.load(types::I8, mark, 0);
+    let named = fx.b.ins().uextend(PTR, named);
+    let named = fx.b.ins().band_imm_s(named, PASSED_ALONE - 1);
+    fx.b.ins().iadd_imm_s(named, -1)
+}
+
 /// Frees an allocation: its chunk returns once none of its allocations is live, and until then a
-/// carved allocation of a size class joins its pool's free list. The caller holds the lock.
+/// carved allocation of a size class joins the free list of the pool carving its chunk, and any
+/// other loses its mark. The caller holds the lock.
 fn release(lo: &mut Lowering, fx: &mut Fx, address: Value) {
     let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, address, 0);
     fx.when(present, |fx| {
@@ -1217,15 +1246,16 @@ fn release(lo: &mut Lowering, fx: &mut Fx, address: Value) {
             |_, fx| {
                 let pool = fx.load(PTR, record, chunk::POOL);
                 let pooled = fx.b.ins().icmp_imm_s(IntCC::NotEqual, pool, 0);
-                fx.when(pooled, |fx| {
-                    let mark = mark_at(fx, record, address);
-                    let named = fx.load(types::I8, mark, 0);
-                    let named = fx.b.ins().uextend(PTR, named);
-                    let index = fx.b.ins().iadd_imm_s(named, -1);
-                    let classed =
-                        fx.b.ins()
-                            .icmp_imm_s(IntCC::UnsignedLessThan, index, CLASSES as i64);
-                    fx.when(classed, |fx| {
+                let mark = mark_at(fx, record, address);
+                let index = class_named(fx, mark);
+                let classed =
+                    fx.b.ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, index, CLASSES as i64);
+                let listed = fx.b.ins().band(pooled, classed);
+                fx.choose(
+                    listed,
+                    &[],
+                    |fx| {
                         let head_at = free_head(fx, pool, index);
                         let head = fx.load(PTR, head_at, 0);
                         fx.store(head, address, 0);
@@ -1234,11 +1264,18 @@ fn release(lo: &mut Lowering, fx: &mut Fx, address: Value) {
                         let more = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
                         fx.when(more, |fx| fx.store(address, head, 8));
                         fx.store(address, head_at, 0);
+                        let named = fx.b.ins().iadd_imm_s(index, 1);
                         let freed = fx.b.ins().bor_imm_s(named, FREED);
                         let freed = fx.b.ins().ireduce(types::I8, freed);
                         fx.store(freed, mark, 0);
-                    });
-                });
+                        Vec::new()
+                    },
+                    |fx| {
+                        let none = fx.int(types::I8, 0);
+                        fx.store(none, mark, 0);
+                        Vec::new()
+                    },
+                );
                 Vec::new()
             },
         );
@@ -1470,7 +1507,7 @@ pub fn cell_of(lo: &mut Lowering, fx: &mut Fx, address: Value) -> Value {
 /// `Lift(address, target) -> address`: moves an allocation to the domain a target names when a
 /// domain nested in it owns the run of chunks it lies in: with `COPY` set in the target, a copy
 /// replaces a carved allocation that shares its chunk; otherwise, or when no copy is carved, the
-/// run passes to the domain.
+/// allocation passes to the domain.
 fn lift(lo: &mut Lowering, fx: &mut Fx, address: Value, target: Value) -> Value {
     let to = fx.b.ins().band_imm_s(target, !COPY);
     let record = chunk_of(lo, fx, address);
@@ -1489,7 +1526,7 @@ fn lift(lo: &mut Lowering, fx: &mut Fx, address: Value, target: Value) -> Value 
                 |lo, fx| {
                     let copy = copy_out(lo, fx, record, address, target, to);
                     let kept = fx.b.ins().icmp_imm_s(IntCC::Equal, copy, 0);
-                    fx.when(kept, |fx| pass_run(lo, fx, record, to));
+                    fx.when(kept, |fx| pass(lo, fx, record, address, to));
                     vec![fx.b.ins().select(kept, address, copy)]
                 },
                 |_, _| vec![address],
@@ -1524,9 +1561,7 @@ fn copy_out(
         &[PTR],
         |lo, fx| {
             let mark = mark_at(fx, record, address);
-            let named = fx.load(types::I8, mark, 0);
-            let named = fx.b.ins().uextend(PTR, named);
-            let index = fx.b.ins().iadd_imm_s(named, -1);
+            let index = class_named(fx, mark);
             let classed =
                 fx.b.ins()
                     .icmp_imm_s(IntCC::UnsignedLessThan, index, CLASSES as i64);
@@ -1588,10 +1623,104 @@ fn class_bytes(fx: &mut Fx, index: Value) -> Value {
     )[0]
 }
 
+/// Passes an allocation of a run of chunks to a domain enclosing the run's: alone, its mark
+/// saying so and the domain an heir of the run, when it shares its chunk with others, and
+/// otherwise with the run.
+fn pass(lo: &mut Lowering, fx: &mut Fx, record: Value, address: Value, to: Value) {
+    let live = fx.load(PTR, record, chunk::LIVE);
+    let shared = fx.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, live, 1);
+    fx.choose_in(
+        lo,
+        shared,
+        &[],
+        |_, fx| {
+            let mark = mark_at(fx, record, address);
+            let named = fx.load(types::I8, mark, 0);
+            let passed = fx.b.ins().bor_imm_s(named, PASSED_ALONE);
+            fx.store(passed, mark, 0);
+            let heir = fx.load(PTR, record, chunk::HEIR);
+            let none = fx.b.ins().icmp_imm_s(IntCC::Equal, heir, 0);
+            let widens = fx.choose(
+                none,
+                &[types::I8],
+                |fx| vec![fx.int(types::I8, 1)],
+                |fx| vec![tasks::nested_in(fx, heir, to)],
+            )[0];
+            fx.when(widens, |fx| fx.store(to, record, chunk::HEIR));
+            Vec::new()
+        },
+        |lo, fx| {
+            pass_run(lo, fx, record, to);
+            Vec::new()
+        },
+    );
+}
+
+/// Takes a run of chunks out of its domain, which ends: it passes to its heir with the
+/// allocations that passed alone, the others dropped, and returns when none is left. The caller
+/// holds the lock.
+fn leave_domain(lo: &mut Lowering, fx: &mut Fx, record: Value) {
+    let heir = fx.load(PTR, record, chunk::HEIR);
+    let inherited = fx.b.ins().icmp_imm_s(IntCC::NotEqual, heir, 0);
+    let live = fx.choose(
+        inherited,
+        &[PTR],
+        |fx| vec![keep_passed(fx, record)],
+        |fx| vec![fx.ptr(0)],
+    )[0];
+    let left = fx.b.ins().icmp_imm_s(IntCC::NotEqual, live, 0);
+    fx.choose_in(
+        lo,
+        left,
+        &[],
+        |lo, fx| {
+            fx.store(live, record, chunk::LIVE);
+            pass_run(lo, fx, record, heir);
+            Vec::new()
+        },
+        |lo, fx| {
+            return_chunk(lo, fx, record);
+            Vec::new()
+        },
+    );
+}
+
+/// Drops the live allocations of a carved chunk that did not pass alone, their marks with them,
+/// and takes the passed bit out of the marks of the others; gives how many those are.
+fn keep_passed(fx: &mut Fx, record: Value) -> Value {
+    let marks = fx.load(PTR, record, chunk::MARKS);
+    let zero = fx.ptr(0);
+    let kept = fx.repeat(&[zero, zero], |fx, state| {
+        let mark = fx.b.ins().iadd(marks, state[0]);
+        let named = fx.load(types::I8, mark, 0);
+        let named = fx.b.ins().uextend(PTR, named);
+        let freed = fx.b.ins().band_imm_s(named, FREED);
+        let passed = fx.b.ins().band_imm_s(named, PASSED_ALONE);
+        let passed = fx.b.ins().icmp_imm_s(IntCC::NotEqual, passed, 0);
+        let class = fx.b.ins().band_imm_s(named, PASSED_ALONE - 1);
+        let none = fx.ptr(0);
+        let class = fx.b.ins().select(passed, class, none);
+        let held = fx.b.ins().icmp_imm_s(IntCC::NotEqual, freed, 0);
+        let named = fx.b.ins().select(held, named, class);
+        let named = fx.b.ins().ireduce(types::I8, named);
+        fx.store(named, mark, 0);
+        let one = fx.b.ins().uextend(PTR, passed);
+        let count = fx.b.ins().iadd(state[1], one);
+        let next = fx.b.ins().iadd_imm_s(state[0], 1);
+        let more =
+            fx.b.ins()
+                .icmp_imm_s(IntCC::UnsignedLessThan, next, GRANULES as i64);
+        (more, vec![next, count])
+    });
+    kept[1]
+}
+
 /// Passes a run of chunks to a domain, out of its pool, charged as `recharge` charges it.
 fn pass_run(lo: &mut Lowering, fx: &mut Fx, record: Value, to: Value) {
     detach(lo, fx, record);
     fx.store(to, record, chunk::DOMAIN);
+    let none = fx.ptr(0);
+    fx.store(none, record, chunk::HEIR);
     let chunks = fx.offset(to, tasks::domain::CHUNKS);
     link_first(fx, record, chunks, chunk::NEXT, chunk::PREVIOUS);
     recharge(lo, fx, record, to);
@@ -1643,19 +1772,4 @@ fn joining(lo: &mut Lowering, fx: &mut Fx, old: Value, new: Value) -> Value {
         },
         |fx| vec![fx.ptr(0)],
     )[0]
-}
-
-/// Frees every run of chunks a domain owns, with which its pools end.
-pub fn free_chunks(lo: &mut Lowering, fx: &mut Fx, domain: Value) {
-    let state_address = lo.state(fx);
-    let lock = fx.offset(state_address, state::LOCK);
-    lo.call_routine(fx, Routine::Lock, &[lock]);
-    fx.repeat(&[], |fx, _| {
-        let head = fx.load(PTR, domain, tasks::domain::CHUNKS);
-        let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
-        fx.when(present, |fx| return_chunk(lo, fx, head));
-        (present, Vec::new())
-    });
-    lo.call_routine(fx, Routine::Unlock, &[lock]);
-    wake_left(lo, fx);
 }

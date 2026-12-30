@@ -13,7 +13,7 @@ use cranelift_module::FuncId;
 use super::super::super::body::Held;
 use super::super::super::fx::{Fx, PTR};
 use super::super::super::runtime::tasks::{self, domain, task, trap_record};
-use super::super::super::runtime::{Routine, holdings, memory, report};
+use super::super::super::runtime::{Routine, holdings, report};
 use super::super::super::{Glue, Lowering, transfer};
 use super::super::Supply;
 use super::super::mem::lists::fn_param;
@@ -413,7 +413,7 @@ pub fn abandoned(fx: &mut Fx, record: Value) -> Value {
 /// chunks are freed, and its records with them.
 pub fn end_nested(lo: &mut Lowering, fx: &mut Fx, record: Value, first: Value, parent: Value) {
     holdings::pass_all(lo, fx, record, parent);
-    memory::free_chunks(lo, fx, record);
+    lo.call_routine(fx, Routine::FreeChunks, &[record]);
     lo.record_free(fx, first);
     lo.record_free(fx, record);
 }

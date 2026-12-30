@@ -1,13 +1,13 @@
 //! Transfer: what moving a value into another domain's reach does, where a value leaves a
-//! domain. The chunks holding the value's memory that domains nested in a target domain own
-//! pass to it, and the holdings the value owns pass to their new owner.
+//! domain. The allocations holding the value's memory in chunks that domains nested in a target
+//! domain own pass to it, and the holdings the value owns pass to their new owner.
 //!
 //! A walk gives the target of its chunks, zero for none, with `COPY` set when the value moves
 //! itself, and the new owner of holdings: a domain, zero for none, `KEEP`, or a domain with
 //! `RAISE` set, which passes only holdings that domains nested in it own. Storage that several
 //! handles reach, a cown's value, a shared value's contents and a channel's buffer, records its
 //! reach, the innermost domain enclosing every domain that reaches it: a walk enters it only
-//! when its reach widens, its chunks passing whole, and the holdings inside it are raised to
+//! when its reach widens, its allocations passing without a copy, and the holdings inside it are raised to
 //! that reach.
 
 use cranelift_codegen::ir::{
@@ -182,7 +182,7 @@ pub fn copying(fx: &mut Fx, domain: Value) -> Value {
     fx.b.ins().bor_imm_s(domain, COPY)
 }
 
-/// The target of the storage that several handles reach, which passes its chunks whole.
+/// The target of the storage that several handles reach, whose allocations pass without a copy.
 pub fn whole(fx: &mut Fx, lift: Value) -> Value {
     fx.b.ins().band_imm_s(lift, !COPY)
 }

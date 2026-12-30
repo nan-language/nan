@@ -733,12 +733,13 @@ fn lowered(dump: &[u8]) -> Result<Vec<(String, String)>, String> {
 
 /// The support routines the NaN toolchain lowers its own way on a host target, whose programs the
 /// harness compares by what they write instead.
-const OWN_ROUTINES: [&str; 17] = [
+const OWN_ROUTINES: [&str; 18] = [
     "_NScap_table_alloc",
     "_NScap_table_alloc_in",
     "_NScap_table_alloc_large",
     "_NScap_table_chunk_return",
     "_NScap_table_free",
+    "_NScap_table_free_chunks",
     "_NScap_table_free_unpooled",
     "_NScap_table_lift",
     "_NScap_table_pool_add",

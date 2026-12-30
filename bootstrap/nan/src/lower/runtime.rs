@@ -89,6 +89,10 @@ pub enum Routine {
     /// `(address, target) -> address`: moves an allocation to the domain a target names when a
     /// domain nested in it owns the chunks it lies in, giving its address once moved.
     Lift,
+    /// `(domain)`: takes every run of chunks out of a domain that ends, which returns those that
+    /// no allocation passed alone in and passes the others to their heirs; its pools end with
+    /// them.
+    FreeChunks,
     /// `(kind, payload) -> holding`: a new holding the running task's domain owns.
     Hold,
     /// `(holding)`: ends a holding released.
@@ -247,6 +251,7 @@ impl Routine {
             Routine::TaskEnv => "_NScap_table_task_env",
             Routine::TaskEnvFree => "_NScap_table_task_env_free",
             Routine::Lift => "_NScap_table_lift",
+            Routine::FreeChunks => "_NScap_table_free_chunks",
             Routine::Hold => "_NScap_table_hold",
             Routine::Unhold => "_NScap_table_unhold",
             Routine::Rehome => "_NScap_table_rehome",
@@ -348,6 +353,7 @@ impl Routine {
             | Routine::RecordFree
             | Routine::Close
             | Routine::TaskEnvFree
+            | Routine::FreeChunks
             | Routine::Unhold
             | Routine::MintRoot
             | Routine::Revoke
@@ -769,7 +775,8 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
         | Routine::Limit
         | Routine::TaskEnv
         | Routine::TaskEnvFree
-        | Routine::Lift => memory::define(lo, fx, routine),
+        | Routine::Lift
+        | Routine::FreeChunks => memory::define(lo, fx, routine),
         Routine::Hold | Routine::Unhold | Routine::Rehome => holdings::define(lo, fx, routine),
         Routine::MintRoot
         | Routine::Derive

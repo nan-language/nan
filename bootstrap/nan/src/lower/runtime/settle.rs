@@ -15,7 +15,7 @@ use super::super::supplied::tasks::cowns;
 use super::super::{CALL_CONV, Lowering};
 use super::regions::WAITING;
 use super::tasks::{self, domain, kind, operation, run, task};
-use super::{Routine, fetch_add, holdings, memory, serial, state, tables};
+use super::{Routine, fetch_add, holdings, serial, state, tables};
 
 /// The offsets of a wait record's fields: the glue withdrawing the wait, given the record and
 /// the waiting task, the structure waited in, the waiting node and the record of the wait it
@@ -95,7 +95,7 @@ fn settle(lo: &mut Lowering, fx: &mut Fx, abandoned: Value) {
 /// Ends an abandoned domain: releases its holdings, then frees its chunks.
 fn end(lo: &mut Lowering, fx: &mut Fx, domain: Value) {
     holdings::release_all(lo, fx, domain);
-    memory::free_chunks(lo, fx, domain);
+    lo.call_routine(fx, Routine::FreeChunks, &[domain]);
 }
 
 /// Runs `visit` on each task of the chain of stopped tasks from `first`, reading each task's

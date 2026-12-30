@@ -160,7 +160,7 @@ fn paced(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
         &[PTR],
         |_, fx| {
             let end = timers::on_grid(fx, minted, minted, resolution, at);
-            vec![timers::due_after(fx, minted, end)]
+            vec![moment_of(fx, minted, end)]
         },
         |lo, fx| vec![lo.now_ns(fx)],
     )[0];
@@ -190,10 +190,7 @@ fn deadline_ns(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
         |fx| vec![fx.int(types::I8, 0), fx.ptr(0)],
     );
     let present = fx.b.ins().band(live, found[0]);
-    let before = fx.b.ins().icmp(IntCC::UnsignedLessThan, found[1], minted);
-    let elapsed = fx.b.ins().isub(found[1], minted);
-    let zero = fx.ptr(0);
-    let elapsed = fx.b.ins().select(before, zero, elapsed);
+    let elapsed = reading_at(fx, minted, found[1]);
     let reading = round_down(fx, resolution, elapsed);
     let option = supply.abi.result.clone();
     let layout = lo.layout(&option);
@@ -203,6 +200,35 @@ fn deadline_ns(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     lo.write_option(fx, &option, slot, present, Held::Scalar(reading));
     let held = lo.held_at(fx, &option, slot);
     supply.ret(lo, fx, held);
+}
+
+/// The nanosecond of the clock that delays count at which a clock whose readings count from
+/// `origin`, negative when they run ahead of that clock, reads `reading`, the first or the latest
+/// one when it is outside them.
+fn moment_of(fx: &mut Fx, origin: Value, reading: Value) -> Value {
+    let after = timers::due_after(fx, origin, reading);
+    let lead = fx.b.ins().ineg(origin);
+    let within = ns_since(fx, lead, reading);
+    let ahead = fx.b.ins().icmp_imm_s(IntCC::SignedLessThan, origin, 0);
+    fx.b.ins().select(ahead, within, after)
+}
+
+/// What a clock whose readings count from `origin`, as `moment_of` takes it, reads at `moment`,
+/// zero before it counts.
+fn reading_at(fx: &mut Fx, origin: Value, moment: Value) -> Value {
+    let elapsed = ns_since(fx, origin, moment);
+    let lead = fx.b.ins().ineg(origin);
+    let led = timers::due_after(fx, moment, lead);
+    let ahead = fx.b.ins().icmp_imm_s(IntCC::SignedLessThan, origin, 0);
+    fx.b.ins().select(ahead, led, elapsed)
+}
+
+/// The nanoseconds from `start` to `end`, zero when `end` comes first.
+fn ns_since(fx: &mut Fx, start: Value, end: Value) -> Value {
+    let before = fx.b.ins().icmp(IntCC::UnsignedLessThan, end, start);
+    let elapsed = fx.b.ins().isub(end, start);
+    let zero = fx.ptr(0);
+    fx.b.ins().select(before, zero, elapsed)
 }
 
 /// Makes a deadline's record the running task's innermost.

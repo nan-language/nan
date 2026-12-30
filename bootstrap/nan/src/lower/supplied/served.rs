@@ -29,22 +29,42 @@ pub mod record {
 }
 
 /// `C.served(service)`: an entry of a kind deriving from the entry of the capability kind
-/// `service`, whose operations call its methods for a service interface; `Revoked.Stale` when
-/// `service` is stale.
+/// `service`, whose operations call its methods for a service interface, a `Clock`'s readings
+/// counting as the kind's do at the call; `Revoked.Stale` when `service` is stale.
 pub fn served(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, kind: i64, interface: &str) -> bool {
     let service_ty = supply.type_arg(0);
     let service = fx.load(PTR, supply.param(0).address(), 0);
-    let interface = service_interface(lo, interface);
-    let (table, _) = lo.dyn_table(&service_ty, interface, &no_args());
+    let (table, _) = lo.dyn_table(&service_ty, service_interface(lo, interface), &no_args());
     let table = lo.data_ref(fx, table);
     let table = fx.b.ins().symbol_value(PTR, table);
-    let derived = tables::served(lo, fx, kind, service, table);
+    let origin = (kind == tables::kind::CLOCK).then(|| clock_origin(lo, fx, service, table));
+    let derived = tables::served(lo, fx, kind, origin, service, table);
     let stale = fx.b.ins().icmp_imm_s(IntCC::Equal, derived, -1);
     fx.when(stale, |fx| fail_with(lo, fx, supply, "Revoked"));
     let sret = supply.sret.expect("a capability's address");
     fx.store(derived, sret, 0);
     supply.done(lo, fx);
     true
+}
+
+/// The nanosecond of the clock that delays count from which the readings of the kind of `service`
+/// count, before that clock started when they run ahead of it; now when it gives none.
+fn clock_origin(lo: &mut Lowering, fx: &mut Fx, service: Value, table: Value) -> Value {
+    let (live, _) = tables::snapshot(lo, fx, service);
+    let reading = fx.choose_in(
+        lo,
+        live,
+        &[PTR],
+        |lo, fx| {
+            let called = call(lo, fx, "ClockService", "elapsed_ns", (service, table), &[]);
+            let failed = called.failed.expect("a method that may fail");
+            let zero = fx.ptr(0);
+            vec![fx.b.ins().select(failed, zero, called.result.scalar())]
+        },
+        |_, fx| vec![fx.ptr(0)],
+    )[0];
+    let now = lo.now_ns(fx);
+    fx.b.ins().isub(now, reading)
 }
 
 fn service_interface(lo: &Lowering, name: &str) -> ItemId {

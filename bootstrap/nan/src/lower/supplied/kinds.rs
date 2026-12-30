@@ -125,7 +125,7 @@ fn crossing_handle(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let (table, _) = lo.dyn_table(&service_ty, crossing, &no_args());
     let table = lo.data_ref(fx, table);
     let table = fx.b.ins().symbol_value(PTR, table);
-    let derived = tables::served(lo, fx, kind::CROSSED, service, table);
+    let derived = tables::served(lo, fx, kind::CROSSED, None, service, table);
     let stale = fx.b.ins().icmp_imm_s(IntCC::Equal, derived, -1);
     fx.when(stale, |fx| fail_with(lo, fx, supply, "Revoked"));
     let sret = supply.sret.expect("a handle's address");

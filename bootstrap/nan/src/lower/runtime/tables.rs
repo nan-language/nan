@@ -660,8 +660,16 @@ pub fn denied(lo: &mut Lowering, fx: &mut Fx) -> Value {
 }
 
 /// The handle of a new entry of a kind deriving from the live entry of `service`, holding that
-/// handle and the address of a method table, a `Clock`'s minted now; -1 when `service` is stale.
-pub fn served(lo: &mut Lowering, fx: &mut Fx, kind: i64, service: Value, table: Value) -> Value {
+/// handle and the address of a method table, a `Clock`'s readings counting from `origin`; -1 when
+/// `service` is stale.
+pub fn served(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    kind: i64,
+    origin: Option<Value>,
+    service: Value,
+    table: Value,
+) -> Value {
     let (service_at, table_at) = match kind {
         kind::FS | kind::NET => (entry::STATE, entry::TABLE),
         kind::CLOCK | kind::WALL => (CLOCK_SERVICE, CLOCK_SERVICE + 8),
@@ -680,9 +688,8 @@ pub fn served(lo: &mut Lowering, fx: &mut Fx, kind: i64, service: Value, table: 
             let kind_value = fx.ptr(kind as u64);
             let handle = new_entry(lo, fx, kind_value);
             let record = entry_at(lo, fx, handle);
-            if kind == kind::CLOCK {
-                let now = lo.now_ns(fx);
-                fx.store(now, record, entry::STATE);
+            if let Some(origin) = origin {
+                fx.store(origin, record, entry::STATE);
             }
             fx.store(service, record, service_at);
             fx.store(table, record, table_at);

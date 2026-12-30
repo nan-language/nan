@@ -18,8 +18,8 @@ struct ServingKind derives Copy {
 } ServingKind
 
 /// `C.served(service)`: an entry of a kind deriving from the entry of the capability kind
-/// `service`, whose operations call its methods for a service interface; `Revoked.Stale` when
-/// `service` is stale.
+/// `service`, whose operations call its methods for a service interface, a `Clock`'s readings
+/// counting as the kind's do at the call; `Revoked.Stale` when `service` is stale.
 fn served_capability(mut lo: Lowering, mut fx: Fx, supply: Supply, kind: i64, interface_name: Str) -> bool {
     let service_ty = supply.type_arg(lo, index: 0)
     let service = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
@@ -27,7 +27,11 @@ fn served_capability(mut lo: Lowering, mut fx: Fx, supply: Supply, kind: i64, in
     let DynTable(id: table_id, methods: _) = mut lo.dyn_table(service_ty, interface_item, args: ty::Args.none())
     let table_global = mut lo.data_ref(mut fx, id: table_id)
     let table = mut fx.b.symbol_value(PTR, global_value: table_global)
-    let derived = tables_served(mut lo, mut fx, kind, service, table)
+    var origin: Option[clif::Value] = None
+    if kind == TABLES_KIND_CLOCK {
+        origin = Some(clock_origin(mut lo, mut fx, kind: ServingKind(service: service, table: table)))
+    }
+    let derived = tables_served(mut lo, mut fx, kind, origin, service, table)
     let stale = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: derived, y: -1)
     mut fx.if_true(stale, then: fn[mut lo](mut fx1: Fx) {
         fail_with(mut lo, fx: mut fx1, supply, variant: "Revoked")
@@ -40,6 +44,25 @@ fn served_capability(mut lo: Lowering, mut fx: Fx, supply: Supply, kind: i64, in
     supply.done(mut lo, mut fx)
     return true
 } served_capability
+
+/// The nanosecond of the clock that delays count from which the readings of a kind count, before
+/// that clock started when they run ahead of it; now when it gives none.
+fn clock_origin(mut lo: Lowering, mut fx: Fx, kind: ServingKind) -> clif::Value {
+    let entry = snapshot(mut lo, mut fx, handle: kind.service)
+    let reading = mut fx.choose_in(mut lo, condition: entry.live, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let called = served_call(mut lo1, fx: mut fx1, interface_name: "ClockService", method: "elapsed_ns", kind, args: mem::List[Held].empty(fx1.alloc).view())
+        let Some(failed) = called.failed else {
+            expect false
+            return mem::List[clif::Value].empty(fx1.alloc)
+        }
+        let zero = mut fx1.ptr(0)
+        return fx1.list1(mut fx1.b.select(failed, x: zero, y: called.result.scalar_value()))
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return fx1.list1(mut fx1.ptr(0))
+    })
+    let now = mut lo.now_ns(mut fx)
+    return mut fx.b.isub(now, y: reading[0])
+} clock_origin
 
 fn served_interface(lo: Lowering, name: Str) -> ty::ItemId {
     let Some(interface_item) = lo.ck.db().std_item("sys", name) else {

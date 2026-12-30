@@ -149,7 +149,7 @@ fn deadlines_paced(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let at = supply.param(1).scalar_value()
     let dues = mut fx.choose_in(mut lo, condition: entry.live, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         let end = on_grid(mut fx1, now: minted, origin: minted, resolution, ns: at)
-        return fx1.list1(due_after(mut fx1, now: minted, delay: end))
+        return fx1.list1(moment_of(mut fx1, origin: minted, reading: end))
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         return fx1.list1(mut lo1.now_ns(mut fx1))
     })
@@ -184,10 +184,7 @@ fn deadlines_deadline_ns(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     })
     expect found.len() > 1
     let present = mut fx.b.band(entry.live, y: found[0])
-    let before = mut fx.b.icmp(clif::IntCC.UnsignedLessThan, x: found[1], y: minted)
-    let since = mut fx.b.isub(found[1], y: minted)
-    let zero = mut fx.ptr(0)
-    let elapsed = mut fx.b.select(before, x: zero, y: since)
+    let elapsed = reading_at(mut fx, origin: minted, moment: found[1])
     let reading = round_down(mut fx, resolution, reading: elapsed)
     let option = supply.abi.result
     let laid = mut lo.layout_of(option)
@@ -199,6 +196,35 @@ fn deadlines_deadline_ns(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let held = mut lo.held_at(mut fx, ty: option, address: slot)
     supply.ret(mut lo, mut fx, held)
 } deadlines_deadline_ns
+
+/// The nanosecond of the clock that delays count at which a clock whose readings count from
+/// `origin`, negative when they run ahead of that clock, reads `reading`, the first or the latest
+/// one when it is outside them.
+fn moment_of(mut fx: Fx, origin: clif::Value, reading: clif::Value) -> clif::Value {
+    let after = due_after(mut fx, now: origin, delay: reading)
+    let lead = mut fx.b.ineg(origin)
+    let within = ns_since(mut fx, start: lead, end: reading)
+    let ahead = mut fx.b.icmp_imm_s(clif::IntCC.SignedLessThan, x: origin, y: 0)
+    return mut fx.b.select(ahead, x: within, y: after)
+} moment_of
+
+/// What a clock whose readings count from `origin`, as `moment_of` takes it, reads at `moment`,
+/// zero before it counts.
+fn reading_at(mut fx: Fx, origin: clif::Value, moment: clif::Value) -> clif::Value {
+    let elapsed = ns_since(mut fx, start: origin, end: moment)
+    let lead = mut fx.b.ineg(origin)
+    let led = due_after(mut fx, now: moment, delay: lead)
+    let ahead = mut fx.b.icmp_imm_s(clif::IntCC.SignedLessThan, x: origin, y: 0)
+    return mut fx.b.select(ahead, x: led, y: elapsed)
+} reading_at
+
+/// The nanoseconds from `start` to `end`, zero when `end` comes first.
+fn ns_since(mut fx: Fx, start: clif::Value, end: clif::Value) -> clif::Value {
+    let before = mut fx.b.icmp(clif::IntCC.UnsignedLessThan, x: end, y: start)
+    let elapsed = mut fx.b.isub(end, y: start)
+    let zero = mut fx.ptr(0)
+    return mut fx.b.select(before, x: zero, y: elapsed)
+} ns_since
 
 /// Makes a deadline's record the running task's innermost.
 fn push_deadline(mut lo: Lowering, mut fx: Fx, deadline: clif::Value) {

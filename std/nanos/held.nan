@@ -23,7 +23,7 @@ pub fn hold_isolated[T, E](space: Isolation, job: sys::load::Isolated, component
             return
         }
         let id = space.number()
-        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), placed: Some(Placement(door: space.way, id: id)), alloc)
+        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: space.clock, placed: Some(Placement(door: space.way, id: id)), alloc)
         let abandoning = instance.abandoner.share()
         let back = giving_back.split()
         discard s.spawn(fn[take from, take name, take launch, take ending, take last, take abandoning, take drawn_from, take back]() fails task::Cancelled uses wait {
@@ -91,7 +91,7 @@ struct Relays {
 /// abandons the instance, which ends abandoned.
 fn relayed(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take input: mem::Bytes, take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Result[Ended, sys::load::LoadError] fails task::Cancelled uses wait {
     let table = isolation.door.contents().table
-    let Launch(checkpoint: _, runner: _, requests: requests, calls: calls, answers: answers) = launch
+    let Launch(checkpoint: _, runner: _, pace: _, requests: requests, calls: calls, answers: answers) = launch
     let task::Channel(sender: down, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc)
     let task::Channel(sender: parking, receiver: parked) = task::Channel[u8].bounded(1, alloc)
     let allocs = task::Cown.of(mem::Map[u64, mem::Alloc].empty(alloc), alloc)
@@ -209,9 +209,9 @@ fn asked_down(take requests: task::Receiver[Asked], out: task::Sender[mem::Bytes
             discard attempt await out.send(framed(Down.Release, alloc))
             return
         }
-        let Asked(id: id, request: request) = asked
+        let Asked(id: id, deadline_ns: deadline_ns, request: request) = asked
         let Ordered(order: order, stop: stop) = ordered(take request)
-        discard attempt await out.send(framed(Down.Ask(Asking(id: id, order: order)), alloc))
+        discard attempt await out.send(framed(Down.Ask(Asking(id: id, deadline_ns: deadline_ns, order: order)), alloc))
         let Some(watching) = stop else {
             continue
         }
@@ -458,6 +458,8 @@ fn answer_of(take sent: Sent, table: Table, alloc: mem::Alloc) -> Answer {
     match sent {
         Sent.Done => return Answer.Done
         Sent.Flag(flag) => return Answer.Flag(flag)
+        Sent.Handled(None) => return Answer.Handled(None)
+        Sent.Handled(Some(Handling(header: header, operation: operation))) => return Answer.Handled(Some(sys::Handled(header: header_of(header), operation: operation)))
         Sent.Stepped(None) => return Answer.Stepped(None)
         Sent.Stepped(Some(Stepping(header: header, operation: operation, call: made))) => {
             let handled = sys::Handled(header: header_of(header), operation: operation)
@@ -538,9 +540,11 @@ enum Down derives Encode {
     Ported(PortReply)
 } Down
 
-/// A request of an instance's holder and the number of its wait.
+/// A request of an instance's holder, the number of its wait, and the deadline of the task asking it
+/// on the clock of the isolation.
 struct Asking derives Encode {
     id: u64
+    deadline_ns: Option[u64]
     order: Order
 } Asking
 
@@ -652,6 +656,7 @@ struct Carrying derives Encode {
 enum Sent derives Encode {
     Done
     Flag(bool)
+    Handled(Option[Handling])
     Stepped(Option[Stepping])
     Taken(Option[Taking])
     HeldTasks(mem::List[HeldKey])
@@ -664,6 +669,13 @@ enum Sent derives Encode {
     Postponed
     Refused(Refusal)
 } Sent
+
+/// What a step of an instance gives as its space sends it: the bytes of the header of the message
+/// handled and its operation's number.
+struct Handling derives Encode {
+    header: Option[Array[u8, 32]]
+    operation: u16
+} Handling
 
 /// A message an instance handled as its space sends it: the bytes of its header, its operation's
 /// number and the call it makes.
@@ -922,7 +934,7 @@ fn served_instance(job: sys::load::Job, port: Port, base: Remote, runner: u64, d
         Ok(served) => served
         Err(_) => sys::Runner.denied()
     }
-    let launch = Launch(checkpoint: take checkpoint, runner: acting, requests: take asked, calls: take called, answers: take answers)
+    let launch = Launch(checkpoint: take checkpoint, runner: acting, pace: granted.clock, requests: take asked, calls: take called, answers: take answers)
     var entered = Some(Entered(world: take world, launch: take launch))
     var telling = Some(take told)
     var relaying = Some(Relaying(requests: take requests, calls: take calls, answered: take answered, outgoing: take outgoing))
@@ -942,7 +954,7 @@ fn served_instance(job: sys::load::Job, port: Port, base: Remote, runner: u64, d
         let answering_across = bridges.share()
         let bridging = inbox.split()
         discard s.spawn(fn[take down, take inbox, take replies]() fails task::Cancelled uses wait {
-            try await relayed_in(port, requests: take down, calls: take inbox, base, waits: replies, exec, alloc)
+            try await relayed_in(port, requests: take down, calls: take inbox, base, waits: replies, lead: lead_over(granted.clock), exec, alloc)
         })
         discard s.spawn(fn[take answering, take framing, take answering_across]() fails task::Cancelled uses wait {
             try await relayed_out(answered: take answering, up: framing, base, runner, bridges: answering_across, alloc)
@@ -962,9 +974,10 @@ fn served_instance(job: sys::load::Job, port: Port, base: Remote, runner: u64, d
 /// Gives the instance each request and call the kernel sends over `port`, each request through a
 /// task of its own so that the end of a wait sent after it is never held up behind it, and each
 /// call with the handles the runtime holds through `base` for what the kernel carried into the
-/// space's table; ends each wait whose end the kernel sends, gives each reply to a call through a
+/// space's table; the deadline of a request, on the kernel's clock, is `lead` nanoseconds less on the
+/// runtime's; ends each wait whose end the kernel sends, gives each reply to a call through a
 /// port to its wait in `waits`, and returns once the kernel releases the instance.
-fn relayed_in(port: Port, take requests: task::Sender[Asked], take calls: task::Sender[Called], base: Remote, waits: task::Cown[PortWaits], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+fn relayed_in(port: Port, take requests: task::Sender[Asked], take calls: task::Sender[Called], base: Remote, waits: task::Cown[PortWaits], lead: u64, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     var buffer = mem::Bytes.zeroed(usize.widen(RING_BYTES), alloc)
     var pending = mem::Bytes.empty(alloc)
     var stops = mem::Map[u64, task::Sender[u8]].empty(alloc)
@@ -988,11 +1001,15 @@ fn relayed_in(port: Port, take requests: task::Sender[Asked], take calls: task::
                     return
                 }
                 match down {
-                    Down.Ask(Asking(id: id, order: order)) => {
+                    Down.Ask(Asking(id: id, deadline_ns: deadline_ns, order: order)) => {
+                        let due_ns: Option[u64] = match deadline_ns {
+                            Some(at) => Some(at.saturating_sub(lead))
+                            None => None
+                        }
                         let request = requested(order, id, mut stops, alloc)
                         let sender = requests.split()
                         discard s.spawn(fn[take request, take sender]() fails task::Cancelled uses wait {
-                            discard attempt await sender.send(Asked(id: id, request: take request))
+                            discard attempt await sender.send(Asked(id: id, deadline_ns: due_ns, request: take request))
                         })
                     }
                     Down.Stop(id) => {
@@ -1008,6 +1025,15 @@ fn relayed_in(port: Port, take requests: task::Sender[Asked], take calls: task::
         }
     })
 } relayed_in
+
+/// How many nanoseconds the clock of a space's kernel reads ahead of `clock`, its runtime's; 0 when
+/// that clock is stale.
+fn lead_over(clock: sys::Clock) -> u64 {
+    return match attempt clock.elapsed_ns() {
+        Ok(elapsed) => now().saturating_sub(elapsed)
+        Err(_) => 0
+    }
+} lead_over
 
 /// Gives the reply to a call through a port to the wait of its number in `waits`.
 fn port_replied(take reply: PortReply, waits: task::Cown[PortWaits]) fails task::Cancelled uses wait {
@@ -1341,6 +1367,8 @@ fn sent_of(take answer: Answer, base: Remote, alloc: mem::Alloc) -> Sent {
     match answer {
         Answer.Done => return Sent.Done
         Answer.Flag(flag) => return Sent.Flag(flag)
+        Answer.Handled(None) => return Sent.Handled(None)
+        Answer.Handled(Some(handled)) => return Sent.Handled(Some(Handling(header: header_bytes(handled.header), operation: handled.operation)))
         Answer.Stepped(None) => return Sent.Stepped(None)
         Answer.Stepped(Some(Stepped(handled: handled, encoding: encoding))) => {
             return Sent.Stepped(Some(Stepping(header: header_bytes(handled.header), operation: handled.operation, call: naming_of(encoding, base, alloc))))

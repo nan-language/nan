@@ -20467,7 +20467,7 @@ const TEXT_NANOS_HELD: Str =
     \\            return
     \\        }
     \\        let id = space.number()
-    \\        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), placed: Some(Placement(door: space.way, id: id)), alloc)
+    \\        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: space.clock, placed: Some(Placement(door: space.way, id: id)), alloc)
     \\        let abandoning = instance.abandoner.share()
     \\        let back = giving_back.split()
     \\        discard s.spawn(fn[take from, take name, take launch, take ending, take last, take abandoning, take drawn_from, take back]() fails task::Cancelled uses wait {
@@ -20535,7 +20535,7 @@ const TEXT_NANOS_HELD: Str =
     \\/// abandons the instance, which ends abandoned.
     \\fn relayed(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take input: mem::Bytes, take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Result[Ended, sys::load::LoadError] fails task::Cancelled uses wait {
     \\    let table = isolation.door.contents().table
-    \\    let Launch(checkpoint: _, runner: _, requests: requests, calls: calls, answers: answers) = launch
+    \\    let Launch(checkpoint: _, runner: _, pace: _, requests: requests, calls: calls, answers: answers) = launch
     \\    let task::Channel(sender: down, receiver: outgoing) = task::Channel[mem::Bytes].bounded(QUEUED_CALLS, alloc)
     \\    let task::Channel(sender: parking, receiver: parked) = task::Channel[u8].bounded(1, alloc)
     \\    let allocs = task::Cown.of(mem::Map[u64, mem::Alloc].empty(alloc), alloc)
@@ -20653,9 +20653,9 @@ const TEXT_NANOS_HELD: Str =
     \\            discard attempt await out.send(framed(Down.Release, alloc))
     \\            return
     \\        }
-    \\        let Asked(id: id, request: request) = asked
+    \\        let Asked(id: id, deadline_ns: deadline_ns, request: request) = asked
     \\        let Ordered(order: order, stop: stop) = ordered(take request)
-    \\        discard attempt await out.send(framed(Down.Ask(Asking(id: id, order: order)), alloc))
+    \\        discard attempt await out.send(framed(Down.Ask(Asking(id: id, deadline_ns: deadline_ns, order: order)), alloc))
     \\        let Some(watching) = stop else {
     \\            continue
     \\        }
@@ -20902,6 +20902,8 @@ const TEXT_NANOS_HELD: Str =
     \\    match sent {
     \\        Sent.Done => return Answer.Done
     \\        Sent.Flag(flag) => return Answer.Flag(flag)
+    \\        Sent.Handled(None) => return Answer.Handled(None)
+    \\        Sent.Handled(Some(Handling(header: header, operation: operation))) => return Answer.Handled(Some(sys::Handled(header: header_of(header), operation: operation)))
     \\        Sent.Stepped(None) => return Answer.Stepped(None)
     \\        Sent.Stepped(Some(Stepping(header: header, operation: operation, call: made))) => {
     \\            let handled = sys::Handled(header: header_of(header), operation: operation)
@@ -20982,9 +20984,11 @@ const TEXT_NANOS_HELD: Str =
     \\    Ported(PortReply)
     \\} Down
     \\
-    \\/// A request of an instance's holder and the number of its wait.
+    \\/// A request of an instance's holder, the number of its wait, and the deadline of the task asking it
+    \\/// on the clock of the isolation.
     \\struct Asking derives Encode {
     \\    id: u64
+    \\    deadline_ns: Option[u64]
     \\    order: Order
     \\} Asking
     \\
@@ -21096,6 +21100,7 @@ const TEXT_NANOS_HELD: Str =
     \\enum Sent derives Encode {
     \\    Done
     \\    Flag(bool)
+    \\    Handled(Option[Handling])
     \\    Stepped(Option[Stepping])
     \\    Taken(Option[Taking])
     \\    HeldTasks(mem::List[HeldKey])
@@ -21108,6 +21113,13 @@ const TEXT_NANOS_HELD: Str =
     \\    Postponed
     \\    Refused(Refusal)
     \\} Sent
+    \\
+    \\/// What a step of an instance gives as its space sends it: the bytes of the header of the message
+    \\/// handled and its operation's number.
+    \\struct Handling derives Encode {
+    \\    header: Option[Array[u8, 32]]
+    \\    operation: u16
+    \\} Handling
     \\
     \\/// A message an instance handled as its space sends it: the bytes of its header, its operation's
     \\/// number and the call it makes.
@@ -21366,7 +21378,7 @@ const TEXT_NANOS_HELD: Str =
     \\        Ok(served) => served
     \\        Err(_) => sys::Runner.denied()
     \\    }
-    \\    let launch = Launch(checkpoint: take checkpoint, runner: acting, requests: take asked, calls: take called, answers: take answers)
+    \\    let launch = Launch(checkpoint: take checkpoint, runner: acting, pace: granted.clock, requests: take asked, calls: take called, answers: take answers)
     \\    var entered = Some(Entered(world: take world, launch: take launch))
     \\    var telling = Some(take told)
     \\    var relaying = Some(Relaying(requests: take requests, calls: take calls, answered: take answered, outgoing: take outgoing))
@@ -21386,7 +21398,7 @@ const TEXT_NANOS_HELD: Str =
     \\        let answering_across = bridges.share()
     \\        let bridging = inbox.split()
     \\        discard s.spawn(fn[take down, take inbox, take replies]() fails task::Cancelled uses wait {
-    \\            try await relayed_in(port, requests: take down, calls: take inbox, base, waits: replies, exec, alloc)
+    \\            try await relayed_in(port, requests: take down, calls: take inbox, base, waits: replies, lead: lead_over(granted.clock), exec, alloc)
     \\        })
     \\        discard s.spawn(fn[take answering, take framing, take answering_across]() fails task::Cancelled uses wait {
     \\            try await relayed_out(answered: take answering, up: framing, base, runner, bridges: answering_across, alloc)
@@ -21406,9 +21418,10 @@ const TEXT_NANOS_HELD: Str =
     \\/// Gives the instance each request and call the kernel sends over `port`, each request through a
     \\/// task of its own so that the end of a wait sent after it is never held up behind it, and each
     \\/// call with the handles the runtime holds through `base` for what the kernel carried into the
-    \\/// space's table; ends each wait whose end the kernel sends, gives each reply to a call through a
+    \\/// space's table; the deadline of a request, on the kernel's clock, is `lead` nanoseconds less on the
+    \\/// runtime's; ends each wait whose end the kernel sends, gives each reply to a call through a
     \\/// port to its wait in `waits`, and returns once the kernel releases the instance.
-    \\fn relayed_in(port: Port, take requests: task::Sender[Asked], take calls: task::Sender[Called], base: Remote, waits: task::Cown[PortWaits], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\fn relayed_in(port: Port, take requests: task::Sender[Asked], take calls: task::Sender[Called], base: Remote, waits: task::Cown[PortWaits], lead: u64, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var buffer = mem::Bytes.zeroed(usize.widen(RING_BYTES), alloc)
     \\    var pending = mem::Bytes.empty(alloc)
     \\    var stops = mem::Map[u64, task::Sender[u8]].empty(alloc)
@@ -21432,11 +21445,15 @@ const TEXT_NANOS_HELD: Str =
     \\                    return
     \\                }
     \\                match down {
-    \\                    Down.Ask(Asking(id: id, order: order)) => {
+    \\                    Down.Ask(Asking(id: id, deadline_ns: deadline_ns, order: order)) => {
+    \\                        let due_ns: Option[u64] = match deadline_ns {
+    \\                            Some(at) => Some(at.saturating_sub(lead))
+    \\                            None => None
+    \\                        }
     \\                        let request = requested(order, id, mut stops, alloc)
     \\                        let sender = requests.split()
     \\                        discard s.spawn(fn[take request, take sender]() fails task::Cancelled uses wait {
-    \\                            discard attempt await sender.send(Asked(id: id, request: take request))
+    \\                            discard attempt await sender.send(Asked(id: id, deadline_ns: due_ns, request: take request))
     \\                        })
     \\                    }
     \\                    Down.Stop(id) => {
@@ -21452,6 +21469,15 @@ const TEXT_NANOS_HELD: Str =
     \\        }
     \\    })
     \\} relayed_in
+    \\
+    \\/// How many nanoseconds the clock of a space's kernel reads ahead of `clock`, its runtime's; 0 when
+    \\/// that clock is stale.
+    \\fn lead_over(clock: sys::Clock) -> u64 {
+    \\    return match attempt clock.elapsed_ns() {
+    \\        Ok(elapsed) => now().saturating_sub(elapsed)
+    \\        Err(_) => 0
+    \\    }
+    \\} lead_over
     \\
     \\/// Gives the reply to a call through a port to the wait of its number in `waits`.
     \\fn port_replied(take reply: PortReply, waits: task::Cown[PortWaits]) fails task::Cancelled uses wait {
@@ -21785,6 +21811,8 @@ const TEXT_NANOS_HELD: Str =
     \\    match answer {
     \\        Answer.Done => return Sent.Done
     \\        Answer.Flag(flag) => return Sent.Flag(flag)
+    \\        Answer.Handled(None) => return Sent.Handled(None)
+    \\        Answer.Handled(Some(handled)) => return Sent.Handled(Some(Handling(header: header_bytes(handled.header), operation: handled.operation)))
     \\        Answer.Stepped(None) => return Sent.Stepped(None)
     \\        Answer.Stepped(Some(Stepped(handled: handled, encoding: encoding))) => {
     \\            return Sent.Stepped(Some(Stepping(header: header_bytes(handled.header), operation: handled.operation, call: naming_of(encoding, base, alloc))))
@@ -22028,11 +22056,12 @@ const TEXT_NANOS_ISOLATED: Str =
     \\
     \\/// An isolated space that jobs and instances join as tasks ask: what the tasks of every isolation
     \\/// reach of it and the capability through which they reach it, whether its own tasks may ask no
-    \\/// more, and the allocator of its kernel's tasks.
+    \\/// more, the clock its runtime keeps time by, and the allocator of its kernel's tasks.
     \\pub open struct Isolation derives Send {
     \\    door: mem::Shared[Door]
     \\    way: Doorway
     \\    closed: core::atomic::AtomicBool
+    \\    clock: sys::Clock
     \\    alloc: mem::Alloc
     \\} Isolation
     \\
@@ -22315,7 +22344,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    let shared = mem::Shared.of(Door.of(services, moves: Some(take moves), alloc), alloc)
     \\    let doors = sys::Minter[Doorway, mem::Shared[Door], u64].of(shared.share(), alloc)
     \\    defer take doors.close()
-    \\    let isolation = Isolation(door: take shared, way: doors.mint(0), closed: core::atomic::AtomicBool.of(false), alloc: alloc)
+    \\    let isolation = Isolation(door: take shared, way: doors.mint(0), closed: core::atomic::AtomicBool.of(false), clock: services.clock, alloc: alloc)
     \\    var arriving = Some(take moving)
     \\    let scoped = attempt await task::scope(exec, body: fn[mut frames, mut extended, mut arriving](s: task::Scope) fails E uses wait {
     \\        let Some(moved_in) = mut arriving.extract() else {
@@ -26714,14 +26743,15 @@ const TEXT_NANOS_NANOS: Str =
     \\
     \\/// A component instance a kernel holds: the senders of its holder's requests to the task of its
     \\/// domain and of the encoded calls of its inboxes, the receiver of how it ended, the abandoner
-    \\/// running its domain, the waits for answers of its domain, and where it runs when it runs in an
-    \\/// isolated space.
+    \\/// running its domain, the waits for answers of its domain, the clock on which the deadlines of its
+    \\/// holder's tasks reach that domain, and where it runs when it runs in an isolated space.
     \\pub open linear struct Instance derives Send {
     \\    requests: task::Sender[Asked]
     \\    calls: task::Sender[Called]
     \\    outcome: task::Receiver[Ended]
     \\    abandoner: mem::Shared[sys::Abandoner]
     \\    waits: task::Cown[Waits]
+    \\    pace: sys::Clock
     \\    placed: Option[Placement]
     \\    alloc: mem::Alloc
     \\} Instance
@@ -26767,13 +26797,19 @@ const TEXT_NANOS_NANOS: Str =
     \\    let Some(job) = load.component(component) else {
     \\        return None
     \\    }
+    \\    let paces = sys::Minter[Pace, u8, u64].of(0, alloc)
+    \\    defer take paces.close()
+    \\    let pace = match attempt sys::Clock.served(paces.mint(0)) {
+    \\        Ok(served) => served
+    \\        Err(_) => world.clock
+    \\    }
     \\    var given = Some(Given(world: take world, checkpoint: take checkpoint))
     \\    var result: Option[T] = None
     \\    try await task::scope(exec, body: fn[mut given, mut result](s: task::Scope) fails E uses wait {
     \\        let Some(Given(world: granted, checkpoint: from)) = mut given.extract() else {
     \\            return
     \\        }
-    \\        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: take from, runner, placed: None, alloc)
+    \\        let Opened(instance: instance, launch: launch, ending: ending, last: last) = opened(s, checkpoint: take from, runner, pace, placed: None, alloc)
     \\        let running = instance.abandoner.share()
     \\        discard s.spawn(fn[take granted, take launch, take running, take ending, take last]() fails task::Cancelled uses wait limits stack 16_384 {
     \\            let ran = attempt await running.contents().run_sized(fn[take granted, take launch]() -> Ended fails task::Cancelled uses wait limits stack 4_096 {
@@ -26791,6 +26827,22 @@ const TEXT_NANOS_NANOS: Str =
     \\    return result
     \\} hold
     \\
+    \\/// A clock carrying the deadlines of an instance's holder to the instance's task in the same space:
+    \\/// a deadline set on it is read on it as it was set, and it gives no reading.
+    \\struct Pace {
+    \\} Pace
+    \\
+    \\impl Pace: sys::Kind[u8, u64]
+    \\
+    \\impl Pace: sys::ClockService
+    \\
+    \\fn Pace.elapsed_ns(self) -> u64 fails sys::Revoked limits stack 1_024 {
+    \\    fail sys::Revoked.Stale
+    \\} Pace.elapsed_ns
+    \\
+    \\fn Pace.sleep_ns(self, ns: u64) limits stack 1_024 {
+    \\} Pace.sleep_ns
+    \\
     \\pub fn Instance.domain(self) -> mem::Shared[sys::Abandoner] {
     \\    return self.abandoner.share()
     \\} Instance.domain
@@ -26799,8 +26851,11 @@ const TEXT_NANOS_NANOS: Str =
     \\    return Inbox(calls: self.calls.split(), waits: self.waits.share(), placed: self.placed, alloc: self.alloc)
     \\} Instance.inbox
     \\
-    \\pub fn Instance.step(mut self) -> bool fails InstanceError uses wait {
-    \\    return try await self.flag(Request.Step)
+    \\pub fn Instance.step(mut self) -> Option[sys::Handled] fails InstanceError uses wait {
+    \\    let Answer.Handled(handled) = try await self.ask(Request.Step) else {
+    \\        fail InstanceError.Ended
+    \\    }
+    \\    return handled
     \\} Instance.step
     \\
     \\pub fn Instance.step_encoded(mut self) -> Option[Stepped] fails InstanceError uses wait {
@@ -26889,7 +26944,7 @@ const TEXT_NANOS_NANOS: Str =
     \\} Instance.wake
     \\
     \\pub fn Instance.end(take self) -> Ended fails task::Cancelled uses wait {
-    \\    let Instance(requests: requests, calls: calls, outcome: outcome, abandoner: _, waits: _, placed: _, alloc: alloc) = self
+    \\    let Instance(requests: requests, calls: calls, outcome: outcome, abandoner: _, waits: _, pace: _, placed: _, alloc: alloc) = self
     \\    discard requests
     \\    discard calls
     \\    var last: Option[Ended] = None
@@ -26903,7 +26958,7 @@ const TEXT_NANOS_NANOS: Str =
     \\} Instance.end
     \\
     \\pub fn Instance.abandon(take self) {
-    \\    let Instance(requests: _, calls: _, outcome: _, abandoner: abandoner, waits: _, placed: _, alloc: _) = self
+    \\    let Instance(requests: _, calls: _, outcome: _, abandoner: abandoner, waits: _, pace: _, placed: _, alloc: _) = self
     \\    abandoner.contents().trigger()
     \\} Instance.abandon
     \\
@@ -26951,9 +27006,10 @@ const TEXT_NANOS_NANOS: Str =
     \\    last: task::Sender[Ended]
     \\} Opened
     \\
-    \\/// Opens an instance that resumes from `checkpoint`, running where `placed` says, routing the
-    \\/// answers of its domain on a task of `s` until the domain has ended.
-    \\fn opened(s: task::Scope, take checkpoint: Option[Checkpoint], runner: sys::Runner, placed: Option[Placement], alloc: mem::Alloc) -> Opened {
+    \\/// Opens an instance that resumes from `checkpoint`, running where `placed` says, `pace` carrying the
+    \\/// deadlines of its holder's tasks, routing the answers of its domain on a task of `s` until the
+    \\/// domain has ended.
+    \\fn opened(s: task::Scope, take checkpoint: Option[Checkpoint], runner: sys::Runner, pace: sys::Clock, placed: Option[Placement], alloc: mem::Alloc) -> Opened {
     \\    let task::Channel(sender: requests, receiver: asked) = task::Channel[Asked].bounded(1, alloc)
     \\    let task::Channel(sender: inbox, receiver: called) = task::Channel[Called].bounded(QUEUED_CALLS, alloc)
     \\    let task::Channel(sender: answering, receiver: answered) = task::Channel[Routed].bounded(QUEUED_CALLS, alloc)
@@ -26963,26 +27019,29 @@ const TEXT_NANOS_NANOS: Str =
     \\    discard s.spawn(fn[take answered, take routing]() fails task::Cancelled uses wait limits stack 16_384 {
     \\        try await routed(take answered, waits: routing, alloc)
     \\    })
-    \\    let instance = Instance(requests: take requests, calls: take inbox, outcome: take outcome, abandoner: mem::Shared.of(sys::Abandoner.new(), alloc), waits: take waits, placed: placed, alloc: alloc)
+    \\    let instance = Instance(requests: take requests, calls: take inbox, outcome: take outcome, abandoner: mem::Shared.of(sys::Abandoner.new(), alloc), waits: take waits, pace: pace, placed: placed, alloc: alloc)
     \\    let ending = answering.split()
-    \\    let launch = Launch(checkpoint: take checkpoint, runner: runner, requests: take asked, calls: take called, answers: take answering)
+    \\    let launch = Launch(checkpoint: take checkpoint, runner: runner, pace: pace, requests: take asked, calls: take called, answers: take answering)
     \\    return Opened(instance: take instance, launch: take launch, ending: take ending, last: take last)
     \\} opened
     \\
     \\/// What the task of an instance's domain receives beside its world: the checkpoint it resumes
-    \\/// from, none to start, the runner its component contexts act through, its holder's requests,
-    \\/// the encoded calls of its inboxes and the sender of its answers to both.
+    \\/// from, none to start, the runner its component contexts act through, the clock on which the
+    \\/// deadlines of its holder's requests are set, those requests, the encoded calls of its inboxes and
+    \\/// the sender of its answers to both.
     \\struct Launch {
     \\    checkpoint: Option[Checkpoint]
     \\    runner: sys::Runner
+    \\    pace: sys::Clock
     \\    requests: task::Receiver[Asked]
     \\    calls: task::Receiver[Called]
     \\    answers: task::Sender[Routed]
     \\} Launch
     \\
-    \\/// A request of an instance's holder, and the number of its wait.
+    \\/// A request of an instance's holder, the number of its wait, and the deadline of the task asking it.
     \\struct Asked {
     \\    id: u64
+    \\    deadline_ns: Option[u64]
     \\    request: Request
     \\} Asked
     \\
@@ -27011,6 +27070,7 @@ const TEXT_NANOS_NANOS: Str =
     \\enum Answer {
     \\    Done
     \\    Flag(bool)
+    \\    Handled(Option[sys::Handled])
     \\    Stepped(Option[Stepped])
     \\    Taken(Option[SentCall])
     \\    HeldTasks(mem::List[sys::HeldTask])
@@ -27109,7 +27169,7 @@ const TEXT_NANOS_NANOS: Str =
     \\        fail InstanceError.Ended
     \\    }
     \\    let Awaited(id: id, answers: receiver) = awaited
-    \\    match attempt await self.requests.send(Asked(id: id, request: take request)) {
+    \\    match attempt await self.requests.send(Asked(id: id, deadline_ns: task::deadline_ns(self.pace), request: take request)) {
     \\        Ok(_) => {}
     \\        Err(task::SendError.Closed) => fail InstanceError.Ended
     \\        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
@@ -27186,7 +27246,7 @@ const TEXT_NANOS_NANOS: Str =
     \\fn Hosted.run(take world: World, take launch: Launch) -> Ended fails task::Cancelled uses wait {
     \\    let alloc = world.alloc
     \\    let exec = world.exec
-    \\    let Launch(checkpoint: checkpoint, runner: runner, requests: requests, calls: calls, answers: answers) = launch
+    \\    let Launch(checkpoint: checkpoint, runner: runner, pace: pace, requests: requests, calls: calls, answers: answers) = launch
     \\    var restored: Option[S] = None
     \\    match checkpoint {
     \\        Some(given) => {
@@ -27210,7 +27270,7 @@ const TEXT_NANOS_NANOS: Str =
     \\        Err(cancelled) => return failed(take cancelled, alloc)
     \\    }
     \\    mut stepper.attach(runner)
-    \\    discard attempt await serving(mut stepper, take requests, take calls, answers, exec, alloc)
+    \\    discard attempt await serving(mut stepper, take requests, take calls, answers, pace, exec, alloc)
     \\    match attempt await take stepper.end() {
     \\        Ok(stopped) => return returned(stopped.state, alloc)
     \\        Err(cancelled) => return failed(take cancelled, alloc)
@@ -27218,9 +27278,9 @@ const TEXT_NANOS_NANOS: Str =
     \\} Hosted.run
     \\
     \\/// Serves the encoded calls `calls` carries, each on a task of its own, while carrying out the
-    \\/// requests `requests` carries, until every sender of `requests` is released, sending each answer
-    \\/// through `answers`.
-    \\fn serving[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take requests: task::Receiver[Asked], take calls: task::Receiver[Called], answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\/// requests `requests` carries, each under its deadline on `pace`, until every sender of `requests`
+    \\/// is released, sending each answer through `answers`.
+    \\fn serving[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take requests: task::Receiver[Asked], take calls: task::Receiver[Called], answers: task::Sender[Routed], pace: sys::Clock, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var asked = requests
     \\    var waiting = Some(take calls)
     \\    let out = stepper.outbox()
@@ -27236,8 +27296,14 @@ const TEXT_NANOS_NANOS: Str =
     \\            let Some(next) = try await mut asked.receive() else {
     \\                break
     \\            }
-    \\            let Asked(id: id, request: request) = next
-    \\            let given = try await carried(mut stepper, take request, exec, alloc)
+    \\            let Asked(id: id, deadline_ns: deadline_ns, request: request) = next
+    \\            var carrying = Some(take request)
+    \\            let given = try await under_deadline(pace, deadline_ns, body: fn[mut stepper, mut carrying]() -> Answer fails task::Cancelled uses wait {
+    \\                let Some(wanted) = mut carrying.extract() else {
+    \\                    return Answer.Done
+    \\                }
+    \\                return try await carried(mut stepper, request: take wanted, exec, alloc)
+    \\            })
     \\            discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: take given)))
     \\        }
     \\        s.cancel()
@@ -27289,14 +27355,20 @@ const TEXT_NANOS_NANOS: Str =
     \\    return try await sys::run_headed(given, body)
     \\} under_header
     \\
+    \\/// Calls `body` under a deadline at `deadline_ns` of `clock`, or under none of its own when
+    \\/// `deadline_ns` is none.
+    \\fn under_deadline[T, E](clock: sys::Clock, deadline_ns: Option[u64], body: fn() -> T fails E uses wait) -> T fails E uses wait {
+    \\    let Some(at_ns) = deadline_ns else {
+    \\        return try await body()
+    \\    }
+    \\    return try await task::paced(clock, at_ns, body)
+    \\} under_deadline
+    \\
     \\/// Carries out a request of an instance's holder on its stepper, giving the answer, `Done` when the
     \\/// holder ended the wait it asked for.
     \\fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take request: Request, exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
     \\    match request {
-    \\        Request.Step => {
-    \\            let handled = mut stepper.step()
-    \\            return Answer.Flag(handled.is_some())
-    \\        }
+    \\        Request.Step => return Answer.Handled(mut stepper.step())
     \\        Request.StepEncoded => {
     \\            var encoding = sys::Encoded.empty(alloc)
     \\            let Some(handled) = sys::Wire[P].step_encoded(mut stepper, out: mut encoding) else {
@@ -27662,7 +27734,7 @@ const TEXT_NANOS_NANOS: Str =
     \\    var total: u64 = 0
     \\    var ended = Ended.Undecodable
     \\    try await task::scope(world.exec, body: fn[mut total, mut ended](s: task::Scope) fails InstanceError uses wait {
-    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), placed: None, alloc: world.alloc)
+    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: world.clock, placed: None, alloc: world.alloc)
     \\        let granted = tested(world)
     \\        discard s.spawn(fn[take granted, take launch, take ending, take last]() fails task::Cancelled uses wait {
     \\            let given = try await Hosted[Count, CountedEnv, Counted].run(take granted, take launch)
@@ -27679,7 +27751,7 @@ const TEXT_NANOS_NANOS: Str =
     \\        })
     \\        try await instance.incoming()
     \\        let stepped = try await mut instance.step()
-    \\        expect stepped
+    \\        expect stepped == Some(sys::Handled(header: None, operation: 0))
     \\        let Ok(Some(reply)) = try await take answered.join() else {
     \\            expect false
     \\            return
@@ -27708,7 +27780,7 @@ const TEXT_NANOS_NANOS: Str =
     \\    let world = testing::world()
     \\    var ended = Ended.Undecodable
     \\    try await task::scope(world.exec, body: fn[mut ended](s: task::Scope) fails InstanceError uses wait {
-    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), placed: None, alloc: world.alloc)
+    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: world.clock, placed: None, alloc: world.alloc)
     \\        let granted = tested(world)
     \\        discard s.spawn(fn[take granted, take launch, take ending, take last]() fails task::Cancelled uses wait {
     \\            let given = try await Hosted[Count, CountedEnv, Counted].run(take granted, take launch)
@@ -27754,11 +27826,11 @@ const TEXT_NANOS_NANOS: Str =
     \\
     \\test requests_a_domain_never_takes_end_with_it for Instance.ask {
     \\    let world = testing::world()
-    \\    var stepped: Option[Result[bool, InstanceError]] = None
+    \\    var stepped: Option[Result[Option[sys::Handled], InstanceError]] = None
     \\    var called: Option[Result[Option[sys::Encoded], sys::CallError[Never]]] = None
     \\    var ended = Ended.Undecodable
     \\    try await task::scope(world.exec, body: fn[mut stepped, mut called, mut ended](s: task::Scope) fails task::Cancelled uses wait {
-    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), placed: None, alloc: world.alloc)
+    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: world.clock, placed: None, alloc: world.alloc)
     \\        discard s.spawn(fn[take ending, take last]() fails task::Cancelled uses wait {
     \\            discard attempt await ending.send(Routed.Ended)
     \\            discard attempt await last.send(Ended.Undecodable)
@@ -27788,7 +27860,7 @@ const TEXT_NANOS_NANOS: Str =
     \\    let world = testing::world()
     \\    var left: usize = 1
     \\    try await task::scope(world.exec, body: fn[mut left](s: task::Scope) fails InstanceError uses wait {
-    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), placed: None, alloc: world.alloc)
+    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner: sys::Runner.denied(), pace: world.clock, placed: None, alloc: world.alloc)
     \\        let granted = tested(world)
     \\        discard s.spawn(fn[take granted, take launch, take ending, take last]() fails task::Cancelled uses wait {
     \\            let given = try await Hosted[Count, CountedEnv, Counted].run(take granted, take launch)
@@ -27818,7 +27890,7 @@ const TEXT_NANOS_NANOS: Str =
     \\    let counter = minter.mint(0)
     \\    let runner = try sys::Runner.served(minter.mint(0))
     \\    try await task::scope(world.exec, body: fn(s: task::Scope) fails InstanceError uses wait {
-    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner, placed: None, alloc: world.alloc)
+    \\        let Opened(instance: opening, launch: launch, ending: ending, last: last) = opened(s, checkpoint: None, runner, pace: world.clock, placed: None, alloc: world.alloc)
     \\        let granted = tested(world)
     \\        discard s.spawn(fn[take granted, take launch, take ending, take last]() fails task::Cancelled uses wait {
     \\            let given = try await Hosted[Count, CountedEnv, Counted].run(take granted, take launch)

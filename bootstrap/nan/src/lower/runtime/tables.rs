@@ -14,19 +14,19 @@
 //! packed; its entry also counts the nanoseconds its tasks and those of the executors deriving
 //! from it ran, and names the serial executor whose turn its tasks run in, which a serial
 //! executor's entry keeps with its waiting tasks, its seed and its picks. A `Clock`
-//! entry's state is the nanosecond of the clock that delays count at which its root was minted,
-//! then its resolution in nanoseconds, zero standing for one; it also heads the deadlines in
-//! flight that `task::within` calls armed through it, linked through their timers. A
-//! `WallClock` entry's state is how many nanoseconds the wall clock reads ahead of the clock
-//! that delays count, which a host's wall clock reads from the platform instead, then its
-//! resolution. An entry of a capability kind holds its minter's state record, then its record
-//! when it fits two words, else the address of a block it owns holding the record, then the
-//! record's size in its fourth word, zero for one held in place, and after its state words the
-//! kind's method table for `sys::Crossing`, zero for a kind that does not cross. A served `Log`,
-//! `Random`, `Stdio` or crossed entry derives from an entry of the kind serving it and holds that
-//! entry's handle, then the method table of the kind for its service interface. A served `Fs` or
-//! `Net` entry holds that handle in place of its directory or network, and the method table after
-//! its state words, zero for an entry no kind serves.
+//! entry's state is the nanosecond of the clock that delays count from which its readings count,
+//! negative when they run ahead of that clock, then its resolution in nanoseconds, zero standing
+//! for one; it also heads the deadlines in flight that `task::within` calls armed through it,
+//! linked through their timers. A `WallClock` entry's state is how many nanoseconds the wall clock
+//! reads ahead of the clock that delays count, which a host's wall clock reads from the platform
+//! instead, then its resolution. An entry of a capability kind holds its minter's state record,
+//! then its record when it fits two words, else the address of a block it owns holding the record,
+//! then the record's size in its fourth word, zero for one held in place, and after its state words
+//! the kind's method table for `sys::Crossing`, zero for a kind that does not cross. A served
+//! `Log`, `Random`, `Stdio` or crossed entry derives from an entry of the kind serving it and holds
+//! that entry's handle, then the method table of the kind for its service interface. A served `Fs`
+//! or `Net` entry holds that handle in place of its directory or network, and the method table
+//! after its state words, zero for an entry no kind serves.
 
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, condcodes::IntCC, types};
 
@@ -534,7 +534,7 @@ fn expire_deadlines(lo: &mut Lowering, fx: &mut Fx, record: Value) {
 }
 
 /// Links a deadline's timer into the deadlines of its live clock entry: whether the clock is
-/// live, and the nanosecond at which its root was minted and its resolution, meaningless when
+/// live, and the nanosecond from which its readings count and its resolution, meaningless when
 /// it is stale.
 pub fn link_deadline(
     lo: &mut Lowering,

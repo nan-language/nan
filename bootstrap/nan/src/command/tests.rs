@@ -430,6 +430,27 @@ fn a_test_reaching_a_rejected_item_reports_its_errors_and_runs_nothing() {
 }
 
 #[test]
+fn a_test_reaching_an_abandoned_method_or_type_reports_its_syntax_failure_and_runs_nothing() {
+    let source = "//! Root.\n\nstruct Level {\n    held: u32\n} Level\n\nfn Level.half(self) -> u32 {\n    let = 2\n} Level.half\n\nfn half(held: u32) -> u32 = Level(held: held).half()\n\ntest halves for half {\n    expect half(4) == 2\n} halves\n";
+    let unit = "//! Marks.\n\npkg struct Mark derives Eq {\n    held u32\n} Mark\n\npkg fn held(mark: Mark) -> bool = true\n\ntest any_mark_is_held for held (mark: Mark) {\n    expect held(mark)\n} any_mark_is_held\n";
+    let scratch = Scratch::new(&[
+        ("app/package.nan", MANIFEST),
+        ("app/app.nan", source),
+        ("app/marks/marks.nan", unit),
+    ]);
+    for (test, record) in [
+        ("app::halves", "error syntax.unexpected-token app/app.nan:8"),
+        (
+            "app::marks::any_mark_is_held",
+            "error syntax.unexpected-token app/marks/marks.nan:4",
+        ),
+    ] {
+        let run = run_in(&scratch.0, &format!("test {test}"));
+        assert_eq!(records(&run.output), [record], "{}", run.output);
+    }
+}
+
+#[test]
 fn a_test_prints_the_errors_it_reaches_among_those_of_its_scope_by_line() {
     let broken = HALVES
         .replace("value / 2", "value / true")

@@ -61,6 +61,7 @@ fn Checker.report_unknown(
 /// Whether the path written over the tokens `construct` of an item, naming nothing, is looked
 /// up in a module holding an item the parse abandoned: the module its segments before the last
 /// name, or the item's module for a path of one segment or whose first segment names no module.
+/// Outside probes, it records such a lookup.
 fn Checker.path_abandoned(self, item: ty::ItemId, construct: nir::Span) -> bool {
     let db = self.db()
     var module = db.module_of(item)
@@ -104,37 +105,66 @@ fn Checker.path_abandoned(self, item: ty::ItemId, construct: nir::Span) -> bool 
         token += 2
         index += 1
     }
-    return db.module(module).abandoned
+    return self.silenced_in(item, module)
 } Checker.path_abandoned
 
-/// Whether a member of a type, naming nothing, is looked up in a module holding an item the
-/// parse abandoned: the module declaring the type or one holding an impl line targeting it.
-fn Checker.member_abandoned(self, key: TypeKey) -> bool {
+/// Whether a member of a type that an item writes, naming nothing, is looked up in a module
+/// holding an item the parse abandoned: the module declaring the type or one holding an impl line
+/// targeting it. Outside probes, it records such a lookup.
+fn Checker.member_abandoned(self, item: ty::ItemId, key: TypeKey) -> bool {
     let db = self.db()
+    var silenced = false
     match key {
         TypeKey.Item(owner) => {
-            if db.module(db.module_of(owner)).abandoned {
-                return true
-            }
+            silenced = self.silenced_in(item, module: db.module_of(owner))
         }
         else => {}
     }
     for line in self.impl_lines(key) {
-        if db.module(db.module_of(line)).abandoned {
-            return true
+        if self.silenced_in(item, module: db.module_of(line)) {
+            silenced = true
         }
     }
-    return false
+    return silenced
 } Checker.member_abandoned
 
-/// Whether a member of `ty`, naming nothing, is looked up in a module holding an item the parse
-/// abandoned.
-fn Checker.type_member_abandoned(self, ty: ty::Ty) -> bool {
+/// Whether a member of `ty` that an item writes, naming nothing, is looked up in a module holding
+/// an item the parse abandoned.
+fn Checker.type_member_abandoned(self, item: ty::ItemId, ty: ty::Ty) -> bool {
     let Some(key) = self.type_key(ty) else {
         return false
     }
-    return self.member_abandoned(key)
+    return self.member_abandoned(item, key)
 } Checker.type_member_abandoned
+
+/// A lookup of a name an item writes, naming nothing, in a module holding an item the parse
+/// abandoned.
+struct Silenced {
+    item: ty::ItemId
+    module: ty::ModuleId
+} Silenced
+
+/// Whether a module an item looks a name up in, finding nothing, holds an item the parse
+/// abandoned; outside probes, it records the lookup.
+fn Checker.silenced_in(self, item: ty::ItemId, module: ty::ModuleId) -> bool {
+    let abandoned = self.db().module(module).abandoned
+    if abandoned and self.underway.contents().muted.load() == 0 {
+        discard self.state.contents().silenced.push(Silenced(item: item, module: module))
+    }
+    return abandoned
+} Checker.silenced_in
+
+/// The modules holding an item the parse abandoned in which an item of a set, once judged, looks
+/// up a name that names nothing.
+pkg fn Checker.silenced(self, items: mem::Set[ty::ItemId]) -> mem::Set[ty::ModuleId] {
+    var modules = mem::Set[ty::ModuleId].empty(self.alloc())
+    for lookup in self.state.contents().silenced.cursor() {
+        if items.contains(lookup.item) {
+            discard mut modules.insert(lookup.module)
+        }
+    }
+    return modules
+} Checker.silenced
 
 /// The tokens of the path holding `token`: its run of identifiers joined by `::`.
 fn Checker.path_span(self, item: ty::ItemId, token: u32) -> nir::Span {

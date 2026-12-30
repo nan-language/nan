@@ -313,13 +313,15 @@ fn run_target(session: check::Session, checker: check::Checker, scope: scope::Sc
         }
     }
     mut by_package.sort_by(fn(left: Planned, right: Planned) => left.package_id.index.cmp(right.package_id.index))
-    let rejected = rejected_reach(checker, groups: by_package.view(), alloc)
+    var in_scope = mem::List[ty::ItemId].empty(alloc)
+    for test_item in scoped(checker, held: session.workspace.contents(), scope, alloc) {
+        if run_targets(db.source(db.package_of(test_item)), alloc).position(fn(run_target_of: workspace::Target) => run_target_of == target).is_some() {
+            mut in_scope.push(test_item)
+        }
+    }
+    let rejected = rejected_reach(checker, tests: in_scope.view(), alloc)
     if rejected.len() > 0 {
-        for item in rejected {
-            let syntax = db.syntax(item)
-            let data = db.item(item)
-            expect data.index < syntax.items.len()
-            let on_item = scope::Scope.Lines(path: text::String.of(db.item_file(item).path.as_str(), alloc), lines: syntax.item_lines(syntax.items[data.index]))
+        for on_item in rejected {
             for reported in take session.reported(on_item) {
                 if reported.code.class() == diagnostic::Class.Error {
                     mut report.diagnostics.push(take reported)
@@ -345,24 +347,42 @@ fn run_target(session: check::Session, checker: check::Checker, scope: scope::Sc
     return Ok(Unit)
 } run_target
 
-/// The items the checker rejects in the reach of the selected tests, in id order.
-fn rejected_reach(checker: check::Checker, groups: Slice[Planned], alloc: mem::Alloc) -> mem::List[ty::ItemId] {
+/// The lines of the items the checker rejects in the reach of tests, in id order, then those of
+/// the items the parse abandoned in a module where an item of that reach looks up a name that
+/// names nothing.
+fn rejected_reach(checker: check::Checker, tests: Slice[ty::ItemId], alloc: mem::Alloc) -> mem::List[scope::Scope] {
+    let db = checker.db()
     var reach = mem::Set[ty::ItemId].empty(alloc)
-    for group in groups {
-        for selected in group.tests {
-            for item in checker.test_reach(selected.item) {
-                discard mut reach.insert(item)
-            }
+    for test_item in tests {
+        for item in checker.test_reach(test_item) {
+            discard mut reach.insert(item)
         }
     }
-    var rejected = mem::List[ty::ItemId].empty(alloc)
+    var rejected = mem::List[scope::Scope].empty(alloc)
     for item in reach {
         if checker.rejected(item) {
-            mut rejected.push(item)
+            mut rejected.push(item_scope(db.item_file(item), index: db.item(item).index, alloc))
+        }
+    }
+    for module in checker.silenced(reach) {
+        for file_ref in db.module(module).files {
+            let file = db.file(file_ref)
+            for index in 0..<file.syntax().items.len() {
+                if file.syntax().items[index].abandoned {
+                    mut rejected.push(item_scope(file, index, alloc))
+                }
+            }
         }
     }
     return rejected
 } rejected_reach
+
+/// The lines of an item of a file, by its index there.
+fn item_scope(file: workspace::File, index: usize, alloc: mem::Alloc) -> scope::Scope {
+    let syntax = file.syntax()
+    expect index < syntax.items.len()
+    return scope::Scope.Lines(path: text::String.of(file.path.as_str(), alloc), lines: syntax.item_lines(syntax.items[index]))
+} item_scope
 
 /// The tests of a package that `runs` keeps on a checker's target; a part of the build cache that
 /// is exposed when it reads a pass record.
@@ -530,10 +550,34 @@ fn reached_order(left: Reached, right: Reached) -> core::Ordering {
     return left.hash.cmp(right.hash)
 } reached_order
 
-/// The tests of a scope that run: of a package, module or file, every test in it; of a test,
-/// that test; of another item, the tests targeting it; never a disputed test or a property test
-/// with a generator gap.
+/// The tests of a scope that run: those `scoped` gives but a property test with a generator gap
+/// and a test whose target names nothing.
 fn select(checker: check::Checker, held: workspace::Workspace, scope: scope::Scope, alloc: mem::Alloc) -> mem::List[Selected] {
+    let db = checker.db()
+    var selected = mem::List[Selected].empty(alloc)
+    for item in scoped(checker, held, scope, alloc) {
+        let ast::ItemKind.Test(tested) = db.ast(item).kind else {
+            continue
+        }
+        let property = tested.params.is_some()
+        if property and checker.generation(item).is_none() {
+            continue
+        }
+        let Some(target) = checker.test_target(item, tested) else {
+            continue
+        }
+        let image_target = match target {
+            check::TestTarget.Function(function) => lower::TestImageTarget.Function(function)
+            check::TestTarget.Derived(owner) => lower::TestImageTarget.Derived(owner: owner, method: derived_method(tested, alloc))
+        }
+        mut selected.push(Selected(item: item, target: take image_target, property: property))
+    }
+    return selected
+} select
+
+/// The tests of a scope: of a package, module or file, every test in it; of a test, that test;
+/// of another item, the tests targeting it; never a disputed test.
+fn scoped(checker: check::Checker, held: workspace::Workspace, scope: scope::Scope, alloc: mem::Alloc) -> mem::List[ty::ItemId] {
     let db = checker.db()
     var targeted: Option[ty::ItemId] = None
     match scope {
@@ -552,7 +596,7 @@ fn select(checker: check::Checker, held: workspace::Workspace, scope: scope::Sco
         }
         else => {}
     }
-    var selected = mem::List[Selected].empty(alloc)
+    var tests = mem::List[ty::ItemId].empty(alloc)
     for index in 0..<db.items.len() {
         let item = ty::ItemId(index: u32.fit(index))
         let ast::ItemKind.Test(tested) = db.ast(item).kind else {
@@ -561,36 +605,20 @@ fn select(checker: check::Checker, held: workspace::Workspace, scope: scope::Sco
         if tested.disputed.is_some() or not db.is_reported(item) {
             continue
         }
-        let property = tested.params.is_some()
-        if property and checker.generation(item).is_none() {
-            continue
-        }
-        let Some(target) = checker.test_target(item, tested) else {
-            continue
-        }
-        var wanted = false
-        match targeted {
-            Some(scoped) => {
-                wanted = match target {
-                    check::TestTarget.Function(function) => function == scoped
-                    check::TestTarget.Derived(owner) => owner == scoped
-                }
+        let wanted = match targeted {
+            Some(named) => match checker.test_target(item, tested) {
+                Some(check::TestTarget.Function(function)) => function == named
+                Some(check::TestTarget.Derived(owner)) => owner == named
+                None => false
             }
-            None => {
-                wanted = scope.holds(held, path: db.item_file(item).path.as_str(), line: Some(db.head_line(item)))
-            }
+            None => scope.holds(held, path: db.item_file(item).path.as_str(), line: Some(db.head_line(item)))
         }
-        if not wanted {
-            continue
+        if wanted {
+            mut tests.push(item)
         }
-        let image_target = match target {
-            check::TestTarget.Function(function) => lower::TestImageTarget.Function(function)
-            check::TestTarget.Derived(owner) => lower::TestImageTarget.Derived(owner: owner, method: derived_method(tested, alloc))
-        }
-        mut selected.push(Selected(item: item, target: take image_target, property: property))
     }
-    return selected
-} select
+    return tests
+} scoped
 
 /// The name of the derived method a test's target names.
 fn derived_method(tested: ast::TestItem, alloc: mem::Alloc) -> text::String {

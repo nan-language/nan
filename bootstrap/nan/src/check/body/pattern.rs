@@ -384,7 +384,7 @@ impl Body<'_, '_> {
                             None => member.clone(),
                         };
                         let Some(variant) = position(&member.text) else {
-                            if !self.ck.member_abandoned(TypeKey::Item(item)) {
+                            if !self.ck.member_abandoned(self.item, TypeKey::Item(item)) {
                                 self.report(member.token, Code::NameUnknown);
                             }
                             return failed(self, fields);

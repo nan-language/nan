@@ -1894,8 +1894,8 @@ impl Checker<'_> {
     }
 
     /// Writes the snapshot of the state the checker checked to the build cache, unless it
-    /// restored from it, makes it the latest of its closure under its target in its workspace,
-    /// and deletes the one it restored from.
+    /// restored from it or the check found an error it does not report, makes it the latest of its
+    /// closure under its target in its workspace, and deletes the one it restored from.
     pub fn keep(&self) {
         let plan = self.kept.plan.borrow();
         let Some(plan) = plan.as_ref() else {
@@ -1906,7 +1906,7 @@ impl Checker<'_> {
         let Some(cache) = Cache::open()
             .ok()
             .and_then(Result::ok)
-            .filter(|_| !quiet_error)
+            .filter(|_| !quiet_error && self.silenced.borrow().is_empty())
         else {
             return;
         };

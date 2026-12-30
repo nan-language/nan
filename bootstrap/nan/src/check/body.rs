@@ -385,7 +385,7 @@ impl<'c, 'a> Body<'c, 'a> {
     /// Reports an unknown member of a type, its candidates the type's members the body's module
     /// may name, or `stub` when none is near.
     pub fn unknown_member(&self, name: &ast::Name, ty: &Ty, stub: Option<String>) {
-        if type_key(ty).is_some_and(|key| self.ck.member_abandoned(key)) {
+        if type_key(ty).is_some_and(|key| self.ck.member_abandoned(self.item, key)) {
             return;
         }
         let notes = self

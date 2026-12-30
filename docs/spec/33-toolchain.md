@@ -44,7 +44,7 @@ The commands are:
 ### Checking commands
 
 - `nan check` runs [check time](#check-time), writes no source or machine file and prints the [diagnostics](34-diagnostics.md#diagnostic-record) of its scope, then the `changed` records of the [last-green record](#last-green), then, with `--radius`, the [closure radius](#closure-radius) records. With `--prefix` it performs [prefix checking](#prefix-checking) instead.
-- `nan test` checks its scope as `nan check` does, printing the diagnostics, and runs no test when one is an error, nor on a run target where an item a test of its scope reaches has an error, which it then prints. Otherwise it runs the [tests](22-testing.md#test-items) of its scope: of a package or module, every test in it; of a test, that test; of another item, the tests targeting it. `--affected` keeps the [affected tests](22-testing.md#affected-tests); `--replay` performs one [replayed run](22-testing.md#replay-tokens); `--as` records the [passes](22-testing.md#recorded-passes) of the tests it runs in their packages' passes files. Each failing test prints a record `fail <item> <location> <run target> <cause>` at its head line, the cause being its [test run](22-testing.md#test-runs) code or trap kind, holding the trap report or the failure's variant path and rendering, each shrunk parameter's setup form, the regression-test edit as a diagnostic's `fix` lines, `trace` with the test trace, and `replay` with the replay token.
+- `nan test` checks its scope as `nan check` does, printing the diagnostics, and runs no test when one is an error, nor on a run target where an item a test of its scope reaches has an error, or reports none because a module holds an [abandoned item](02-items.md#resynchronisation): it then prints that error, or that module's syntax failures. Otherwise it runs the [tests](22-testing.md#test-items) of its scope: of a package or module, every test in it; of a test, that test; of another item, the tests targeting it. `--affected` keeps the [affected tests](22-testing.md#affected-tests); `--replay` performs one [replayed run](22-testing.md#replay-tokens); `--as` records the [passes](22-testing.md#recorded-passes) of the tests it runs in their packages' passes files. Each failing test prints a record `fail <item> <location> <run target> <cause>` at its head line, the cause being its [test run](22-testing.md#test-runs) code or trap kind, holding the trap report or the failure's variant path and rendering, each shrunk parameter's setup form, the regression-test edit as a diagnostic's `fix` lines, `trace` with the test trace, and `replay` with the replay token.
 - `nan verify` performs `nan check` and `nan test` on each package holding part of its scope and on each package those reach through a chain of `dep` directives with relative-path sources, then applies the [release gate](31-trust.md#release-gate) to all of them. With `--against`, it judges those that a kernel's interface file records by their code roots alone, a scope naming no package that `nan build --against` takes being `tool.usage`. It fails when it reports any diagnostic or failing test.
 - `nan fix` applies, in one pass, the exact fix of each diagnostic of its scope offering exactly one, skipping a fix that shares a line with an earlier one in path and line order, then checks again and prints the remaining diagnostics. With `--propagate` it then repeats, while a pass applies a fix, for the fixes of `item.wait-missing`, `item.fails-missing`, `error.cancel-unmapped`, `error.unconvertible`, `effect.await-missing` and `error.unhandled`, except fixes editing a `pkg` or `pub` function's head or a `pkg` or `pub` enum.
 - A command writing source, machine or image files prints `wrote <path>` per file it writes and `deleted <path>` per file it deletes, in path order, after its other records.
@@ -88,6 +88,61 @@ pub fn width() -> u32 {
 $ nan check panel
 ok check panel: errors 0, incomplete 0
 ok check panel: errors 0, incomplete 0
+```
+
+In the next example, the tests of `half`, which does not parse, and of `quarter`, which calls it, print its error and do not run, while that of `third` runs.
+
+```nan
+// file: gauge/package.nan
+//! Gauges.
+
+package gauge {
+    language 1
+    targets any
+} gauge
+
+// file: gauge/gauge.nan
+//! Gauge levels.
+
+pub fn half(level: u32) -> u32 {
+    let = level / 2 // error: syntax.unexpected-token
+} half
+
+pub fn quarter(level: u32) -> u32 = half(half(level))
+
+pub fn third(level: u32) -> u32 = level / 3
+
+test half_of_four for half {
+    expect half(4) == 2
+} half_of_four
+
+test quarter_of_eight for quarter {
+    expect quarter(8) == 2
+} quarter_of_eight
+
+test third_of_nine for third {
+    expect third(9) == 3
+} third_of_nine
+```
+
+```text
+$ nan test gauge::half_of_four
+failed test gauge::half_of_four: files 0, errors 1, incomplete 0, tests 0, failed 0
+error syntax.unexpected-token gauge/gauge.nan:4 gauge::half
+        let = level / 2 // error: syntax.unexpected-token
+    expected: "-", "_", "false", "true", BYTE, BYTES, CHAR, FLOAT, IDENT, INT, TEXT
+    found: "="
+failed test gauge::half_of_four: files 0, errors 1, incomplete 0, tests 0, failed 0
+$ nan test gauge::quarter_of_eight
+failed test gauge::quarter_of_eight: files 0, errors 1, incomplete 0, tests 0, failed 0
+error syntax.unexpected-token gauge/gauge.nan:4 gauge::half
+        let = level / 2 // error: syntax.unexpected-token
+    expected: "-", "_", "false", "true", BYTE, BYTES, CHAR, FLOAT, IDENT, INT, TEXT
+    found: "="
+failed test gauge::quarter_of_eight: files 0, errors 1, incomplete 0, tests 0, failed 0
+$ nan test gauge::third_of_nine
+ok test gauge::third_of_nine: files 0, errors 0, incomplete 0, tests 1, failed 0
+ok test gauge::third_of_nine: files 0, errors 0, incomplete 0, tests 1, failed 0
 ```
 
 ### Reading commands

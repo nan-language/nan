@@ -117,7 +117,7 @@ impl Checker<'_> {
     /// Whether the path written over the tokens `(first, last)` of an item, naming nothing, is
     /// looked up in a module holding an item the parse abandoned: the module its segments before
     /// the last name, or the item's module for a path of one segment or whose first segment names
-    /// no module.
+    /// no module. Outside probes, it records such a lookup.
     pub fn path_abandoned(&self, item: ItemId, (first, last): (Tok, Tok)) -> bool {
         let data = self.db.item(item);
         let segments: Vec<&str> = (first..=last)
@@ -142,15 +142,42 @@ impl Checker<'_> {
                 None => return false,
             }
         }
-        self.db.module(module).abandoned
+        self.silenced_in(item, module)
     }
 
-    /// Whether a member of a type, naming nothing, is looked up in a module holding an item the
-    /// parse abandoned: the module declaring the type or one holding an impl line targeting it.
-    pub fn member_abandoned(&self, key: TypeKey) -> bool {
-        let abandoned = |item: ItemId| self.db.module(self.db.module_of(item)).abandoned;
-        matches!(key, TypeKey::Item(item) if abandoned(item))
-            || self.impl_lines(key).into_iter().any(abandoned)
+    /// Whether a member of a type that an item writes, naming nothing, is looked up in a module
+    /// holding an item the parse abandoned: the module declaring the type or one holding an impl
+    /// line targeting it. Outside probes, it records such a lookup.
+    pub fn member_abandoned(&self, item: ItemId, key: TypeKey) -> bool {
+        let owner = match key {
+            TypeKey::Item(owner) => Some(owner),
+            _ => None,
+        };
+        let mut silenced = false;
+        for declaring in owner.into_iter().chain(self.impl_lines(key)) {
+            silenced |= self.silenced_in(item, self.db.module_of(declaring));
+        }
+        silenced
+    }
+
+    /// Whether a module an item looks a name up in, finding nothing, holds an item the parse
+    /// abandoned; outside probes, it records the lookup.
+    pub fn silenced_in(&self, item: ItemId, module: ModuleId) -> bool {
+        let abandoned = self.db.module(module).abandoned;
+        if abandoned && self.muted.get() == 0 {
+            self.silenced.borrow_mut().insert((item, module));
+        }
+        abandoned
+    }
+
+    /// The modules holding an item the parse abandoned in which an item, once judged, looks up a
+    /// name that names nothing.
+    pub fn silenced(&self, item: ItemId) -> Vec<ModuleId> {
+        self.silenced
+            .borrow()
+            .range((item, ModuleId(0))..=(item, ModuleId(u32::MAX)))
+            .map(|(_, module)| *module)
+            .collect()
     }
 
     /// The tokens of the path holding `token`: its run of identifiers joined by `::`.

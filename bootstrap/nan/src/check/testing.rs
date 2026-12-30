@@ -96,7 +96,7 @@ impl Checker<'_> {
         if let (Some(member), Some(key)) = (&test.member, self.db.owner_key(module, &test.target)) {
             let candidates = self.member_candidates(module, &self.key_ty(key));
             if !candidates.contains(&member.text) {
-                if !self.member_abandoned(key) {
+                if !self.member_abandoned(item, key) {
                     let span = (member.token, member.token);
                     self.report_unknown(item, span, Vec::new(), candidates, None);
                 }

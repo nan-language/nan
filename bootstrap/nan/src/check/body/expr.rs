@@ -1014,7 +1014,7 @@ impl Body<'_, '_> {
                         },
                     };
                 }
-                if !self.ck.member_abandoned(TypeKey::Item(*item)) {
+                if !self.ck.member_abandoned(self.item, TypeKey::Item(*item)) {
                     self.report(name.token, Code::NameUnknown);
                 }
                 return TExpr::failed(token);
@@ -1127,7 +1127,7 @@ impl Body<'_, '_> {
                     };
                 }
                 let written = self.ck.written(self.item, token, name.token);
-                if !type_key(ty).is_some_and(|key| self.ck.member_abandoned(key))
+                if !type_key(ty).is_some_and(|key| self.ck.member_abandoned(self.item, key))
                     && !self
                         .ck
                         .report_newer_release(self.item, (token, name.token), &written)

@@ -1552,7 +1552,10 @@ impl Body<'_, '_> {
     ) -> TExpr {
         let _ = base;
         let Some(method) = self.ck.interface_method(interface, &name.text) else {
-            if !self.ck.member_abandoned(TypeKey::Item(interface)) {
+            if !self
+                .ck
+                .member_abandoned(self.item, TypeKey::Item(interface))
+            {
                 self.report(name.token, Code::NameUnknown);
             }
             self.skim_args(args);

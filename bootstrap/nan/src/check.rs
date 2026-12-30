@@ -170,6 +170,9 @@ pub struct Checker<'a> {
     judged_all: Cell<bool>,
     /// The items checked, each judged alone.
     judged: RefCell<HashSet<ItemId>>,
+    /// The lookups naming nothing that the check reports no error on, each looked up in a module
+    /// holding an item the parse abandoned: the item writing the name, then that module.
+    silenced: RefCell<BTreeSet<(ItemId, ModuleId)>>,
     /// The workspace package, by index, that the check is narrowed to: the one package it checks
     /// whole, its closure's other packages judged item by item as it reads them; none when it
     /// checks each package its closure checks.
@@ -286,6 +289,7 @@ impl<'a> Checker<'a> {
             rejections: RefCell::new(HashSet::new()),
             judged_all: Cell::new(false),
             judged: RefCell::new(HashSet::new()),
+            silenced: RefCell::new(BTreeSet::new()),
             narrowed: None,
             units: RefCell::new(HashMap::new()),
             const_values: RefCell::new(HashMap::new()),

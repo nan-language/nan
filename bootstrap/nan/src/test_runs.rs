@@ -13,6 +13,7 @@ mod tests;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::ops::RangeInclusive;
 
 use crate::cache::{Cache, Exposed};
 use crate::check::db::{ItemId, PackageId};
@@ -248,12 +249,16 @@ fn run_target(
             by_package.entry(package.0).or_default().push(selected);
         }
     }
-    let rejected = rejected_reach(checker, by_package.values().flatten());
+    let tests = scoped(checker, workspace, scope)
+        .into_iter()
+        .filter(|test| {
+            let package = checker.db.package_of(*test);
+            run_targets(checker.db.package(package).source).contains(&target)
+        });
+    let rejected = rejected_reach(checker, tests);
     if !rejected.is_empty() {
-        for item in rejected {
-            let data = checker.db.item(item);
-            let lines = data.syntax().item_lines(&data.syntax().items[data.index]);
-            let on_item = Scope::Lines(data.file.path.clone(), lines);
+        for (path, lines) in rejected {
+            let on_item = Scope::Lines(path, lines);
             report.diagnostics.extend(
                 check::reported(workspace, &on_item)
                     .into_iter()
@@ -320,18 +325,31 @@ fn run_target(
     Ok(Ok(()))
 }
 
-/// The items the checker rejects in the reach of the selected tests.
-fn rejected_reach<'a>(
+/// The files and lines of the items the checker rejects in the reach of tests, and of those the
+/// parse abandoned in a module where an item of that reach looks up a name that names nothing.
+fn rejected_reach(
     checker: &Checker,
-    tests: impl Iterator<Item = &'a Selected>,
-) -> BTreeSet<ItemId> {
-    let reach: BTreeSet<ItemId> = tests
-        .flat_map(|test| checker.test_reach(test.item))
-        .collect();
-    reach
-        .into_iter()
-        .filter(|item| checker.rejected(*item))
-        .collect()
+    tests: impl Iterator<Item = ItemId>,
+) -> Vec<(String, RangeInclusive<u32>)> {
+    let reach: BTreeSet<ItemId> = tests.flat_map(|test| checker.test_reach(test)).collect();
+    let mut rejected = Vec::new();
+    let mut modules = BTreeSet::new();
+    for item in reach {
+        if checker.rejected(item) {
+            let data = checker.db.item(item);
+            let lines = data.syntax().item_lines(&data.syntax().items[data.index]);
+            rejected.push((data.file.path.clone(), lines));
+        }
+        modules.extend(checker.silenced(item));
+    }
+    for module in modules {
+        for file in &checker.db.module(module).files {
+            let abandoned = (file.syntax.items.iter()).filter(|item| item.abandoned);
+            rejected
+                .extend(abandoned.map(|item| (file.path.clone(), file.syntax.item_lines(item))));
+        }
+    }
+    rejected
 }
 
 /// The name of the cache record of a test's passes on a checker's target.
@@ -398,25 +416,14 @@ fn recorded(checker: &Checker, hashes: &ItemHashes, test: ItemId) -> bool {
     })
 }
 
-/// The tests of a scope that run: of a package, module or file, every test in it; of a test,
-/// that test; of another item, the tests targeting it; never a disputed test or a property test
-/// with a generator gap.
+/// The tests of a scope that run: those `scoped` gives but a property test with a generator gap
+/// and a test whose target names nothing.
 fn select(checker: &Checker, workspace: &Workspace, scope: &Scope) -> Vec<Selected> {
-    let targeted = match scope {
-        Scope::Lines(path, lines) => item_at(checker, path, *lines.start())
-            .filter(|item| !matches!(checker.db.ast(*item).kind, ItemKind::Test(_))),
-        _ => None,
-    };
     let mut selected = Vec::new();
-    for index in 0..checker.db.items.len() {
-        let item = ItemId(index as u32);
-        let data = checker.db.item(item);
-        let ItemKind::Test(test) = &data.ast.kind else {
+    for item in scoped(checker, workspace, scope) {
+        let ItemKind::Test(test) = &checker.db.ast(item).kind else {
             continue;
         };
-        if test.disputed.is_some() || !checker.db.is_reported(item) {
-            continue;
-        }
         let property = test.params.is_some();
         if property && checker.generation(item).is_none() {
             continue;
@@ -424,16 +431,6 @@ fn select(checker: &Checker, workspace: &Workspace, scope: &Scope) -> Vec<Select
         let Some(target) = checker.test_target(item, test) else {
             continue;
         };
-        let wanted = match targeted {
-            Some(scoped) => match target {
-                testing::Target::Function(function) => function == scoped,
-                testing::Target::Derived(owner) => owner == scoped,
-            },
-            None => scope.holds(workspace, &data.file.path, Some(data.line(data.ast.token))),
-        };
-        if !wanted {
-            continue;
-        }
         let target = match target {
             testing::Target::Function(function) => Targeted::Function(function),
             testing::Target::Derived(owner) => Targeted::Derived(
@@ -452,6 +449,38 @@ fn select(checker: &Checker, workspace: &Workspace, scope: &Scope) -> Vec<Select
         });
     }
     selected
+}
+
+/// The tests of a scope: of a package, module or file, every test in it; of a test, that test;
+/// of another item, the tests targeting it; never a disputed test.
+fn scoped(checker: &Checker, workspace: &Workspace, scope: &Scope) -> Vec<ItemId> {
+    let targeted = match scope {
+        Scope::Lines(path, lines) => item_at(checker, path, *lines.start())
+            .filter(|item| !matches!(checker.db.ast(*item).kind, ItemKind::Test(_))),
+        _ => None,
+    };
+    (0..checker.db.items.len())
+        .map(|index| ItemId(index as u32))
+        .filter(|item| {
+            let data = checker.db.item(*item);
+            let ItemKind::Test(test) = &data.ast.kind else {
+                return false;
+            };
+            test.disputed.is_none()
+                && checker.db.is_reported(*item)
+                && match targeted {
+                    Some(targeted) => checker.test_target(*item, test).is_some_and(|target| {
+                        let (testing::Target::Function(named) | testing::Target::Derived(named)) =
+                            target;
+                        named == targeted
+                    }),
+                    None => {
+                        let head = data.line(data.ast.token);
+                        scope.holds(workspace, &data.file.path, Some(head))
+                    }
+                }
+        })
+        .collect()
 }
 
 /// The item holding a line of a file.

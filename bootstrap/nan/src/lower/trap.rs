@@ -25,7 +25,7 @@ use crate::syntax::grammar::{Keyword, Punct};
 use crate::syntax::token::TokenKind;
 
 /// The trap kinds, numbered by their position, as reports and `sys::TrapKind` order them.
-pub const KINDS: [&str; 17] = [
+pub const KINDS: [&str; 18] = [
     "trap.bounds",
     "trap.overflow",
     "trap.division-by-zero",
@@ -43,6 +43,7 @@ pub const KINDS: [&str; 17] = [
     "trap.poisoned",
     "trap.exception",
     "trap.abandoned",
+    "trap.breach",
 ];
 
 /// How a report writes an operand's value.

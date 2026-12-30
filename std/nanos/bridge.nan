@@ -98,8 +98,9 @@ struct Bridged {
 
 /// The end of a bridge: the job or instance holding it, the door of the isolation holding its other
 /// end, that end's job or instance and handle, what it does, the capability admitting the calls it
-/// serves, the addresses at which its space maps the frame it reads and the frame it writes, whether
-/// it unmaps them once closed, and the senders of the tasks waiting for it to close.
+/// serves, the index of its channel in the link of the job or instance calling through it, the
+/// addresses at which its space maps the frame it reads and the frame it writes, whether it unmaps
+/// them once closed, and the senders of the tasks waiting for it to close.
 struct BridgeEnd {
     job: u64
     peer: Doorway
@@ -107,6 +108,7 @@ struct BridgeEnd {
     peer_handle: u64
     side: Side
     admission: Option[Admission]
+    channel: usize
     inbound: u64
     outbound: u64
     unmaps: bool
@@ -205,7 +207,7 @@ fn bridge_opened(isolation: Isolation, id: u64, link: Link, caps: Caps, port: Po
         match attempt mut space.share(channel.outbound) {
             Ok(inbound) => match attempt mut space.share(channel.inbound) {
                 Ok(outbound) => {
-                    mut ends.push(Bridged(handle: far, end: BridgeEnd(job: target.id, peer: isolation.way, peer_job: id, peer_handle: near, side: Side.Serving(admission.is_some()), admission: admission, inbound: inbound, outbound: outbound, unmaps: true, closing: mem::List[task::Sender[u8]].empty(alloc))))
+                    mut ends.push(Bridged(handle: far, end: BridgeEnd(job: target.id, peer: isolation.way, peer_job: id, peer_handle: near, side: Side.Serving(admission.is_some()), admission: admission, channel: port.channel, inbound: inbound, outbound: outbound, unmaps: true, closing: mem::List[task::Sender[u8]].empty(alloc))))
                     mapped_far = true
                 }
                 Err(_) => mut space.unshare(inbound)
@@ -219,7 +221,7 @@ fn bridge_opened(isolation: Isolation, id: u64, link: Link, caps: Caps, port: Po
         target_door.contents().table.taken(far)
         return None
     }
-    let own = BridgeEnd(job: id, peer: target.door, peer_job: target.id, peer_handle: far, side: side, admission: None, inbound: port.inbound, outbound: port.outbound, unmaps: false, closing: mem::List[task::Sender[u8]].empty(alloc))
+    let own = BridgeEnd(job: id, peer: target.door, peer_job: target.id, peer_handle: far, side: side, admission: None, channel: port.channel, inbound: port.inbound, outbound: port.outbound, unmaps: false, closing: mem::List[task::Sender[u8]].empty(alloc))
     return Some(Spanning(near: Bridged(handle: near, end: take own), far: PeerEnd(door: target.door, id: target.id, handle: far)))
 } bridge_opened
 
@@ -305,7 +307,7 @@ fn lent_for(take borrowing: Borrowing, mut placing: mem::List[Placed], mut frame
 } lent_for
 
 /// Applies to the space `placing` holds an ask to open the ends of bridges, to tell the end of one
-/// that its other end rang, to close an end, to end an instance as breaching a channel, or to tell
+/// that its other end rang, to close an end, to end a job or instance for a breach, or to tell
 /// a job or instance the result of a waiting call; without a space the ask is dropped.
 fn placed_asked(take ask: Ask, mut placing: mem::List[Placed], mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) fails task::Cancelled uses wait {
     let Some(placed) = mut placing.pop() else {
@@ -318,7 +320,7 @@ fn placed_asked(take ask: Ask, mut placing: mem::List[Placed], mut frames: mem::
         Ask.Open(Opening(id: id, ends: ends)) => mut held.ends_opened(id, take ends)
         Ask.Ring(Ringing(id: id, handle: handle)) => mut held.rang(id, handle)
         Ask.Close(Closing(id: id, handle: handle, done: done)) => mut held.closing(id, handle, take done)
-        Ask.Breach(id) => mut held.breached(mut space, id, mut frames, alloc)
+        Ask.Breach(breaching) => mut held.breached(mut space, breaching, mut frames, alloc)
         Ask.Resolve(Resolution(id: id, reply: reply)) => mut held.resolved(id, take reply)
         else => {}
     }
@@ -334,12 +336,12 @@ struct Leaving {
 
 /// Serves an operation of the end of a bridge the space holds by `handle`: rings its other end;
 /// closes it, taking back its entry, dropping what the door kept for it, giving back to `frames`
-/// those that moved for it and unmapping the frames it maps for itself; closes it as breached by
-/// its other end, whose job or instance ends; carries the handles of the space's table it names
-/// into the table of the other end's space, giving the token its runtime claims them by; admits a
-/// call it serves through the capability its kernel admits them through, `STALE` once that is
-/// stale; or claims what crossed into the space's table for it by a token, written at `target` when
-/// it fits `capacity`, giving its length either way.
+/// those that moved for it and unmapping the frames it maps for itself; closes it for the breach of
+/// its other end whose flaw it is given, which ends that end's job or instance; carries the handles
+/// of the space's table it names into the table of the other end's space, giving the token its
+/// runtime claims them by; admits a call it serves through the capability its kernel admits them
+/// through, `STALE` once that is stale; or claims what crossed into the space's table for it by a
+/// token, written at `target` when it fits `capacity`, giving its length either way.
 fn Driven.bridge_invoked(mut self, mut space: sys::load::Space, handle: u64, operation: u64, args: Untrusted[mem::Bytes], target: u64, capacity: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
     let Some(bridge) = self.bridges.get(handle) else {
         return STALE
@@ -353,7 +355,7 @@ fn Driven.bridge_invoked(mut self, mut space: sys::load::Space, handle: u64, ope
     }
     if operation == BRIDGE_CLOSED or operation == BRIDGE_BREACH {
         if operation == BRIDGE_BREACH {
-            try await peer.asked(Ask.Breach(peer_job))
+            try await bridge.breached(args, alloc)
         }
         mut self.end_closed(mut space, handle)
         try await self.door.contents().carries_dropped()
@@ -422,6 +424,19 @@ fn Driven.bridge_invoked(mut self, mut space: sys::load::Space, handle: u64, ope
     }
     return written_back(mut space, address: target, bytes, count: len)
 } Driven.bridge_invoked
+
+/// Has the job or instance holding the other end of a bridge ended for the breach whose flaw `args`
+/// encodes, once they encode one.
+fn BridgeEnd.breached(self, args: Untrusted[mem::Bytes], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    let Ok(flaw) = attempt mem::wire::Codec[Flaw].decode(args.view(), alloc) else {
+        return
+    }
+    let place = match self.side {
+        Side.Serving(_) => Place.Own(self.channel)
+        else => Place.Caller(self.channel)
+    }
+    try await self.peer.asked(Ask.Breach(Breaching(id: self.peer_job, breach: Breach(place: place, flaw: flaw))))
+} BridgeEnd.breached
 
 /// Keeps what crossed into the door's table for the end of a bridge whose handle is `handle`,
 /// giving the token its runtime claims it by; once the table no longer names that end, releases
@@ -952,14 +967,14 @@ fn end_pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: B
     let alloc = bridges.alloc
     match at.side {
         Side.Serving(admits) => {
-            try await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> bool fails task::Cancelled uses wait {
+            try await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait {
                 return try await call_heard(record, pump, bridges, calls, admits)
             })
             return
         }
         else => {}
     }
-    let outcome = attempt await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> bool fails task::Cancelled uses wait {
+    let outcome = attempt await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait {
         return try await reply_heard(record, pump, alloc)
     })
     let ports = bridges.ports.share()
@@ -995,8 +1010,8 @@ fn end_pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: B
 /// ringing the other end when it waits for what this end read or wrote and waiting on `nudged`, at
 /// most `RECHECK_NS` while the runtime's clock is live, while it can do neither; returns once the
 /// end is closed, or once the other end breaches it, by counts or a record no end writes, or a
-/// record `heard` refuses, which it tells the kernel.
-fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridges, heard: fn(record: mem::Bytes) -> bool fails task::Cancelled uses wait) fails task::Cancelled uses wait {
+/// record `heard` gives the flaw of, which it tells the kernel.
+fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait) fails task::Cancelled uses wait {
     let alloc = bridges.alloc
     var out = mem::Bytes.empty(alloc)
     var pending = mem::Bytes.empty(alloc)
@@ -1010,9 +1025,12 @@ fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridg
         }
         var moved = false
         if out.len() > 0 {
-            let Some(count) = ring_filled(at.outbound, data: out.view()) else {
-                breached(at.handle)
-                return
+            let count = match attempt ring_filled(at.outbound, data: out.view()) {
+                Ok(filled) => filled
+                Err(flaw) => {
+                    breached(at.handle, flaw, alloc)
+                    return
+                }
             }
             if count > 0 {
                 out = rest_of(out, from: count, alloc)
@@ -1022,9 +1040,12 @@ fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridg
                 }
             }
         }
-        let Some(count) = ring_drained(at.inbound, into: mut pending, alloc) else {
-            breached(at.handle)
-            return
+        let count = match attempt ring_drained(at.inbound, into: mut pending, alloc) {
+            Ok(drained) => drained
+            Err(flaw) => {
+                breached(at.handle, flaw, alloc)
+                return
+            }
         }
         if count > 0 {
             moved = true
@@ -1037,15 +1058,18 @@ fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridg
                 break
             }
             if len > MOST_RECORD {
-                breached(at.handle)
+                breached(at.handle, flaw: Flaw.Long(u64.widen(len)), alloc)
                 return
             }
             let Some(record) = frame_off(mut pending, len, alloc) else {
                 break
             }
-            if not try await heard(record) {
-                breached(at.handle)
-                return
+            match try await heard(record) {
+                Some(flaw) => {
+                    breached(at.handle, flaw, alloc)
+                    return
+                }
+                None => {}
             }
         }
         if moved or pump.closed.contents().load() {
@@ -1078,10 +1102,10 @@ fn rest_of(bytes: mem::Bytes, from: usize, alloc: mem::Alloc) -> mem::Bytes {
 } rest_of
 
 /// Tells the kernel that the other end of the end of a bridge whose handle is `handle` wrote what
-/// no end writes, which ends the other end's job or instance and closes this end.
-fn breached(handle: u64) {
+/// no end writes, by its flaw, which ends the other end's job or instance and closes this end.
+fn breached(handle: u64, flaw: Flaw, alloc: mem::Alloc) {
     var nothing = Array[u8, 1].filled(0)
-    discard invoke(handle, operation: BRIDGE_BREACH, args: b"", result: mut nothing.view_mut())
+    discard invoke(handle, operation: BRIDGE_BREACH, args: encoded(flaw, alloc).view(), result: mut nothing.view_mut())
 } breached
 
 /// Rings the other end of the end of a bridge whose handle is `handle`.
@@ -1105,46 +1129,45 @@ fn waits_taken(word: u64) -> bool {
 
 /// The count of bytes the writer of the ring of the frame at `frame` has written, and the count its
 /// reader has read.
-struct Counts derives Copy {
+struct Counts derives Copy, Encode, Render {
     written: u64
     read: u64
 } Counts
 
-/// The counts of the ring of the frame at `frame`, none when no reader and writer leave them.
-fn counts_of(frame: u64) -> Option[Counts] {
+/// The counts of the ring of the frame at `frame`; fails when no reader and writer leave them.
+fn counts_of(frame: u64) -> Counts fails Flaw {
     let written = trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" { hw::Ptr[u64].of_addr(usize.widen(frame + RING_WRITTEN)).atomic_load(hw::Order.SeqCst) }
     let read = trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" { hw::Ptr[u64].of_addr(usize.widen(frame + RING_READ)).atomic_load(hw::Order.SeqCst) }
+    let counts = Counts(written: written, read: read)
     if written < read or written - read > RING_BYTES {
-        return None
+        fail Flaw.Counted(counts)
     }
-    return Some(Counts(written: written, read: read))
+    return counts
 } counts_of
 
 /// Whether the ring of the frame at `frame` holds bytes its reader has not read.
 fn ring_holds(frame: u64) -> bool {
-    return match counts_of(frame) {
-        Some(counts) => counts.written > counts.read
-        None => true
+    return match attempt counts_of(frame) {
+        Ok(counts) => counts.written > counts.read
+        Err(_) => true
     }
 } ring_holds
 
 /// Whether the ring of the frame at `frame` has room for its writer.
 fn ring_has_room(frame: u64) -> bool {
-    return match counts_of(frame) {
-        Some(counts) => counts.written - counts.read < RING_BYTES
-        None => true
+    return match attempt counts_of(frame) {
+        Ok(counts) => counts.written - counts.read < RING_BYTES
+        Err(_) => true
     }
 } ring_has_room
 
 /// Appends to `into` the bytes of the ring of the frame at `frame` its writer has written and this
-/// end has not read, giving their count; none when its counts are ones no reader and writer leave.
-fn ring_drained(frame: u64, mut into: mem::Bytes, alloc: mem::Alloc) -> Option[u64] {
-    let Some(counts) = counts_of(frame) else {
-        return None
-    }
+/// end has not read, giving their count; fails when its counts are ones no reader and writer leave.
+fn ring_drained(frame: u64, mut into: mem::Bytes, alloc: mem::Alloc) -> u64 fails Flaw {
+    let counts = try counts_of(frame)
     let count = counts.written - counts.read
     if count == 0 {
-        return Some(0)
+        return 0
     }
     var room = mem::Bytes.zeroed(usize.widen(count), alloc)
     let to = hw::Ptr.of_view_mut(mut room.view_mut())
@@ -1157,21 +1180,19 @@ fn ring_drained(frame: u64, mut into: mem::Bytes, alloc: mem::Alloc) -> Option[u
     trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" {
         hw::Ptr[u64].of_addr(usize.widen(frame + RING_READ)).atomic_store(counts.written, order: hw::Order.SeqCst)
     }
-    return Some(count)
+    return count
 } ring_drained
 
 /// Writes into the ring of the frame at `frame` as many bytes of `data` as it has room for, giving
-/// their count; none when its counts are ones no reader and writer leave.
-fn ring_filled(frame: u64, data: Slice[u8]) -> Option[usize] {
-    let Some(counts) = counts_of(frame) else {
-        return None
-    }
+/// their count; fails when its counts are ones no reader and writer leave.
+fn ring_filled(frame: u64, data: Slice[u8]) -> usize fails Flaw {
+    let counts = try counts_of(frame)
     var count = RING_BYTES - (counts.written - counts.read)
     if u64.widen(data.len()) < count {
         count = u64.widen(data.len())
     }
     if count == 0 {
-        return Some(0)
+        return 0
     }
     each_piece(at: counts.written, count, body: fn(offset: u64, from: u64, len: u64) {
         trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space, and `data` holds `count` bytes" {
@@ -1181,7 +1202,7 @@ fn ring_filled(frame: u64, data: Slice[u8]) -> Option[usize] {
     trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" {
         hw::Ptr[u64].of_addr(usize.widen(frame + RING_WRITTEN)).atomic_store(counts.written + count, order: hw::Order.SeqCst)
     }
-    return Some(usize.widen(count))
+    return usize.widen(count)
 } ring_filled
 
 /// Carries the handles of the space's table that `handles` names into the table of the other end
@@ -1257,10 +1278,11 @@ fn rode_across(ride: Ride, base: Remote, take args: mem::Bytes, alloc: mem::Allo
 } rode_across
 
 /// Gives the reply a record of the end of a bridge holds to the wait of its number, its handles
-/// claimed; false for a record no serving end writes.
-fn reply_heard(record: mem::Bytes, pump: Pump, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
-    let Ok(BridgeReply(id: id, reply: reply, revoked: revoked)) = attempt mem::wire::Codec[BridgeReply].decode(Untrusted.of(record.view()), alloc) else {
-        return false
+/// claimed; gives the flaw of a record no serving end writes.
+fn reply_heard(record: mem::Bytes, pump: Pump, alloc: mem::Alloc) -> Option[Flaw] fails task::Cancelled uses wait {
+    let BridgeReply(id: id, reply: reply, revoked: revoked) = match attempt mem::wire::Codec[BridgeReply].decode(Untrusted.of(record.view()), alloc) {
+        Ok(decoded) => decoded
+        Err(error) => return Some(Flaw.Undecoded(decode_code(error)))
     }
     var answer = PortAnswer.Unknown
     if revoked {
@@ -1269,36 +1291,39 @@ fn reply_heard(record: mem::Bytes, pump: Pump, alloc: mem::Alloc) -> bool fails 
     match reply {
         Some(payload) => {
             let Some(crossing) = claimed(pump.handle, token: payload.carried, alloc) else {
-                return false
+                return Some(Flaw.Unnamed(payload.carried))
             }
+            let moved = payload.moved
             let Some(bytes) = payload_bytes(pump.handle, take payload, alloc) else {
-                return false
+                return Some(Flaw.Unnamed(moved))
             }
             answer = PortAnswer.Replied(Carrying(bytes: take bytes, handles: take crossing))
         }
         None => {}
     }
     try await port_replied(PortReply(id: id, answer: take answer), waits: pump.waits)
-    return true
+    return None
 } reply_heard
 
 /// Gives the instance the call a record of the end of a bridge holds, numbered with `OVER_BRIDGE` set,
 /// its handles claimed and minted through the remote capability of `bridges`, keeping where its
 /// reply goes; when `admits`, has the kernel admit it first, replying with a failure to one it does
-/// not admit; false for a record no calling end writes, which carries handles when `admits`.
-fn call_heard(record: mem::Bytes, pump: Pump, bridges: Bridges, calls: task::Sender[Called], admits: bool) -> bool fails task::Cancelled uses wait {
+/// not admit; gives the flaw of a record no calling end writes, which carries handles when `admits`.
+fn call_heard(record: mem::Bytes, pump: Pump, bridges: Bridges, calls: task::Sender[Called], admits: bool) -> Option[Flaw] fails task::Cancelled uses wait {
     let alloc = bridges.alloc
-    let Ok(BridgeCall(id: caller, hash: hash, header: header, payload: payload)) = attempt mem::wire::Codec[BridgeCall].decode(Untrusted.of(record.view()), alloc) else {
-        return false
+    let BridgeCall(id: caller, hash: hash, header: header, payload: payload) = match attempt mem::wire::Codec[BridgeCall].decode(Untrusted.of(record.view()), alloc) {
+        Ok(decoded) => decoded
+        Err(error) => return Some(Flaw.Undecoded(decode_code(error)))
     }
     if admits and payload.carried != 0 {
-        return false
+        return Some(Flaw.Carried(payload.carried))
     }
     let Some(crossing) = claimed(pump.handle, token: payload.carried, alloc) else {
-        return false
+        return Some(Flaw.Unnamed(payload.carried))
     }
+    let moved = payload.moved
     let Some(bytes) = payload_bytes(pump.handle, take payload, alloc) else {
-        return false
+        return Some(Flaw.Unnamed(moved))
     }
     var encoding = sys::Encoded.empty(alloc)
     mut encoding.bytes.append(bytes.view())
@@ -1308,7 +1333,7 @@ fn call_heard(record: mem::Bytes, pump: Pump, bridges: Bridges, calls: task::Sen
         let admission = invoke(pump.handle, operation: BRIDGE_ADMIT, args: admitting.view(), result: mut nothing.view_mut())
         if admission != 0 {
             try await pump.queue(framed(BridgeReply(id: caller, reply: None, revoked: admission == STALE), alloc))
-            return true
+            return None
         }
     }
     for crossed in crossing {
@@ -1325,7 +1350,7 @@ fn call_heard(record: mem::Bytes, pump: Pump, bridges: Bridges, calls: task::Sen
         discard mut routes.waiting.insert(id, value: Route(pump: pump.share(), call: caller))
     }
     discard attempt await calls.send(Called(id: id, hash: hash, request: id, header: header_of(header), encoding: take encoding, alloc: alloc))
-    return true
+    return None
 } call_heard
 
 /// Writes the answer of an instance to the call numbered `id`, which reached it over a bridge, to

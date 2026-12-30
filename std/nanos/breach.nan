@@ -1,0 +1,90 @@
+//! Breaches: what a job or instance of an isolated space wrote that no end of a channel writes, and the trap ending it.
+
+/// A breach: where it was written, and what was wrong with it.
+struct Breach derives Copy {
+    place: Place
+    flaw: Flaw
+} Breach
+
+/// Where a job or instance wrote a breach: into the channel of an index of its link, into that of an
+/// index of the link of the job or instance calling it over a bridge, or in a message sent through
+/// its runner capability.
+enum Place derives Copy {
+    Own(usize)
+    Caller(usize)
+    Sent
+} Place
+
+/// What was wrong with what a breach wrote: counts no reader and writer leave a ring with, a record
+/// longer than any, the number `decode_code` gives the failure decoding one, the token of the
+/// handles carried by a call that carries none, or a token naming nothing.
+enum Flaw derives Copy, Encode, Render {
+    Counted(Counts)
+    Long(u64)
+    Undecoded(u8)
+    Carried(u64)
+    Unnamed(u64)
+} Flaw
+
+/// The flaw of a record that decodes as one its channel does not carry.
+const MISPLACED: Flaw = Flaw.Undecoded(decode_code(core::DecodeError.UnknownVariant))
+
+/// A breach by the job or instance numbered `id`.
+struct Breaching derives Copy {
+    id: u64
+    breach: Breach
+} Breaching
+
+/// The trap ending a job or instance once it wrote `self`.
+fn Breach.trapping(self, alloc: mem::Alloc) -> Trapping {
+    var report = text::String.of("trap.breach writing what no end of a channel writes\n    ", alloc)
+    match self.place {
+        Place.Own(channel) => {
+            shown(mut report, name: "channel", value: u64.widen(channel))
+            mut report.append(", ")
+        }
+        Place.Caller(channel) => {
+            shown(mut report, name: "caller channel", value: u64.widen(channel))
+            mut report.append(", ")
+        }
+        Place.Sent => {}
+    }
+    match self.flaw {
+        Flaw.Counted(counts) => {
+            shown(mut report, name: "written", value: counts.written)
+            mut report.append(", ")
+            shown(mut report, name: "read", value: counts.read)
+        }
+        Flaw.Long(length) => {
+            shown(mut report, name: "length", value: length)
+        }
+        Flaw.Undecoded(code) => {
+            shown(mut report, name: "record", value: decode_error(code))
+        }
+        Flaw.Carried(token) => {
+            shown(mut report, name: "carried", value: token)
+        }
+        Flaw.Unnamed(token) => {
+            shown(mut report, name: "token", value: token)
+        }
+    }
+    mut report.append("\n")
+    return Trapping(kind: BREACH, report: take report)
+} Breach.trapping
+
+/// Appends the operand `name` with `value` as `Render` writes it.
+fn shown[V: Render](mut report: text::String, name: Str, value: V) {
+    mut report.append(name)
+    mut report.append(" = ")
+    mut report.write(Dyn[Render].view(value), budget: 64)
+} shown
+
+test a_breach_is_reported_with_its_place_and_flaw for Breach.trapping {
+    let alloc = testing::world().alloc
+    let counted = Breach(place: Place.Own(2), flaw: Flaw.Counted(Counts(written: 70_000, read: 3))).trapping(alloc)
+    expect counted.report.as_str() == "trap.breach writing what no end of a channel writes\n    channel = 2, written = 70000, read = 3\n"
+    let sent = Breach(place: Place.Sent, flaw: MISPLACED).trapping(alloc)
+    expect sent.report.as_str() == "trap.breach writing what no end of a channel writes\n    record = DecodeError.UnknownVariant\n"
+    let unnamed = Breach(place: Place.Caller(1), flaw: Flaw.Unnamed(9)).trapping(alloc)
+    expect unnamed.report.as_str() == "trap.breach writing what no end of a channel writes\n    caller channel = 1, token = 9\n"
+} a_breach_is_reported_with_its_place_and_flaw

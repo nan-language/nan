@@ -246,8 +246,8 @@ fn called_down(take calls: task::Receiver[Called], out: task::Sender[mem::Bytes]
 /// and its handles those of the entries of the space's `table` it names, and gives `work` each call
 /// the instance makes through a port; once the space frames a message it cannot decode or longer
 /// than `MOST_BYTES`, names wrongly where one moved, or frames an operation its runner capability
-/// sends, it stops hearing it and has `isolation` end the instance numbered `job` as breaching the
-/// channel.
+/// sends, it stops hearing it and has `isolation` end the instance numbered `job` for that breach of
+/// the channel.
 fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
     let door = isolation.door.contents()
     var pending = mem::Bytes.empty(alloc)
@@ -255,8 +255,8 @@ fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], 
         let heard = try await next_up(link, mut pending, alloc)
         let up = match try await moved_heard(door, take heard, table, job, alloc) {
             Heard.Up(up) => up
-            Heard.Breach => {
-                try await door.asked(Ask.Breach(job))
+            Heard.Breach(flaw) => {
+                try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Own(0), flaw: flaw))))
                 return
             }
             Heard.Gone => return
@@ -270,18 +270,18 @@ fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], 
                 discard attempt await work.send(Work.Called(take called))
             }
             Up.Awaited(_) or Up.Networked(_) or Up.Moved(_) => {
-                try await door.asked(Ask.Breach(job))
+                try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Own(0), flaw: MISPLACED))))
                 return
             }
         }
     }
 } answered_up
 
-/// What the kernel hears next up the first channel of a link: a message, a frame it cannot decode
-/// or longer than `MOST_BYTES`, or nothing more once the link has no channel.
+/// What the kernel hears next up the first channel of a link: a message, a breach, by its flaw, or
+/// nothing more once the link has no channel.
 enum Heard {
     Up(Up)
-    Breach
+    Breach(Flaw)
     Gone
 } Heard
 
@@ -291,7 +291,7 @@ fn next_up(link: Link, mut pending: mem::Bytes, alloc: mem::Alloc) -> Heard fail
         match frame_len(pending) {
             Some(len) => {
                 if u64.widen(len) > MOST_BYTES {
-                    return Heard.Breach
+                    return Heard.Breach(Flaw.Long(u64.widen(len)))
                 }
                 match frame_off(mut pending, len, alloc) {
                     Some(frame) => return up_of(frame, alloc)
@@ -319,19 +319,19 @@ fn moved_heard(door: Door, take heard: Heard, table: Table, job: u64, alloc: mem
         return heard
     }
     let Some(entry) = table.entry(movement.handle) else {
-        return Heard.Breach
+        return Heard.Breach(Flaw.Unnamed(movement.token))
     }
     let Holding.Runner = entry.holding else {
-        return Heard.Breach
+        return Heard.Breach(Flaw.Unnamed(movement.token))
     }
     if entry.job != job {
-        return Heard.Breach
+        return Heard.Breach(Flaw.Unnamed(movement.token))
     }
     let task::Channel(sender: reply, receiver: replies) = task::Channel[mem::Bytes].bounded(1, alloc)
     try await door.asked(Ask.Read(Reading(handle: movement.handle, token: movement.token, reply: take reply)))
     var receiver = replies
     let Some(bytes) = try await mut receiver.receive() else {
-        return Heard.Breach
+        return Heard.Breach(Flaw.Unnamed(movement.token))
     }
     return up_of(bytes, alloc)
 } moved_heard
@@ -376,7 +376,7 @@ fn frames_read(held: mem::List[hw::PhysFrame[4_096]], len: u64, alloc: mem::Allo
 fn up_of(frame: mem::Bytes, alloc: mem::Alloc) -> Heard {
     match attempt mem::wire::Codec[Up].decode(Untrusted.of(frame.view()), alloc) {
         Ok(up) => return Heard.Up(take up)
-        Err(_) => return Heard.Breach
+        Err(error) => return Heard.Breach(Flaw.Undecoded(decode_code(error)))
     }
 } up_of
 

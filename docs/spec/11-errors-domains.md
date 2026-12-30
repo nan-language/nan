@@ -368,6 +368,7 @@ The **trap kinds** are exactly these, forming the `trap` family:
 | `trap.poisoned` | an `await when` acquires a poisoned cown ([poisoning](#poisoning)) |
 | `trap.exception` | a kernel task's code, or an isolated space's, raises a CPU exception ([interrupt functions](24-kernel.md#interrupt-functions), [jobs](14-authority.md#jobs)) |
 | `trap.abandoned` | an abandoner abandons the domain it runs ([domain run](#domain-run)) |
+| `trap.breach` | a job or instance of an isolated space writes what no end of a channel writes ([bridges](14-authority.md#bridges)) |
 
 A trap kind appears only in trap reports, in `sys::TrapKind` and in `// traps:` markers; it is never a diagnostic code. [Interpreter](21-interpreter.md#interpreter) runs execute outside every domain; the interpreter defines what a trap there produces.
 
@@ -503,6 +504,7 @@ pub closed enum TrapKind derives Copy, Eq, Render {
     Poisoned
     Exception
     Abandoned
+    Breach
 } TrapKind
 ```
 

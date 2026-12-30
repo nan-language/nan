@@ -46,6 +46,7 @@ pkg enum StdFile derives Copy, Eq {
     MemMem
     MemPackage
     MemWireWire
+    NanosBreach
     NanosBridge
     NanosHeld
     NanosIsolated
@@ -138,6 +139,7 @@ pkg fn StdFile.all(alloc: mem::Alloc) -> mem::List[StdFile]
     mut files.push(StdFile.MemMem)
     mut files.push(StdFile.MemPackage)
     mut files.push(StdFile.MemWireWire)
+    mut files.push(StdFile.NanosBreach)
     mut files.push(StdFile.NanosBridge)
     mut files.push(StdFile.NanosHeld)
     mut files.push(StdFile.NanosIsolated)
@@ -231,6 +233,7 @@ pkg proj fn StdFile.path(self) -> Str
         StdFile.MemMem => "mem/mem.nan"
         StdFile.MemPackage => "mem/package.nan"
         StdFile.MemWireWire => "mem/wire/wire.nan"
+        StdFile.NanosBreach => "nanos/breach.nan"
         StdFile.NanosBridge => "nanos/bridge.nan"
         StdFile.NanosHeld => "nanos/held.nan"
         StdFile.NanosIsolated => "nanos/isolated.nan"
@@ -324,6 +327,7 @@ pkg proj fn StdFile.text(self) -> Str
         StdFile.MemMem => TEXT_MEM_MEM
         StdFile.MemPackage => TEXT_MEM_PACKAGE
         StdFile.MemWireWire => TEXT_MEM_WIRE_WIRE
+        StdFile.NanosBreach => TEXT_NANOS_BREACH
         StdFile.NanosBridge => TEXT_NANOS_BRIDGE
         StdFile.NanosHeld => TEXT_NANOS_HELD
         StdFile.NanosIsolated => TEXT_NANOS_ISOLATED
@@ -18575,6 +18579,99 @@ const TEXT_MEM_WIRE_WIRE: Str =
     \\} generated_kept_fields_are_empty
     \\
 
+const TEXT_NANOS_BREACH: Str =
+    \\//! Breaches: what a job or instance of an isolated space wrote that no end of a channel writes, and the trap ending it.
+    \\
+    \\/// A breach: where it was written, and what was wrong with it.
+    \\struct Breach derives Copy {
+    \\    place: Place
+    \\    flaw: Flaw
+    \\} Breach
+    \\
+    \\/// Where a job or instance wrote a breach: into the channel of an index of its link, into that of an
+    \\/// index of the link of the job or instance calling it over a bridge, or in a message sent through
+    \\/// its runner capability.
+    \\enum Place derives Copy {
+    \\    Own(usize)
+    \\    Caller(usize)
+    \\    Sent
+    \\} Place
+    \\
+    \\/// What was wrong with what a breach wrote: counts no reader and writer leave a ring with, a record
+    \\/// longer than any, the number `decode_code` gives the failure decoding one, the token of the
+    \\/// handles carried by a call that carries none, or a token naming nothing.
+    \\enum Flaw derives Copy, Encode, Render {
+    \\    Counted(Counts)
+    \\    Long(u64)
+    \\    Undecoded(u8)
+    \\    Carried(u64)
+    \\    Unnamed(u64)
+    \\} Flaw
+    \\
+    \\/// The flaw of a record that decodes as one its channel does not carry.
+    \\const MISPLACED: Flaw = Flaw.Undecoded(decode_code(core::DecodeError.UnknownVariant))
+    \\
+    \\/// A breach by the job or instance numbered `id`.
+    \\struct Breaching derives Copy {
+    \\    id: u64
+    \\    breach: Breach
+    \\} Breaching
+    \\
+    \\/// The trap ending a job or instance once it wrote `self`.
+    \\fn Breach.trapping(self, alloc: mem::Alloc) -> Trapping {
+    \\    var report = text::String.of("trap.breach writing what no end of a channel writes\\n    ", alloc)
+    \\    match self.place {
+    \\        Place.Own(channel) => {
+    \\            shown(mut report, name: "channel", value: u64.widen(channel))
+    \\            mut report.append(", ")
+    \\        }
+    \\        Place.Caller(channel) => {
+    \\            shown(mut report, name: "caller channel", value: u64.widen(channel))
+    \\            mut report.append(", ")
+    \\        }
+    \\        Place.Sent => {}
+    \\    }
+    \\    match self.flaw {
+    \\        Flaw.Counted(counts) => {
+    \\            shown(mut report, name: "written", value: counts.written)
+    \\            mut report.append(", ")
+    \\            shown(mut report, name: "read", value: counts.read)
+    \\        }
+    \\        Flaw.Long(length) => {
+    \\            shown(mut report, name: "length", value: length)
+    \\        }
+    \\        Flaw.Undecoded(code) => {
+    \\            shown(mut report, name: "record", value: decode_error(code))
+    \\        }
+    \\        Flaw.Carried(token) => {
+    \\            shown(mut report, name: "carried", value: token)
+    \\        }
+    \\        Flaw.Unnamed(token) => {
+    \\            shown(mut report, name: "token", value: token)
+    \\        }
+    \\    }
+    \\    mut report.append("\\n")
+    \\    return Trapping(kind: BREACH, report: take report)
+    \\} Breach.trapping
+    \\
+    \\/// Appends the operand `name` with `value` as `Render` writes it.
+    \\fn shown[V: Render](mut report: text::String, name: Str, value: V) {
+    \\    mut report.append(name)
+    \\    mut report.append(" = ")
+    \\    mut report.write(Dyn[Render].view(value), budget: 64)
+    \\} shown
+    \\
+    \\test a_breach_is_reported_with_its_place_and_flaw for Breach.trapping {
+    \\    let alloc = testing::world().alloc
+    \\    let counted = Breach(place: Place.Own(2), flaw: Flaw.Counted(Counts(written: 70_000, read: 3))).trapping(alloc)
+    \\    expect counted.report.as_str() == "trap.breach writing what no end of a channel writes\\n    channel = 2, written = 70000, read = 3\\n"
+    \\    let sent = Breach(place: Place.Sent, flaw: MISPLACED).trapping(alloc)
+    \\    expect sent.report.as_str() == "trap.breach writing what no end of a channel writes\\n    record = DecodeError.UnknownVariant\\n"
+    \\    let unnamed = Breach(place: Place.Caller(1), flaw: Flaw.Unnamed(9)).trapping(alloc)
+    \\    expect unnamed.report.as_str() == "trap.breach writing what no end of a channel writes\\n    caller channel = 1, token = 9\\n"
+    \\} a_breach_is_reported_with_its_place_and_flaw
+    \\
+
 const TEXT_NANOS_BRIDGE: Str =
     \\//! Bridges between the jobs and instances of isolated spaces and the instances answering their calls: the kernel's side, which maps the channel a job or instance calls a port or a capability of a crossing kind through into the space of the instance answering those calls, opens, rings and closes the ends of each, carries what crosses with a call or reply between the spaces' tables and frames and admits each call through such a capability, and the runtime's side of each end, which writes the records of the calls its job or instance makes, or of the replies to the calls it serves, into the frame the end writes, reads the other end's from the frame it reads, and rings the other end only while that end waits.
     \\
@@ -18676,8 +18773,9 @@ const TEXT_NANOS_BRIDGE: Str =
     \\
     \\/// The end of a bridge: the job or instance holding it, the door of the isolation holding its other
     \\/// end, that end's job or instance and handle, what it does, the capability admitting the calls it
-    \\/// serves, the addresses at which its space maps the frame it reads and the frame it writes, whether
-    \\/// it unmaps them once closed, and the senders of the tasks waiting for it to close.
+    \\/// serves, the index of its channel in the link of the job or instance calling through it, the
+    \\/// addresses at which its space maps the frame it reads and the frame it writes, whether it unmaps
+    \\/// them once closed, and the senders of the tasks waiting for it to close.
     \\struct BridgeEnd {
     \\    job: u64
     \\    peer: Doorway
@@ -18685,6 +18783,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    peer_handle: u64
     \\    side: Side
     \\    admission: Option[Admission]
+    \\    channel: usize
     \\    inbound: u64
     \\    outbound: u64
     \\    unmaps: bool
@@ -18783,7 +18882,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        match attempt mut space.share(channel.outbound) {
     \\            Ok(inbound) => match attempt mut space.share(channel.inbound) {
     \\                Ok(outbound) => {
-    \\                    mut ends.push(Bridged(handle: far, end: BridgeEnd(job: target.id, peer: isolation.way, peer_job: id, peer_handle: near, side: Side.Serving(admission.is_some()), admission: admission, inbound: inbound, outbound: outbound, unmaps: true, closing: mem::List[task::Sender[u8]].empty(alloc))))
+    \\                    mut ends.push(Bridged(handle: far, end: BridgeEnd(job: target.id, peer: isolation.way, peer_job: id, peer_handle: near, side: Side.Serving(admission.is_some()), admission: admission, channel: port.channel, inbound: inbound, outbound: outbound, unmaps: true, closing: mem::List[task::Sender[u8]].empty(alloc))))
     \\                    mapped_far = true
     \\                }
     \\                Err(_) => mut space.unshare(inbound)
@@ -18797,7 +18896,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        target_door.contents().table.taken(far)
     \\        return None
     \\    }
-    \\    let own = BridgeEnd(job: id, peer: target.door, peer_job: target.id, peer_handle: far, side: side, admission: None, inbound: port.inbound, outbound: port.outbound, unmaps: false, closing: mem::List[task::Sender[u8]].empty(alloc))
+    \\    let own = BridgeEnd(job: id, peer: target.door, peer_job: target.id, peer_handle: far, side: side, admission: None, channel: port.channel, inbound: port.inbound, outbound: port.outbound, unmaps: false, closing: mem::List[task::Sender[u8]].empty(alloc))
     \\    return Some(Spanning(near: Bridged(handle: near, end: take own), far: PeerEnd(door: target.door, id: target.id, handle: far)))
     \\} bridge_opened
     \\
@@ -18883,7 +18982,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\} lent_for
     \\
     \\/// Applies to the space `placing` holds an ask to open the ends of bridges, to tell the end of one
-    \\/// that its other end rang, to close an end, to end an instance as breaching a channel, or to tell
+    \\/// that its other end rang, to close an end, to end a job or instance for a breach, or to tell
     \\/// a job or instance the result of a waiting call; without a space the ask is dropped.
     \\fn placed_asked(take ask: Ask, mut placing: mem::List[Placed], mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    let Some(placed) = mut placing.pop() else {
@@ -18896,7 +18995,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        Ask.Open(Opening(id: id, ends: ends)) => mut held.ends_opened(id, take ends)
     \\        Ask.Ring(Ringing(id: id, handle: handle)) => mut held.rang(id, handle)
     \\        Ask.Close(Closing(id: id, handle: handle, done: done)) => mut held.closing(id, handle, take done)
-    \\        Ask.Breach(id) => mut held.breached(mut space, id, mut frames, alloc)
+    \\        Ask.Breach(breaching) => mut held.breached(mut space, breaching, mut frames, alloc)
     \\        Ask.Resolve(Resolution(id: id, reply: reply)) => mut held.resolved(id, take reply)
     \\        else => {}
     \\    }
@@ -18912,12 +19011,12 @@ const TEXT_NANOS_BRIDGE: Str =
     \\
     \\/// Serves an operation of the end of a bridge the space holds by `handle`: rings its other end;
     \\/// closes it, taking back its entry, dropping what the door kept for it, giving back to `frames`
-    \\/// those that moved for it and unmapping the frames it maps for itself; closes it as breached by
-    \\/// its other end, whose job or instance ends; carries the handles of the space's table it names
-    \\/// into the table of the other end's space, giving the token its runtime claims them by; admits a
-    \\/// call it serves through the capability its kernel admits them through, `STALE` once that is
-    \\/// stale; or claims what crossed into the space's table for it by a token, written at `target` when
-    \\/// it fits `capacity`, giving its length either way.
+    \\/// those that moved for it and unmapping the frames it maps for itself; closes it for the breach of
+    \\/// its other end whose flaw it is given, which ends that end's job or instance; carries the handles
+    \\/// of the space's table it names into the table of the other end's space, giving the token its
+    \\/// runtime claims them by; admits a call it serves through the capability its kernel admits them
+    \\/// through, `STALE` once that is stale; or claims what crossed into the space's table for it by a
+    \\/// token, written at `target` when it fits `capacity`, giving its length either way.
     \\fn Driven.bridge_invoked(mut self, mut space: sys::load::Space, handle: u64, operation: u64, args: Untrusted[mem::Bytes], target: u64, capacity: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> u64 fails task::Cancelled uses wait {
     \\    let Some(bridge) = self.bridges.get(handle) else {
     \\        return STALE
@@ -18931,7 +19030,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    }
     \\    if operation == BRIDGE_CLOSED or operation == BRIDGE_BREACH {
     \\        if operation == BRIDGE_BREACH {
-    \\            try await peer.asked(Ask.Breach(peer_job))
+    \\            try await bridge.breached(args, alloc)
     \\        }
     \\        mut self.end_closed(mut space, handle)
     \\        try await self.door.contents().carries_dropped()
@@ -19000,6 +19099,19 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    }
     \\    return written_back(mut space, address: target, bytes, count: len)
     \\} Driven.bridge_invoked
+    \\
+    \\/// Has the job or instance holding the other end of a bridge ended for the breach whose flaw `args`
+    \\/// encodes, once they encode one.
+    \\fn BridgeEnd.breached(self, args: Untrusted[mem::Bytes], alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\    let Ok(flaw) = attempt mem::wire::Codec[Flaw].decode(args.view(), alloc) else {
+    \\        return
+    \\    }
+    \\    let place = match self.side {
+    \\        Side.Serving(_) => Place.Own(self.channel)
+    \\        else => Place.Caller(self.channel)
+    \\    }
+    \\    try await self.peer.asked(Ask.Breach(Breaching(id: self.peer_job, breach: Breach(place: place, flaw: flaw))))
+    \\} BridgeEnd.breached
     \\
     \\/// Keeps what crossed into the door's table for the end of a bridge whose handle is `handle`,
     \\/// giving the token its runtime claims it by; once the table no longer names that end, releases
@@ -19530,14 +19642,14 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    let alloc = bridges.alloc
     \\    match at.side {
     \\        Side.Serving(admits) => {
-    \\            try await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> bool fails task::Cancelled uses wait {
+    \\            try await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait {
     \\                return try await call_heard(record, pump, bridges, calls, admits)
     \\            })
     \\            return
     \\        }
     \\        else => {}
     \\    }
-    \\    let outcome = attempt await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> bool fails task::Cancelled uses wait {
+    \\    let outcome = attempt await pumped(at, take nudged, pump, bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait {
     \\        return try await reply_heard(record, pump, alloc)
     \\    })
     \\    let ports = bridges.ports.share()
@@ -19573,8 +19685,8 @@ const TEXT_NANOS_BRIDGE: Str =
     \\/// ringing the other end when it waits for what this end read or wrote and waiting on `nudged`, at
     \\/// most `RECHECK_NS` while the runtime's clock is live, while it can do neither; returns once the
     \\/// end is closed, or once the other end breaches it, by counts or a record no end writes, or a
-    \\/// record `heard` refuses, which it tells the kernel.
-    \\fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridges, heard: fn(record: mem::Bytes) -> bool fails task::Cancelled uses wait) fails task::Cancelled uses wait {
+    \\/// record `heard` gives the flaw of, which it tells the kernel.
+    \\fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait) fails task::Cancelled uses wait {
     \\    let alloc = bridges.alloc
     \\    var out = mem::Bytes.empty(alloc)
     \\    var pending = mem::Bytes.empty(alloc)
@@ -19588,9 +19700,12 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        }
     \\        var moved = false
     \\        if out.len() > 0 {
-    \\            let Some(count) = ring_filled(at.outbound, data: out.view()) else {
-    \\                breached(at.handle)
-    \\                return
+    \\            let count = match attempt ring_filled(at.outbound, data: out.view()) {
+    \\                Ok(filled) => filled
+    \\                Err(flaw) => {
+    \\                    breached(at.handle, flaw, alloc)
+    \\                    return
+    \\                }
     \\            }
     \\            if count > 0 {
     \\                out = rest_of(out, from: count, alloc)
@@ -19600,9 +19715,12 @@ const TEXT_NANOS_BRIDGE: Str =
     \\                }
     \\            }
     \\        }
-    \\        let Some(count) = ring_drained(at.inbound, into: mut pending, alloc) else {
-    \\            breached(at.handle)
-    \\            return
+    \\        let count = match attempt ring_drained(at.inbound, into: mut pending, alloc) {
+    \\            Ok(drained) => drained
+    \\            Err(flaw) => {
+    \\                breached(at.handle, flaw, alloc)
+    \\                return
+    \\            }
     \\        }
     \\        if count > 0 {
     \\            moved = true
@@ -19615,15 +19733,18 @@ const TEXT_NANOS_BRIDGE: Str =
     \\                break
     \\            }
     \\            if len > MOST_RECORD {
-    \\                breached(at.handle)
+    \\                breached(at.handle, flaw: Flaw.Long(u64.widen(len)), alloc)
     \\                return
     \\            }
     \\            let Some(record) = frame_off(mut pending, len, alloc) else {
     \\                break
     \\            }
-    \\            if not try await heard(record) {
-    \\                breached(at.handle)
-    \\                return
+    \\            match try await heard(record) {
+    \\                Some(flaw) => {
+    \\                    breached(at.handle, flaw, alloc)
+    \\                    return
+    \\                }
+    \\                None => {}
     \\            }
     \\        }
     \\        if moved or pump.closed.contents().load() {
@@ -19656,10 +19777,10 @@ const TEXT_NANOS_BRIDGE: Str =
     \\} rest_of
     \\
     \\/// Tells the kernel that the other end of the end of a bridge whose handle is `handle` wrote what
-    \\/// no end writes, which ends the other end's job or instance and closes this end.
-    \\fn breached(handle: u64) {
+    \\/// no end writes, by its flaw, which ends the other end's job or instance and closes this end.
+    \\fn breached(handle: u64, flaw: Flaw, alloc: mem::Alloc) {
     \\    var nothing = Array[u8, 1].filled(0)
-    \\    discard invoke(handle, operation: BRIDGE_BREACH, args: b"", result: mut nothing.view_mut())
+    \\    discard invoke(handle, operation: BRIDGE_BREACH, args: encoded(flaw, alloc).view(), result: mut nothing.view_mut())
     \\} breached
     \\
     \\/// Rings the other end of the end of a bridge whose handle is `handle`.
@@ -19683,46 +19804,45 @@ const TEXT_NANOS_BRIDGE: Str =
     \\
     \\/// The count of bytes the writer of the ring of the frame at `frame` has written, and the count its
     \\/// reader has read.
-    \\struct Counts derives Copy {
+    \\struct Counts derives Copy, Encode, Render {
     \\    written: u64
     \\    read: u64
     \\} Counts
     \\
-    \\/// The counts of the ring of the frame at `frame`, none when no reader and writer leave them.
-    \\fn counts_of(frame: u64) -> Option[Counts] {
+    \\/// The counts of the ring of the frame at `frame`; fails when no reader and writer leave them.
+    \\fn counts_of(frame: u64) -> Counts fails Flaw {
     \\    let written = trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" { hw::Ptr[u64].of_addr(usize.widen(frame + RING_WRITTEN)).atomic_load(hw::Order.SeqCst) }
     \\    let read = trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" { hw::Ptr[u64].of_addr(usize.widen(frame + RING_READ)).atomic_load(hw::Order.SeqCst) }
+    \\    let counts = Counts(written: written, read: read)
     \\    if written < read or written - read > RING_BYTES {
-    \\        return None
+    \\        fail Flaw.Counted(counts)
     \\    }
-    \\    return Some(Counts(written: written, read: read))
+    \\    return counts
     \\} counts_of
     \\
     \\/// Whether the ring of the frame at `frame` holds bytes its reader has not read.
     \\fn ring_holds(frame: u64) -> bool {
-    \\    return match counts_of(frame) {
-    \\        Some(counts) => counts.written > counts.read
-    \\        None => true
+    \\    return match attempt counts_of(frame) {
+    \\        Ok(counts) => counts.written > counts.read
+    \\        Err(_) => true
     \\    }
     \\} ring_holds
     \\
     \\/// Whether the ring of the frame at `frame` has room for its writer.
     \\fn ring_has_room(frame: u64) -> bool {
-    \\    return match counts_of(frame) {
-    \\        Some(counts) => counts.written - counts.read < RING_BYTES
-    \\        None => true
+    \\    return match attempt counts_of(frame) {
+    \\        Ok(counts) => counts.written - counts.read < RING_BYTES
+    \\        Err(_) => true
     \\    }
     \\} ring_has_room
     \\
     \\/// Appends to `into` the bytes of the ring of the frame at `frame` its writer has written and this
-    \\/// end has not read, giving their count; none when its counts are ones no reader and writer leave.
-    \\fn ring_drained(frame: u64, mut into: mem::Bytes, alloc: mem::Alloc) -> Option[u64] {
-    \\    let Some(counts) = counts_of(frame) else {
-    \\        return None
-    \\    }
+    \\/// end has not read, giving their count; fails when its counts are ones no reader and writer leave.
+    \\fn ring_drained(frame: u64, mut into: mem::Bytes, alloc: mem::Alloc) -> u64 fails Flaw {
+    \\    let counts = try counts_of(frame)
     \\    let count = counts.written - counts.read
     \\    if count == 0 {
-    \\        return Some(0)
+    \\        return 0
     \\    }
     \\    var room = mem::Bytes.zeroed(usize.widen(count), alloc)
     \\    let to = hw::Ptr.of_view_mut(mut room.view_mut())
@@ -19735,21 +19855,19 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" {
     \\        hw::Ptr[u64].of_addr(usize.widen(frame + RING_READ)).atomic_store(counts.written, order: hw::Order.SeqCst)
     \\    }
-    \\    return Some(count)
+    \\    return count
     \\} ring_drained
     \\
     \\/// Writes into the ring of the frame at `frame` as many bytes of `data` as it has room for, giving
-    \\/// their count; none when its counts are ones no reader and writer leave.
-    \\fn ring_filled(frame: u64, data: Slice[u8]) -> Option[usize] {
-    \\    let Some(counts) = counts_of(frame) else {
-    \\        return None
-    \\    }
+    \\/// their count; fails when its counts are ones no reader and writer leave.
+    \\fn ring_filled(frame: u64, data: Slice[u8]) -> usize fails Flaw {
+    \\    let counts = try counts_of(frame)
     \\    var count = RING_BYTES - (counts.written - counts.read)
     \\    if u64.widen(data.len()) < count {
     \\        count = u64.widen(data.len())
     \\    }
     \\    if count == 0 {
-    \\        return Some(0)
+    \\        return 0
     \\    }
     \\    each_piece(at: counts.written, count, body: fn(offset: u64, from: u64, len: u64) {
     \\        trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space, and `data` holds `count` bytes" {
@@ -19759,7 +19877,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    trusted "the frame at `frame` is a frame of a bridge the kernel maps for the space" {
     \\        hw::Ptr[u64].of_addr(usize.widen(frame + RING_WRITTEN)).atomic_store(counts.written + count, order: hw::Order.SeqCst)
     \\    }
-    \\    return Some(usize.widen(count))
+    \\    return usize.widen(count)
     \\} ring_filled
     \\
     \\/// Carries the handles of the space's table that `handles` names into the table of the other end
@@ -19835,10 +19953,11 @@ const TEXT_NANOS_BRIDGE: Str =
     \\} rode_across
     \\
     \\/// Gives the reply a record of the end of a bridge holds to the wait of its number, its handles
-    \\/// claimed; false for a record no serving end writes.
-    \\fn reply_heard(record: mem::Bytes, pump: Pump, alloc: mem::Alloc) -> bool fails task::Cancelled uses wait {
-    \\    let Ok(BridgeReply(id: id, reply: reply, revoked: revoked)) = attempt mem::wire::Codec[BridgeReply].decode(Untrusted.of(record.view()), alloc) else {
-    \\        return false
+    \\/// claimed; gives the flaw of a record no serving end writes.
+    \\fn reply_heard(record: mem::Bytes, pump: Pump, alloc: mem::Alloc) -> Option[Flaw] fails task::Cancelled uses wait {
+    \\    let BridgeReply(id: id, reply: reply, revoked: revoked) = match attempt mem::wire::Codec[BridgeReply].decode(Untrusted.of(record.view()), alloc) {
+    \\        Ok(decoded) => decoded
+    \\        Err(error) => return Some(Flaw.Undecoded(decode_code(error)))
     \\    }
     \\    var answer = PortAnswer.Unknown
     \\    if revoked {
@@ -19847,36 +19966,39 @@ const TEXT_NANOS_BRIDGE: Str =
     \\    match reply {
     \\        Some(payload) => {
     \\            let Some(crossing) = claimed(pump.handle, token: payload.carried, alloc) else {
-    \\                return false
+    \\                return Some(Flaw.Unnamed(payload.carried))
     \\            }
+    \\            let moved = payload.moved
     \\            let Some(bytes) = payload_bytes(pump.handle, take payload, alloc) else {
-    \\                return false
+    \\                return Some(Flaw.Unnamed(moved))
     \\            }
     \\            answer = PortAnswer.Replied(Carrying(bytes: take bytes, handles: take crossing))
     \\        }
     \\        None => {}
     \\    }
     \\    try await port_replied(PortReply(id: id, answer: take answer), waits: pump.waits)
-    \\    return true
+    \\    return None
     \\} reply_heard
     \\
     \\/// Gives the instance the call a record of the end of a bridge holds, numbered with `OVER_BRIDGE` set,
     \\/// its handles claimed and minted through the remote capability of `bridges`, keeping where its
     \\/// reply goes; when `admits`, has the kernel admit it first, replying with a failure to one it does
-    \\/// not admit; false for a record no calling end writes, which carries handles when `admits`.
-    \\fn call_heard(record: mem::Bytes, pump: Pump, bridges: Bridges, calls: task::Sender[Called], admits: bool) -> bool fails task::Cancelled uses wait {
+    \\/// not admit; gives the flaw of a record no calling end writes, which carries handles when `admits`.
+    \\fn call_heard(record: mem::Bytes, pump: Pump, bridges: Bridges, calls: task::Sender[Called], admits: bool) -> Option[Flaw] fails task::Cancelled uses wait {
     \\    let alloc = bridges.alloc
-    \\    let Ok(BridgeCall(id: caller, hash: hash, header: header, payload: payload)) = attempt mem::wire::Codec[BridgeCall].decode(Untrusted.of(record.view()), alloc) else {
-    \\        return false
+    \\    let BridgeCall(id: caller, hash: hash, header: header, payload: payload) = match attempt mem::wire::Codec[BridgeCall].decode(Untrusted.of(record.view()), alloc) {
+    \\        Ok(decoded) => decoded
+    \\        Err(error) => return Some(Flaw.Undecoded(decode_code(error)))
     \\    }
     \\    if admits and payload.carried != 0 {
-    \\        return false
+    \\        return Some(Flaw.Carried(payload.carried))
     \\    }
     \\    let Some(crossing) = claimed(pump.handle, token: payload.carried, alloc) else {
-    \\        return false
+    \\        return Some(Flaw.Unnamed(payload.carried))
     \\    }
+    \\    let moved = payload.moved
     \\    let Some(bytes) = payload_bytes(pump.handle, take payload, alloc) else {
-    \\        return false
+    \\        return Some(Flaw.Unnamed(moved))
     \\    }
     \\    var encoding = sys::Encoded.empty(alloc)
     \\    mut encoding.bytes.append(bytes.view())
@@ -19886,7 +20008,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        let admission = invoke(pump.handle, operation: BRIDGE_ADMIT, args: admitting.view(), result: mut nothing.view_mut())
     \\        if admission != 0 {
     \\            try await pump.queue(framed(BridgeReply(id: caller, reply: None, revoked: admission == STALE), alloc))
-    \\            return true
+    \\            return None
     \\        }
     \\    }
     \\    for crossed in crossing {
@@ -19903,7 +20025,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        discard mut routes.waiting.insert(id, value: Route(pump: pump.share(), call: caller))
     \\    }
     \\    discard attempt await calls.send(Called(id: id, hash: hash, request: id, header: header_of(header), encoding: take encoding, alloc: alloc))
-    \\    return true
+    \\    return None
     \\} call_heard
     \\
     \\/// Writes the answer of an instance to the call numbered `id`, which reached it over a bridge, to
@@ -20568,8 +20690,8 @@ const TEXT_NANOS_HELD: Str =
     \\/// and its handles those of the entries of the space's `table` it names, and gives `work` each call
     \\/// the instance makes through a port; once the space frames a message it cannot decode or longer
     \\/// than `MOST_BYTES`, names wrongly where one moved, or frames an operation its runner capability
-    \\/// sends, it stops hearing it and has `isolation` end the instance numbered `job` as breaching the
-    \\/// channel.
+    \\/// sends, it stops hearing it and has `isolation` end the instance numbered `job` for that breach of
+    \\/// the channel.
     \\fn answered_up(isolation: Isolation, link: Link, answers: task::Sender[Routed], allocs: task::Cown[mem::Map[u64, mem::Alloc]], table: Table, job: u64, work: task::Sender[Work], alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    let door = isolation.door.contents()
     \\    var pending = mem::Bytes.empty(alloc)
@@ -20577,8 +20699,8 @@ const TEXT_NANOS_HELD: Str =
     \\        let heard = try await next_up(link, mut pending, alloc)
     \\        let up = match try await moved_heard(door, take heard, table, job, alloc) {
     \\            Heard.Up(up) => up
-    \\            Heard.Breach => {
-    \\                try await door.asked(Ask.Breach(job))
+    \\            Heard.Breach(flaw) => {
+    \\                try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Own(0), flaw: flaw))))
     \\                return
     \\            }
     \\            Heard.Gone => return
@@ -20592,18 +20714,18 @@ const TEXT_NANOS_HELD: Str =
     \\                discard attempt await work.send(Work.Called(take called))
     \\            }
     \\            Up.Awaited(_) or Up.Networked(_) or Up.Moved(_) => {
-    \\                try await door.asked(Ask.Breach(job))
+    \\                try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Own(0), flaw: MISPLACED))))
     \\                return
     \\            }
     \\        }
     \\    }
     \\} answered_up
     \\
-    \\/// What the kernel hears next up the first channel of a link: a message, a frame it cannot decode
-    \\/// or longer than `MOST_BYTES`, or nothing more once the link has no channel.
+    \\/// What the kernel hears next up the first channel of a link: a message, a breach, by its flaw, or
+    \\/// nothing more once the link has no channel.
     \\enum Heard {
     \\    Up(Up)
-    \\    Breach
+    \\    Breach(Flaw)
     \\    Gone
     \\} Heard
     \\
@@ -20613,7 +20735,7 @@ const TEXT_NANOS_HELD: Str =
     \\        match frame_len(pending) {
     \\            Some(len) => {
     \\                if u64.widen(len) > MOST_BYTES {
-    \\                    return Heard.Breach
+    \\                    return Heard.Breach(Flaw.Long(u64.widen(len)))
     \\                }
     \\                match frame_off(mut pending, len, alloc) {
     \\                    Some(frame) => return up_of(frame, alloc)
@@ -20641,19 +20763,19 @@ const TEXT_NANOS_HELD: Str =
     \\        return heard
     \\    }
     \\    let Some(entry) = table.entry(movement.handle) else {
-    \\        return Heard.Breach
+    \\        return Heard.Breach(Flaw.Unnamed(movement.token))
     \\    }
     \\    let Holding.Runner = entry.holding else {
-    \\        return Heard.Breach
+    \\        return Heard.Breach(Flaw.Unnamed(movement.token))
     \\    }
     \\    if entry.job != job {
-    \\        return Heard.Breach
+    \\        return Heard.Breach(Flaw.Unnamed(movement.token))
     \\    }
     \\    let task::Channel(sender: reply, receiver: replies) = task::Channel[mem::Bytes].bounded(1, alloc)
     \\    try await door.asked(Ask.Read(Reading(handle: movement.handle, token: movement.token, reply: take reply)))
     \\    var receiver = replies
     \\    let Some(bytes) = try await mut receiver.receive() else {
-    \\        return Heard.Breach
+    \\        return Heard.Breach(Flaw.Unnamed(movement.token))
     \\    }
     \\    return up_of(bytes, alloc)
     \\} moved_heard
@@ -20698,7 +20820,7 @@ const TEXT_NANOS_HELD: Str =
     \\fn up_of(frame: mem::Bytes, alloc: mem::Alloc) -> Heard {
     \\    match attempt mem::wire::Codec[Up].decode(Untrusted.of(frame.view()), alloc) {
     \\        Ok(up) => return Heard.Up(take up)
-    \\        Err(_) => return Heard.Breach
+    \\        Err(error) => return Heard.Breach(Flaw.Undecoded(decode_code(error)))
     \\    }
     \\} up_of
     \\
@@ -21859,23 +21981,19 @@ const TEXT_NANOS_ISOLATED: Str =
     \\
     \\/// The numbers of the trap kinds of an index out of range, of exhausted memory, of an exception and
     \\/// of an abandoned domain.
-    \\const BOUNDS: u64 = 0
-    \\
     \\const EXHAUSTED: u64 = 6
     \\
     \\const EXCEPTION: u64 = 15
     \\
     \\const ABANDONED: u64 = 16
     \\
+    \\const BREACH: u64 = 17
+    \\
     \\/// The most bytes the kernel copies out of a space for one call.
     \\const MOST_BYTES: u64 = 1_048_576
     \\
     \\/// The most bytes of a trap report.
     \\const REPORT_BYTES: usize = 4_096
-    \\
-    \\/// The report of the trap ending an instance whose space wrote what no end of its link's first
-    \\/// channel or of a bridge writes.
-    \\const BREACH_REPORT: Str = "trap.bounds writing what no end of a channel writes\\n"
     \\
     \\/// The bytes of a start record and of the record of a port.
     \\const START_BYTES: usize = 152
@@ -21976,18 +22094,18 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// its space, while it runs the instance of a number, to map the frames of a bridge to it; to open
     \\/// the ends of bridges for the instance of a number, which starts once they are open; that the end
     \\/// of a bridge be told its other end wrote or read; to close the end of a bridge; to end the
-    \\/// instance of a number as breaching its link's first channel or a bridge; to give what moved to
-    \\/// the kernel through the runner capability of an instance; to tell the runtime of the job or
-    \\/// instance of a number the result of an operation it sent through its runner capability; and to
-    \\/// take back the frames that moved for the ends of bridges and the runner capabilities its table no
-    \\/// longer names, giving back the frames a job or instance lent.
+    \\/// job or instance that wrote a breach; to give what moved to the kernel through the runner
+    \\/// capability of an instance; to tell the runtime of the job or instance of a number the result of
+    \\/// an operation it sent through its runner capability; and to take back the frames that moved for
+    \\/// the ends of bridges and the runner capabilities its table no longer names, giving back the
+    \\/// frames a job or instance lent.
     \\enum Ask {
     \\    Join(Joining)
     \\    Lend(Borrowing)
     \\    Open(Opening)
     \\    Ring(Ringing)
     \\    Close(Closing)
-    \\    Breach(u64)
+    \\    Breach(Breaching)
     \\    Read(Reading)
     \\    Resolve(Resolution)
     \\    Reclaim(Repaying)
@@ -22716,7 +22834,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// Makes the operation of a capability of a crossing kind or of a network that `message`, which the
     \\/// space of `door`'s isolation sent for the job or instance numbered `job`, encodes, until the
     \\/// sender of `stop` is released, and has the space's runtime told its result; once the space sends
-    \\/// what does not encode such an operation, has the job or instance ended as breaching what it writes.
+    \\/// what does not encode such an operation, has the job or instance ended for that breach.
     \\fn sent_heard(door: Door, job: u64, take message: Message, take stop: task::Receiver[u8], flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    let Message(id: id, bytes: bytes) = message
     \\    match try await moved_heard(door, heard: up_of(bytes, alloc), table: door.table, job, alloc) {
@@ -22725,7 +22843,8 @@ const TEXT_NANOS_ISOLATED: Str =
     \\            try await door.answered(flows, job, id, take answer)
     \\        }
     \\        Heard.Up(Up.Networked(asked)) => try await network_served(door, job, id, take asked, take stop, flows, exec, alloc)
-    \\        else => try await door.asked(Ask.Breach(job))
+    \\        Heard.Breach(flaw) => try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Sent, flaw: flaw))))
+    \\        else => try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Sent, flaw: MISPLACED))))
     \\    }
     \\} sent_heard
     \\
@@ -22766,7 +22885,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// the space joined it for it, the frames the space owes it, the runner it acts through, what
     \\/// crossed into the space's table for each capability that runner holds by number, the addresses at
     \\/// which the space maps its link's frames and the frames of the bridges it holds, whether its
-    \\/// holder abandoned it, whether it breached a channel and whether the space's runtime was ordered
+    \\/// holder abandoned it, the first breach it wrote and whether the space's runtime was ordered
     \\/// to abandon it, how many messages the space sent through its runner capability whose results its
     \\/// runtime is yet to be told, the executor whose tasks run the space's thread while its runtime
     \\/// runs the job's or instance's tasks, the handle of the account its runtime runs them on, 0 until
@@ -22780,7 +22899,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    ids: mem::Map[u64, Carried]
     \\    frames: mem::List[u64]
     \\    halted: mem::Shared[core::atomic::AtomicBool]
-    \\    breached: bool
+    \\    breached: Option[Breach]
     \\    abandoning: bool
     \\    calling: u64
     \\    exec: task::Executor
@@ -23031,8 +23150,8 @@ const TEXT_NANOS_ISOLATED: Str =
     \\            Ask.Close(closing) => {
     \\                discard attempt await placed_asked(Ask.Close(take closing), mut placing, mut frames, alloc)
     \\            }
-    \\            Ask.Breach(id) => {
-    \\                discard attempt await placed_asked(Ask.Breach(id), mut placing, mut frames, alloc)
+    \\            Ask.Breach(breaching) => {
+    \\                discard attempt await placed_asked(Ask.Breach(breaching), mut placing, mut frames, alloc)
     \\            }
     \\            Ask.Resolve(resolution) => {
     \\                discard attempt await placed_asked(Ask.Resolve(take resolution), mut placing, mut frames, alloc)
@@ -23199,7 +23318,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    for address in ports {
     \\        mut unmapping.push(address)
     \\    }
-    \\    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, halted: take halted, breached: false, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
+    \\    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, halted: take halted, breached: None, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
     \\    mut held.pending.push(Pending(id: id, bundle: take bundle, component: take component, input: take input, header: header, held: instance, frames: take addresses, keys: take keys, channels: take channels, runner: acting, granting: take granted, bridging: holding_back))
     \\    mut placing.push(Placed(space: take returned_space, driving: take held))
     \\} admitted
@@ -23253,18 +23372,20 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    return false
     \\} Driven.halts
     \\
-    \\/// Has the instance numbered `id` abandoned as breaching its link's first channel or a bridge.
-    \\fn Driven.breached(mut self, mut space: sys::load::Space, id: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
-    \\    let Some(found) = mut self.jobs.get_mut(id) else {
+    \\/// Has the job or instance `breaching` names abandoned for the breach it wrote.
+    \\fn Driven.breached(mut self, mut space: sys::load::Space, breaching: Breaching, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
+    \\    let Some(found) = mut self.jobs.get_mut(breaching.id) else {
     \\        return
     \\    }
     \\    var running = found
-    \\    running.breached = true
+    \\    if running.breached.is_none() {
+    \\        running.breached = Some(breaching.breach)
+    \\    }
     \\    if running.abandoning {
     \\        return
     \\    }
     \\    running.abandoning = true
-    \\    mut self.abandoned(mut space, id, mut frames, alloc)
+    \\    mut self.abandoned(mut space, id: breaching.id, mut frames, alloc)
     \\} Driven.breached
     \\
     \\/// Has the job or instance numbered `id` abandoned: ends it at once when its runtime has not
@@ -23359,7 +23480,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\
     \\/// Ends every job and instance the space runs as `Driven.job_ended` does, each `Trapped` with a
     \\/// trap of the kind `kind` numbers whose report is `report` unless its holder abandoned it or it
-    \\/// breached a channel.
+    \\/// wrote a breach.
     \\fn Driven.ended_all(mut self, mut space: sys::load::Space, kind: u64, report: Str, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
     \\    var ids = mem::List[u64].empty(alloc)
     \\    for entry in self.jobs {
@@ -23375,8 +23496,8 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// Ends the job or instance numbered `id`, unmapping its link's frames and those of its bridges'
     \\/// ends, leaving the image of its bundle, whose frames go back to `frames`, taking back the entries
     \\/// of the space's table added for it and closing those ends: `Abandoned` once its holder abandoned
-    \\/// it, `Trapped` with a trap of `trap.bounds` whose report is `BREACH_REPORT` once it breached a
-    \\/// channel, and as `otherwise` says otherwise. The space owes it the frames it lent, less those its
+    \\/// it, `Trapped` with the trap `Breach.trapping` gives once it wrote a breach, and as `otherwise`
+    \\/// says otherwise. The space owes it the frames it lent, less those its
     \\/// start drew for its bundle's image and with those its end gives back.
     \\fn Driven.job_ended(mut self, mut space: sys::load::Space, id: u64, take otherwise: Outcome, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
     \\    let Some(running) = mut self.jobs.remove(id) else {
@@ -23400,8 +23521,13 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    var how = otherwise
     \\    if running.halted.contents().load() {
     \\        how = Outcome.Ended(Ended.Abandoned)
-    \\    } else if running.breached {
-    \\        how = Outcome.Trapped(Trapping(kind: BOUNDS, report: text::String.of(BREACH_REPORT, alloc)))
+    \\    } else {
+    \\        match running.breached {
+    \\            Some(ending) => {
+    \\                how = Outcome.Trapped(ending.trapping(alloc))
+    \\            }
+    \\            None => {}
+    \\        }
     \\    }
     \\    discard running.ended.offer(Ending(outcome: take how, owed: owed))
     \\} Driven.job_ended
@@ -31051,6 +31177,7 @@ const TEXT_SYS_SYS: Str =
     \\    Poisoned
     \\    Exception
     \\    Abandoned
+    \\    Breach
     \\} TrapKind
     \\
     \\pub open struct Fs {

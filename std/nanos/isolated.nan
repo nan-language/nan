@@ -147,23 +147,19 @@ const ENDS_CANCELLED: u64 = 4
 
 /// The numbers of the trap kinds of an index out of range, of exhausted memory, of an exception and
 /// of an abandoned domain.
-const BOUNDS: u64 = 0
-
 const EXHAUSTED: u64 = 6
 
 const EXCEPTION: u64 = 15
 
 const ABANDONED: u64 = 16
 
+const BREACH: u64 = 17
+
 /// The most bytes the kernel copies out of a space for one call.
 const MOST_BYTES: u64 = 1_048_576
 
 /// The most bytes of a trap report.
 const REPORT_BYTES: usize = 4_096
-
-/// The report of the trap ending an instance whose space wrote what no end of its link's first
-/// channel or of a bridge writes.
-const BREACH_REPORT: Str = "trap.bounds writing what no end of a channel writes\n"
 
 /// The bytes of a start record and of the record of a port.
 const START_BYTES: usize = 152
@@ -264,18 +260,18 @@ struct Asks {
 /// its space, while it runs the instance of a number, to map the frames of a bridge to it; to open
 /// the ends of bridges for the instance of a number, which starts once they are open; that the end
 /// of a bridge be told its other end wrote or read; to close the end of a bridge; to end the
-/// instance of a number as breaching its link's first channel or a bridge; to give what moved to
-/// the kernel through the runner capability of an instance; to tell the runtime of the job or
-/// instance of a number the result of an operation it sent through its runner capability; and to
-/// take back the frames that moved for the ends of bridges and the runner capabilities its table no
-/// longer names, giving back the frames a job or instance lent.
+/// job or instance that wrote a breach; to give what moved to the kernel through the runner
+/// capability of an instance; to tell the runtime of the job or instance of a number the result of
+/// an operation it sent through its runner capability; and to take back the frames that moved for
+/// the ends of bridges and the runner capabilities its table no longer names, giving back the
+/// frames a job or instance lent.
 enum Ask {
     Join(Joining)
     Lend(Borrowing)
     Open(Opening)
     Ring(Ringing)
     Close(Closing)
-    Breach(u64)
+    Breach(Breaching)
     Read(Reading)
     Resolve(Resolution)
     Reclaim(Repaying)
@@ -1004,7 +1000,7 @@ enum Notified {
 /// Makes the operation of a capability of a crossing kind or of a network that `message`, which the
 /// space of `door`'s isolation sent for the job or instance numbered `job`, encodes, until the
 /// sender of `stop` is released, and has the space's runtime told its result; once the space sends
-/// what does not encode such an operation, has the job or instance ended as breaching what it writes.
+/// what does not encode such an operation, has the job or instance ended for that breach.
 fn sent_heard(door: Door, job: u64, take message: Message, take stop: task::Receiver[u8], flows: task::Cown[Flows], exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     let Message(id: id, bytes: bytes) = message
     match try await moved_heard(door, heard: up_of(bytes, alloc), table: door.table, job, alloc) {
@@ -1013,7 +1009,8 @@ fn sent_heard(door: Door, job: u64, take message: Message, take stop: task::Rece
             try await door.answered(flows, job, id, take answer)
         }
         Heard.Up(Up.Networked(asked)) => try await network_served(door, job, id, take asked, take stop, flows, exec, alloc)
-        else => try await door.asked(Ask.Breach(job))
+        Heard.Breach(flaw) => try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Sent, flaw: flaw))))
+        else => try await door.asked(Ask.Breach(Breaching(id: job, breach: Breach(place: Place.Sent, flaw: MISPLACED))))
     }
 } sent_heard
 
@@ -1054,7 +1051,7 @@ fn shared_into(mut space: sys::load::Space, frame: hw::UserFrame, mut addresses:
 /// the space joined it for it, the frames the space owes it, the runner it acts through, what
 /// crossed into the space's table for each capability that runner holds by number, the addresses at
 /// which the space maps its link's frames and the frames of the bridges it holds, whether its
-/// holder abandoned it, whether it breached a channel and whether the space's runtime was ordered
+/// holder abandoned it, the first breach it wrote and whether the space's runtime was ordered
 /// to abandon it, how many messages the space sent through its runner capability whose results its
 /// runtime is yet to be told, the executor whose tasks run the space's thread while its runtime
 /// runs the job's or instance's tasks, the handle of the account its runtime runs them on, 0 until
@@ -1068,7 +1065,7 @@ struct Running {
     ids: mem::Map[u64, Carried]
     frames: mem::List[u64]
     halted: mem::Shared[core::atomic::AtomicBool]
-    breached: bool
+    breached: Option[Breach]
     abandoning: bool
     calling: u64
     exec: task::Executor
@@ -1319,8 +1316,8 @@ fn asks_served(cpu: hw::Ring0, tenant: u64, isolation: Isolation, mut placing: m
             Ask.Close(closing) => {
                 discard attempt await placed_asked(Ask.Close(take closing), mut placing, mut frames, alloc)
             }
-            Ask.Breach(id) => {
-                discard attempt await placed_asked(Ask.Breach(id), mut placing, mut frames, alloc)
+            Ask.Breach(breaching) => {
+                discard attempt await placed_asked(Ask.Breach(breaching), mut placing, mut frames, alloc)
             }
             Ask.Resolve(resolution) => {
                 discard attempt await placed_asked(Ask.Resolve(take resolution), mut placing, mut frames, alloc)
@@ -1487,7 +1484,7 @@ fn admitted(cpu: hw::Ring0, tenant: u64, isolation: Isolation, take joining: Joi
     for address in ports {
         mut unmapping.push(address)
     }
-    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, halted: take halted, breached: false, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
+    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, halted: take halted, breached: None, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
     mut held.pending.push(Pending(id: id, bundle: take bundle, component: take component, input: take input, header: header, held: instance, frames: take addresses, keys: take keys, channels: take channels, runner: acting, granting: take granted, bridging: holding_back))
     mut placing.push(Placed(space: take returned_space, driving: take held))
 } admitted
@@ -1541,18 +1538,20 @@ fn Driven.halts(mut self, mut space: sys::load::Space, mut frames: mem::List[hw:
     return false
 } Driven.halts
 
-/// Has the instance numbered `id` abandoned as breaching its link's first channel or a bridge.
-fn Driven.breached(mut self, mut space: sys::load::Space, id: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
-    let Some(found) = mut self.jobs.get_mut(id) else {
+/// Has the job or instance `breaching` names abandoned for the breach it wrote.
+fn Driven.breached(mut self, mut space: sys::load::Space, breaching: Breaching, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
+    let Some(found) = mut self.jobs.get_mut(breaching.id) else {
         return
     }
     var running = found
-    running.breached = true
+    if running.breached.is_none() {
+        running.breached = Some(breaching.breach)
+    }
     if running.abandoning {
         return
     }
     running.abandoning = true
-    mut self.abandoned(mut space, id, mut frames, alloc)
+    mut self.abandoned(mut space, id: breaching.id, mut frames, alloc)
 } Driven.breached
 
 /// Has the job or instance numbered `id` abandoned: ends it at once when its runtime has not
@@ -1647,7 +1646,7 @@ fn Driven.noticeable(self) -> Option[usize] {
 
 /// Ends every job and instance the space runs as `Driven.job_ended` does, each `Trapped` with a
 /// trap of the kind `kind` numbers whose report is `report` unless its holder abandoned it or it
-/// breached a channel.
+/// wrote a breach.
 fn Driven.ended_all(mut self, mut space: sys::load::Space, kind: u64, report: Str, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
     var ids = mem::List[u64].empty(alloc)
     for entry in self.jobs {
@@ -1663,8 +1662,8 @@ fn Driven.ended_all(mut self, mut space: sys::load::Space, kind: u64, report: St
 /// Ends the job or instance numbered `id`, unmapping its link's frames and those of its bridges'
 /// ends, leaving the image of its bundle, whose frames go back to `frames`, taking back the entries
 /// of the space's table added for it and closing those ends: `Abandoned` once its holder abandoned
-/// it, `Trapped` with a trap of `trap.bounds` whose report is `BREACH_REPORT` once it breached a
-/// channel, and as `otherwise` says otherwise. The space owes it the frames it lent, less those its
+/// it, `Trapped` with the trap `Breach.trapping` gives once it wrote a breach, and as `otherwise`
+/// says otherwise. The space owes it the frames it lent, less those its
 /// start drew for its bundle's image and with those its end gives back.
 fn Driven.job_ended(mut self, mut space: sys::load::Space, id: u64, take otherwise: Outcome, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
     let Some(running) = mut self.jobs.remove(id) else {
@@ -1688,8 +1687,13 @@ fn Driven.job_ended(mut self, mut space: sys::load::Space, id: u64, take otherwi
     var how = otherwise
     if running.halted.contents().load() {
         how = Outcome.Ended(Ended.Abandoned)
-    } else if running.breached {
-        how = Outcome.Trapped(Trapping(kind: BOUNDS, report: text::String.of(BREACH_REPORT, alloc)))
+    } else {
+        match running.breached {
+            Some(ending) => {
+                how = Outcome.Trapped(ending.trapping(alloc))
+            }
+            None => {}
+        }
     }
     discard running.ended.offer(Ending(outcome: take how, owed: owed))
 } Driven.job_ended

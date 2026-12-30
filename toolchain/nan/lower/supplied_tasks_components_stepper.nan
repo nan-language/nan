@@ -31,8 +31,11 @@ fn stepper_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         "deliver_headed" => stepper_deliver(mut lo, mut fx, supply, headed: true)
         "step" => {
             let record = stepper_record(mut fx, supply)
-            stepper_step(mut lo, mut fx, supply, record, types: stepper_types(lo, supply), out: None)
+            stepper_step(mut lo, mut fx, supply, record, types: stepper_types(lo, supply), before: fn(mut lo1: Lowering, mut fx1: Fx, at: clif::Value, slot: clif::Value) -> Option[Called] {
+                return None
+            })
         }
+        "step_told" => stepper_step_told(mut lo, mut fx, supply)
         "incoming" => {
             let record = stepper_record(mut fx, supply)
             stepper_wait(mut lo, mut fx, supply, record, until_idle: false)
@@ -99,11 +102,28 @@ fn stepper_deliver(mut lo: Lowering, mut fx: Fx, supply: Supply, headed: bool) {
     supply.done(mut lo, mut fx)
 } stepper_deliver
 
+/// `mut s.step_told(told: t)`: a step of the stepper, which calls `t` with what it handles and the
+/// message before its handler runs.
+fn stepper_step_told(mut lo: Lowering, mut fx: Fx, supply: Supply) {
+    let record = stepper_record(mut fx, supply)
+    let types = stepper_types(lo, supply)
+    let told_ty = fn_param(lo, supply, index: 1)
+    let told = supply.param(1).address_value()
+    let handled = lo.std_ty("sys", type_name: "Handled", args: mem::List[ty::Ty].empty(lo.alloc))
+    stepper_step(mut lo, mut fx, supply, record, types, before: fn(mut lo1: Lowering, mut fx1: Fx, at: clif::Value, slot: clif::Value) -> Option[Called] {
+        var args = mem::List[Held].empty(fx1.alloc)
+        mut args.push(mut lo1.held_at(mut fx1, ty: handled, address: at))
+        mut args.push(mut lo1.held_at(mut fx1, ty: types.message, address: slot))
+        return Some(mut lo1.call_value(mut fx1, fn_ty: told_ty, function: told, args: args.view()))
+    })
+} stepper_step_told
+
 /// `mut s.step()`, its stepper's record at `record` and its state, Env and message types given:
 /// the oldest message of the intake handled, and `Some` of what it handled, `None` when the
-/// intake is empty. With `out`, the address of a `sys::Encoded` and the message a protocol's,
-/// the encoding of the call the message makes is appended to `out` before its handler runs.
-fn stepper_step(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value, types: StepperTypes, out: Option[clif::Value]) {
+/// intake is empty. `before` makes the code run before the handler, given the addresses of the
+/// `sys::Handled` and of the message; the failure of a call it gives is the step's once the
+/// handler has run.
+fn stepper_step(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value, types: StepperTypes, before: fn(mut lo: Lowering, mut fx: Fx, at: clif::Value, slot: clif::Value) -> Option[Called]) {
     let option = supply.abi.result
     let handled = lo.std_ty("sys", type_name: "Handled", args: mem::List[ty::Ty].empty(lo.alloc))
     let laid = mut lo.layout_of(option)
@@ -117,18 +137,12 @@ fn stepper_step(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Valu
     let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: oldest, y: 0)
     mut lo.write_option_with(mut fx, layout_ty: option, address: result, presence: present, write_payload: fn(mut lo1: Lowering, mut fx1: Fx, at: clif::Value) {
         let taken = components_take_oldest(mut lo1, fx: mut fx1, record, oldest, message: types.message, handled: Some(HandledAt(handled: handled, at: at)))
-        match out {
-            Some(encoded) => {
-                match lo1.ck.types().kind(types.message) {
-                    ty::TyKind.Item(item: protocol, args: _) => {
-                        discard protocols_append_any(mut lo1, fx: mut fx1, supply, protocol, value: taken.slot, out: encoded)
-                    }
-                    else => {}
-                }
-            }
+        let told = before(mut lo1, fx: mut fx1, at, slot: taken.slot)
+        components_handle(mut lo1, fx: mut fx1, record, state: types.state, env: types.env, message: types.message, slot: taken.slot, header: taken.header, node: Some(oldest))
+        match told {
+            Some(called) => supply.forward_failure(mut lo1, fx: mut fx1, called)
             None => {}
         }
-        components_handle(mut lo1, fx: mut fx1, record, state: types.state, env: types.env, message: types.message, slot: taken.slot, header: taken.header, node: Some(oldest))
     })
     let empty = mut fx.b.bxor_imm_s(present, y: 1)
     mut fx.if_true(empty, then: fn[mut lo](mut fx1: Fx) {

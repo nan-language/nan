@@ -12,7 +12,7 @@ use super::sig::FnSig;
 use super::ty::Ty;
 
 /// The supplied operations that draw memory although no `try_` form names them.
-const DRAWING: [&str; 58] = [
+const DRAWING: [&str; 59] = [
     "mem::Shared.make_mut",
     "mem::wire::Codec.decode",
     "mem::wire::Codec.decode_from",
@@ -38,6 +38,7 @@ const DRAWING: [&str; 58] = [
     "sys::Stepper.resume",
     "sys::Stepper.deliver",
     "sys::Stepper.step",
+    "sys::Stepper.step_told",
     "sys::Stepper.resumed",
     "sys::Stepper.pressure",
     "sys::Stepper.health",
@@ -143,11 +144,12 @@ const COUNTED: [&str; 5] = [
 /// The supplied operations calling a component's handlers or a job's entry on the calling task,
 /// whose digests hold the declared digest of a call through `sys::Component`, a system interface
 /// or a function type.
-const HANDLING: [&str; 10] = [
+const HANDLING: [&str; 11] = [
     "nanos::call",
     "sys::Stepper.start",
     "sys::Stepper.deliver",
     "sys::Stepper.step",
+    "sys::Stepper.step_told",
     "sys::Stepper.resumed",
     "sys::Stepper.pressure",
     "sys::Stepper.health",

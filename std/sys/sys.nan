@@ -522,6 +522,8 @@ pub fn Stepper.deliver_headed(mut self, take message: M, header: Header)
 
 pub fn Stepper.step(mut self) -> Option[Handled]
 
+pub fn Stepper.step_told[E](mut self, told: fn(handled: Handled, message: M) fails E uses wait) -> Option[Handled] fails E uses wait
+
 pub fn Stepper.take_sent(mut self) -> Option[Sent[M]]
 
 pub fn Stepper.take_held(mut self) -> Option[u64]
@@ -2569,6 +2571,59 @@ test posted_messages_step_with_the_encoding_of_their_call for Wire.step_encoded 
     expect posted and handled.operation == number and none.is_none()
     expect out.bytes.view() == expected.bytes.view()
 } posted_messages_step_with_the_encoding_of_their_call
+
+test the_message_a_step_took_is_told_before_its_handler_traps for Stepper.step_told {
+    let world = testing::world()
+    let last = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    let telling = last.share()
+    let env = ProbeEnv(clock: world.clock, counted: 0xffff_ffff_ffff_ffff)
+    let exec = world.exec
+    let alloc = world.alloc
+    let ended = attempt await Domain.run(fn[take telling, take env]() fails task::Cancelled uses wait {
+        var stepper = try Stepper[Probe, ProbeEnv, ProbeMessage].start(take env, exec, alloc)
+        defer take stepper.abandon()
+        mut stepper.deliver(ProbeMessage.Echo)
+        discard try await mut stepper.step_told(fn(handled: Handled, message: ProbeMessage) {
+            let ProbeMessage.Count = message else {
+                return
+            }
+            telling.contents().store(10 + u64.widen(handled.operation))
+        })
+        undefer stepper
+        discard try await take stepper.end()
+    }, exec, alloc)
+    let trapped = match ended {
+        Ok(Err(_)) => true
+        else => false
+    }
+    let told = last.contents().load()
+    expect trapped and told == 10
+} the_message_a_step_took_is_told_before_its_handler_traps
+
+test the_handler_runs_before_a_step_fails_with_what_its_holder_was_told_failed_with for Stepper.step_told {
+    let world = testing::world()
+    var stepper = try Stepper[Probe, ProbeEnv, ProbeMessage].start(ProbeEnv(clock: world.clock, counted: 0), exec: world.exec, alloc: world.alloc)
+    defer take stepper.abandon()
+    let empty = attempt await mut stepper.step_told(fn(handled: Handled, message: ProbeMessage) fails RunnerError {
+        fail RunnerError.Unknown
+    })
+    mut stepper.deliver(ProbeMessage.Echo)
+    let refused = attempt await mut stepper.step_told(fn(handled: Handled, message: ProbeMessage) fails RunnerError {
+        fail RunnerError.Unknown
+    })
+    undefer stepper
+    let ended = try await take stepper.end()
+    let told_nothing = match empty {
+        Ok(None) => true
+        else => false
+    }
+    let refused_after = match refused {
+        Err(RunnerError.Unknown) => true
+        else => false
+    }
+    expect told_nothing and refused_after
+    expect ended.state.handled == 1
+} the_handler_runs_before_a_step_fails_with_what_its_holder_was_told_failed_with
 
 test abandoned_stepper_refuses_posts for Stepper.abandon {
     let world = testing::world()

@@ -144,8 +144,8 @@ pub closed struct Checkpoint derives Encode {
     pub bytes: mem::Bytes
 } Checkpoint
 
-/// A message an instance handled: what its step gave, and the encoding of the call the message
-/// makes.
+/// A message a step of an instance took: its header and its operation's number, and the encoding of
+/// the call it makes.
 pub closed struct Stepped {
     pub handled: sys::Handled
     pub encoding: sys::Encoded
@@ -232,11 +232,21 @@ pub fn Instance.step(mut self) -> Option[sys::Handled] fails InstanceError uses 
     return handled
 } Instance.step
 
-pub fn Instance.step_encoded(mut self) -> Option[Stepped] fails InstanceError uses wait {
-    let Answer.Stepped(stepped) = try await self.ask(Request.StepEncoded) else {
+pub fn Instance.step_encoded(mut self, mut taken: Option[Stepped]) fails InstanceError uses wait {
+    taken = None
+    let task::Channel(sender: sender, receiver: receiver) = task::Channel[u8].bounded(1, alloc: self.alloc)
+    var answers = try await self.asked(Request.StepEncoded(take receiver))
+    match try await mut answers.receive() {
+        Some(Answer.Stepped(stepped)) => {
+            taken = Some(take stepped)
+        }
+        Some(Answer.Done) => return
+        else => fail InstanceError.Ended
+    }
+    discard sender
+    let Some(_) = try await mut answers.receive() else {
         fail InstanceError.Ended
     }
-    return stepped
 } Instance.step_encoded
 
 pub fn Instance.take_sent(mut self) -> Option[SentCall] fails InstanceError uses wait {
@@ -420,10 +430,11 @@ struct Asked {
 } Asked
 
 /// A stepper operation an instance's holder asks for, a wait with the receiver whose sender the
-/// holder releases to end it.
+/// holder releases to end it, and an encoded step with the one whose sender it releases once it has
+/// the message the step took.
 enum Request {
     Step
-    StepEncoded
+    StepEncoded(task::Receiver[u8])
     TakeSent
     Held
     StartHeld(u64)
@@ -441,11 +452,12 @@ enum Request {
     Wake
 } Request
 
+/// The answer to a request, or, before the answer to an encoded step, the message that step took.
 enum Answer {
     Done
     Flag(bool)
     Handled(Option[sys::Handled])
-    Stepped(Option[Stepped])
+    Stepped(Stepped)
     Taken(Option[SentCall])
     HeldTasks(mem::List[sys::HeldTask])
     Started(usize)
@@ -517,17 +529,27 @@ fn awaiting(waits: task::Cown[Waits], alloc: mem::Alloc) -> Option[Awaited] fail
     return Some(Awaited(id: number, answers: take receiver))
 } awaiting
 
-/// Gives each answer of an instance's domain to its wait until the domain has ended, then ends
-/// every wait left.
+/// Gives each answer of an instance's domain to its wait, which the message an encoded step took
+/// does not end, until the domain has ended, then ends every wait left.
 fn routed(take answered: task::Receiver[Routed], waits: task::Cown[Waits], alloc: mem::Alloc) fails task::Cancelled uses wait {
     var receiver = answered
     loop {
         let Some(Routed.Answered(Replied(id: id, answer: answer))) = try await mut receiver.receive() else {
             break
         }
+        let last = match answer {
+            Answer.Stepped(_) => false
+            else => true
+        }
         let waiting = await when mut waits => mut waits.waiting.remove(id)
         let Some(sender) = waiting else {
             continue
+        }
+        if not last {
+            let again = sender.split()
+            await when mut waits {
+                discard mut waits.waiting.insert(id, value: take again)
+            }
         }
         discard attempt await sender.send(take answer)
     }
@@ -537,8 +559,9 @@ fn routed(take answered: task::Receiver[Routed], waits: task::Cown[Waits], alloc
     }
 } routed
 
-/// Has the instance's task carry out a request, failing with `Ended` once the instance has ended.
-fn Instance.ask(self, take request: Request) -> Answer fails InstanceError uses wait {
+/// Has the instance's task carry out a request, giving the receiver of its answer; fails with
+/// `Ended` once the instance has ended.
+fn Instance.asked(self, take request: Request) -> task::Receiver[Answer] fails InstanceError uses wait {
     let Some(awaited) = try await awaiting(self.waits, alloc: self.alloc) else {
         fail InstanceError.Ended
     }
@@ -548,7 +571,13 @@ fn Instance.ask(self, take request: Request) -> Answer fails InstanceError uses 
         Err(task::SendError.Closed) => fail InstanceError.Ended
         Err(task::SendError.Cancelled(cancelled)) => fail cancelled
     }
-    var answers = receiver
+    return receiver
+} Instance.asked
+
+/// Has the instance's task carry out a request and waits for its answer, failing with `Ended` once
+/// the instance has ended.
+fn Instance.ask(self, take request: Request) -> Answer fails InstanceError uses wait {
+    var answers = try await self.asked(take request)
     let Some(answer) = try await mut answers.receive() else {
         fail InstanceError.Ended
     }
@@ -676,7 +705,7 @@ fn serving[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: s
                 let Some(wanted) = mut carrying.extract() else {
                     return Answer.Done
                 }
-                return try await carried(mut stepper, request: take wanted, exec, alloc)
+                return try await carried(mut stepper, id, request: take wanted, answers, exec, alloc)
             })
             discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: take given)))
         }
@@ -738,17 +767,20 @@ fn under_deadline[T, E](clock: sys::Clock, deadline_ns: Option[u64], body: fn() 
     return try await task::paced(clock, at_ns, body)
 } under_deadline
 
-/// Carries out a request of an instance's holder on its stepper, giving the answer, `Done` when the
-/// holder ended the wait it asked for.
-fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take request: Request, exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
+/// Carries out the request numbered `id` of an instance's holder on its stepper, giving the answer,
+/// `Done` when the holder ended the wait it asked for. An encoded step sends through `answers` the
+/// message it took, and runs its handler once the holder has it or the request is cancelled.
+fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], id: u64, take request: Request, answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
     match request {
         Request.Step => return Answer.Handled(mut stepper.step())
-        Request.StepEncoded => {
-            var encoding = sys::Encoded.empty(alloc)
-            let Some(handled) = sys::Wire[P].step_encoded(mut stepper, out: mut encoding) else {
-                return Answer.Stepped(None)
-            }
-            return Answer.Stepped(Some(Stepped(handled: handled, encoding: take encoding)))
+        Request.StepEncoded(known) => {
+            var held = known
+            discard try await mut stepper.step_told(fn[mut held](handled: sys::Handled, message: P) fails task::Cancelled uses wait {
+                var encoding = sys::Encoded.empty(alloc)
+                discard sys::Wire[P].encode_any(message, out: mut encoding)
+                discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: Answer.Stepped(Stepped(handled: handled, encoding: take encoding)))))
+                discard attempt await mut held.receive()
+            })
         }
         Request.TakeSent => {
             let Some(sys::Sent(message: message, header: header, delay_ns: delay_ns)) = mut stepper.take_sent() else {

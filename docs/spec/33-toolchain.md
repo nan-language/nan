@@ -184,17 +184,17 @@ api core::Option.is_some core/core.nan:8
 ok show core::Option.is_some --api: records 1
 $ nan show sys::Handle --api
 ok show sys::Handle --api: records 5
-api sys::Handle sys/sys.nan:629
+api sys::Handle sys/sys.nan:631
     pub open struct Handle {
     } Handle
     properties: Copy, Send
-api sys::Handle.of sys/sys.nan:632
+api sys::Handle.of sys/sys.nan:634
     pub fn Handle.of[C: Capability and Copy](capability: C) -> Handle
     digest: effects none | authority sys::Handle | may-trap no | terminates
-api sys::Handle.crosses sys/sys.nan:634
+api sys::Handle.crosses sys/sys.nan:636
     pub fn Handle.crosses(self) -> bool
     digest: effects none | authority sys::Handle | may-trap no | terminates
-api sys::Handle.invoke sys/sys.nan:636
+api sys::Handle.invoke sys/sys.nan:638
     pub fn Handle.invoke(
         self,
         operation: u64,
@@ -203,7 +203,7 @@ api sys::Handle.invoke sys/sys.nan:636
         alloc: mem::Alloc,
         ) -> Encoded fails CrossError
     digest: effects alloc | authority sys::Handle | may-trap yes | terminates
-api sys::Handle.call sys/sys.nan:638
+api sys::Handle.call sys/sys.nan:640
     pub fn Handle.call(
         self,
         operation: u64,

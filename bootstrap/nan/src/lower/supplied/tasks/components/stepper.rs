@@ -8,12 +8,13 @@ use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 use cranelift_module::FuncId;
 
 use super::super::super::super::body::Held;
+use super::super::super::super::call::Called;
 use super::super::super::super::fx::{Fx, PTR};
 use super::super::super::super::runtime::regions::WAITING;
 use super::super::super::super::runtime::{Routine, holdings, seeded, settle, tasks};
 use super::super::super::super::{Glue, Lowering};
 use super::super::super::Supply;
-use super::super::super::codecs::protocols::append_any;
+use super::super::super::mem::lists::fn_param;
 use super::{
     HEADER_BYTES, call_handler, draw_record, entry, handle, handler, intake, keyed, oldest_sent,
     release_env, runner, shape, status, take_oldest, take_sent, unreference, wait_for,
@@ -59,7 +60,19 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
         }
         "step" => {
             let record = record(fx);
-            step(lo, fx, supply, record, types_of(supply), None);
+            step(lo, fx, supply, record, types_of(supply), |_, _, _, _| None);
+        }
+        "step_told" => {
+            let record = record(fx);
+            let types = types_of(supply);
+            let told_ty = fn_param(supply, 1);
+            let told = supply.param(1).address();
+            let handled = lo.std_ty("sys", "Handled", Vec::new());
+            let message = types.2.clone();
+            step(lo, fx, supply, record, types, |lo, fx, at, slot| {
+                let args = [lo.held_at(fx, &handled, at), lo.held_at(fx, &message, slot)];
+                Some(lo.call_value(fx, &told_ty, told, &args))
+            });
         }
         "take_sent" => {
             let record = record(fx);
@@ -220,15 +233,16 @@ fn held_task(lo: &mut Lowering, fx: &mut Fx, node: Value, at: Value) {
 /// The state, Env and message types of a stepper.
 /// `mut s.step()`, its stepper's record at `record` and its state, Env and message types given:
 /// the oldest message of the intake handled, and `Some` of what it handled, `None` when the
-/// intake is empty. With `out`, the address of a `sys::Encoded` and the message a protocol's,
-/// the encoding of the call the message makes is appended to `out` before its handler runs.
+/// intake is empty. `before` makes the code run before the handler, given the addresses of the
+/// `sys::Handled` and of the message; the failure of a call it gives is the step's once the
+/// handler has run.
 pub fn step(
     lo: &mut Lowering,
     fx: &mut Fx,
     supply: &Supply,
     record: Value,
     (state, env, message): (Ty, Ty, Ty),
-    out: Option<Value>,
+    before: impl FnOnce(&mut Lowering, &mut Fx, Value, Value) -> Option<Called>,
 ) {
     let option = supply.abi.result.clone();
     let handled = lo.std_ty("sys", "Handled", Vec::new());
@@ -243,10 +257,11 @@ pub fn step(
     lo.write_option_with(fx, &option, result, present, |lo, fx, at| {
         let handled = Some((&handled, at));
         let taken = take_oldest(lo, fx, record, oldest, &message, handled);
-        if let (Some(out), Ty::Item(protocol, _)) = (out, &message) {
-            append_any(lo, fx, supply, *protocol, taken.0, out);
-        }
+        let called = before(lo, fx, at, taken.0);
         handle(lo, fx, record, &state, &env, &message, taken, Some(oldest));
+        if let Some(called) = called {
+            supply.forward_failure(lo, fx, &called);
+        }
     });
     let empty = fx.b.ins().bxor_imm_s(present, 1);
     fx.when(empty, |fx| {

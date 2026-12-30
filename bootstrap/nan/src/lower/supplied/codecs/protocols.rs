@@ -252,7 +252,7 @@ fn encode_any(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
 
 /// Appends to the encoded call at `out` the encoding of the call the message of `protocol` at
 /// `value` makes, of any operation, giving the index of that operation.
-pub fn append_any(
+fn append_any(
     lo: &mut Lowering,
     fx: &mut Fx,
     supply: &Supply,
@@ -283,7 +283,11 @@ fn step_encoded(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let record = fx.load(PTR, supply.param(0).address(), 0);
     let types = (supply.type_arg(1), supply.type_arg(2), supply.type_arg(0));
     let out = supply.param(1).address();
-    stepper::step(lo, fx, supply, record, types, Some(out));
+    let protocol = protocol_of(supply);
+    stepper::step(lo, fx, supply, record, types, |lo, fx, _, message| {
+        append_any(lo, fx, supply, protocol, message, out);
+        None
+    });
 }
 
 /// `Wire[P].decode_any(raw, handles, alloc)`: the message of any operation whose call `raw`

@@ -1267,7 +1267,8 @@ fn gauged(mut book: nanos::Instance, grants: Grants, gauging: sys::Minter[gauges
 fn postponed(mut book: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
     var waiting = sys::Encoded.empty(grants.alloc)
     discard sys::Wire[Ledger].wait(mut waiting)
-    match try await answered(mut book, hash: sys::Wire[Ledger].hash(), number: 4, request: take waiting, grants) {
+    var taken: Option[nanos::Stepped] = None
+    match try await answered(mut book, hash: sys::Wire[Ledger].hash(), number: 4, request: take waiting, mut taken, grants) {
         Ok(None) => say(text: "book postponed a wait\n")
         else => say(text: "book answered a wait\n")
     }
@@ -1423,17 +1424,21 @@ fn restored(take instance: nanos::Instance, grants: Grants) fails nanos::Instanc
     say_ended(try await take book.end(), alloc: grants.alloc)
 } restored
 
-/// Calls a handler of the book that traps, which ends the instance.
+/// Calls a handler of the book that traps, which ends the instance, and writes the message the step
+/// took.
 fn trapped(take instance: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
     var book = instance
     defer take book.abandon()
     var zero = sys::Encoded.empty(grants.alloc)
     discard sys::Wire[Ledger].divide(mut zero, by: 0)
     say(text: "book divided ")
-    match attempt await called(mut book, request: take zero, grants) {
+    var taken: Option[nanos::Stepped] = None
+    match attempt await answered(mut book, hash: sys::Wire[Ledger].hash(), number: 0, request: take zero, mut taken, grants) {
         Err(nanos::InstanceError.Ended) => say(text: "ended\n")
         else => say(text: "otherwise\n")
     }
+    say(text: "book dividing ")
+    say_taken(taken)
     say(text: "book stepped ")
     match attempt await mut book.step() {
         Err(nanos::InstanceError.Ended) => say(text: "ended\n")
@@ -1543,7 +1548,14 @@ fn ticked(mut book: nanos::Instance, reason: sys::ResumeReason, by_key: bool, gr
     }
     try await book.incoming()
     say(text: "book ticked ")
-    let Some(stepped) = try await mut book.step_encoded() else {
+    var taken: Option[nanos::Stepped] = None
+    try await mut book.step_encoded(mut taken)
+    say_taken(taken)
+} ticked
+
+/// Writes the operation of the message a step took and the length of its encoding.
+fn say_taken(taken: Option[nanos::Stepped]) {
+    let Some(stepped) = taken else {
         say(text: "nothing\n")
         return
     }
@@ -1552,7 +1564,7 @@ fn ticked(mut book: nanos::Instance, reason: sys::ResumeReason, by_key: bool, gr
     say(text: " bytes ")
     say_number(u64.widen(stepped.encoding.bytes.len()))
     say(text: "\n")
-} ticked
+} say_taken
 
 /// Takes the message the book sent itself, writing its operation, its class, its delay and the length
 /// of its encoding, which it gives.
@@ -1658,7 +1670,8 @@ fn added(mut book: nanos::Instance, amount: u32, grants: Grants) fails nanos::In
 /// The reply of the book to a call, which the instance handles in the next step its holder takes,
 /// closed when the book postpones it.
 fn called(mut book: nanos::Instance, take request: sys::Encoded, grants: Grants) -> Result[sys::Encoded, sys::CallError[Never]] fails nanos::InstanceError uses wait {
-    match try await answered(mut book, hash: sys::Wire[Ledger].hash(), number: 0, take request, grants) {
+    var taken: Option[nanos::Stepped] = None
+    match try await answered(mut book, hash: sys::Wire[Ledger].hash(), number: 0, take request, mut taken, grants) {
         Ok(Some(reply)) => return Ok(take reply)
         Ok(None) => return Err(sys::CallError.Closed(task::SendError.Closed))
         Err(failure) => return Err(take failure)
@@ -1666,11 +1679,12 @@ fn called(mut book: nanos::Instance, take request: sys::Encoded, grants: Grants)
 } called
 
 /// The reply of an instance to a call of the protocol whose hash is `hash`, numbered `number`, which
-/// the instance handles in the next step its holder takes, none when the instance postpones it.
-fn answered(mut book: nanos::Instance, hash: sys::ProtocolHash, number: u64, take request: sys::Encoded, grants: Grants) -> Result[Option[sys::Encoded], sys::CallError[Never]] fails nanos::InstanceError uses wait {
+/// the instance handles in the next step its holder takes, keeping in `taken` the message that step
+/// took, none when the instance postpones it.
+fn answered(mut book: nanos::Instance, hash: sys::ProtocolHash, number: u64, take request: sys::Encoded, mut taken: Option[nanos::Stepped], grants: Grants) -> Result[Option[sys::Encoded], sys::CallError[Never]] fails nanos::InstanceError uses wait {
     var pending = Some(take request)
     var reply: Result[Option[sys::Encoded], sys::CallError[Never]] = Err(sys::CallError.Closed(task::SendError.Closed))
-    try await task::scope(grants.exec, body: fn[mut book, mut pending, mut reply](s: task::Scope) fails nanos::InstanceError uses wait {
+    try await task::scope(grants.exec, body: fn[mut book, mut pending, mut reply, mut taken](s: task::Scope) fails nanos::InstanceError uses wait {
         let Some(call) = mut pending.extract() else {
             return
         }
@@ -1679,7 +1693,7 @@ fn answered(mut book: nanos::Instance, hash: sys::ProtocolHash, number: u64, tak
             return try await marked_call(inbox, hash, number, take call, alloc: grants.alloc)
         })
         try await book.incoming()
-        discard try await mut book.step()
+        try await mut book.step_encoded(mut taken)
         reply = try await take replied.join()
     })
     return reply
@@ -1748,7 +1762,8 @@ fn hoarded(space: nanos::Isolation, job: sys::load::Isolated, link: nanos::Link,
 fn grown(mut hoard: nanos::Instance, kibibytes: u32, grants: Grants) fails nanos::InstanceError uses wait {
     var request = sys::Encoded.empty(grants.alloc)
     let grow = sys::Wire[Hoarding].grow(mut request, kibibytes)
-    let Ok(Some(given)) = try await answered(mut hoard, hash: sys::Wire[Hoarding].hash(), number: 0, take request, grants) else {
+    var taken: Option[nanos::Stepped] = None
+    let Ok(Some(given)) = try await answered(mut hoard, hash: sys::Wire[Hoarding].hash(), number: 0, take request, mut taken, grants) else {
         say(text: "nothing\n")
         return
     }

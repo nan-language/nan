@@ -481,17 +481,21 @@ fn held_from(load: sys::load::Load, schema: mem::wire::SchemaHash, grants: Grant
     })
 } held_from
 
-/// Calls a handler of the tally that traps, which abandons the instance's domain.
+/// Calls a handler of the tally that traps, which abandons the instance's domain, and writes the
+/// message the step took.
 fn trapped(take instance: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
     var held = instance
     defer take held.abandon()
     var zero = sys::Encoded.empty(grants.alloc)
     discard sys::Wire[Counter].divide(mut zero, by: 0)
     say(text: "divided ")
-    match attempt await called(mut held, hash: sys::Wire[Counter].hash(), request: take zero, grants) {
+    var taken: Option[nanos::Stepped] = None
+    match attempt await answered(mut held, hash: sys::Wire[Counter].hash(), number: 0, request: take zero, mut taken, grants) {
         Err(nanos::InstanceError.Ended) => say(text: "ended\n")
         else => say(text: "otherwise\n")
     }
+    say(text: "dividing ")
+    say_taken(taken)
     say(text: "stepped ")
     match attempt await mut held.step() {
         Err(nanos::InstanceError.Ended) => say(text: "ended\n")
@@ -532,7 +536,14 @@ fn ticked(mut instance: nanos::Instance, reason: sys::ResumeReason, by_key: bool
     }
     try await instance.incoming()
     say(text: "ticked ")
-    let Some(stepped) = try await mut instance.step_encoded() else {
+    var taken: Option[nanos::Stepped] = None
+    try await mut instance.step_encoded(mut taken)
+    say_taken(taken)
+} ticked
+
+/// Writes the operation of the message a step took and the length of its encoding.
+fn say_taken(taken: Option[nanos::Stepped]) {
+    let Some(stepped) = taken else {
         say(text: "nothing\n")
         return
     }
@@ -541,7 +552,7 @@ fn ticked(mut instance: nanos::Instance, reason: sys::ResumeReason, by_key: bool
     say(text: " bytes ")
     say_number(u64.widen(stepped.encoding.bytes.len()))
     say(text: "\n")
-} ticked
+} say_taken
 
 /// Takes the message the tally sent itself, writing its operation, its class, its delay and the length
 /// of its encoding, which it gives.
@@ -619,7 +630,8 @@ fn reposted(mut instance: nanos::Instance, take message: sys::Encoded, grants: G
 /// The reply of the held instance to a call made under the protocol hash `hash`, which the
 /// instance handles in the next step its holder takes, closed when the instance postpones it.
 fn called(mut instance: nanos::Instance, hash: sys::ProtocolHash, take request: sys::Encoded, grants: Grants) -> Result[sys::Encoded, sys::CallError[Never]] fails nanos::InstanceError uses wait {
-    match try await answered(mut instance, hash, number: 0, take request, grants) {
+    var taken: Option[nanos::Stepped] = None
+    match try await answered(mut instance, hash, number: 0, take request, mut taken, grants) {
         Ok(Some(reply)) => return Ok(take reply)
         Ok(None) => return Err(sys::CallError.Closed(task::SendError.Closed))
         Err(failure) => return Err(take failure)
@@ -627,12 +639,12 @@ fn called(mut instance: nanos::Instance, hash: sys::ProtocolHash, take request: 
 } called
 
 /// The reply of the held instance to a call made under the protocol hash `hash` and numbered
-/// `number`, which the instance handles in the next step its holder takes, none when the instance
-/// postpones it.
-fn answered(mut instance: nanos::Instance, hash: sys::ProtocolHash, number: u64, take request: sys::Encoded, grants: Grants) -> Result[Option[sys::Encoded], sys::CallError[Never]] fails nanos::InstanceError uses wait {
+/// `number`, which the instance handles in the next step its holder takes, keeping in `taken`
+/// the message that step took, none when the instance postpones it.
+fn answered(mut instance: nanos::Instance, hash: sys::ProtocolHash, number: u64, take request: sys::Encoded, mut taken: Option[nanos::Stepped], grants: Grants) -> Result[Option[sys::Encoded], sys::CallError[Never]] fails nanos::InstanceError uses wait {
     var pending = Some(take request)
     var reply: Result[Option[sys::Encoded], sys::CallError[Never]] = Err(sys::CallError.Closed(task::SendError.Closed))
-    try await task::scope(grants.exec, body: fn[mut instance, mut pending, mut reply](s: task::Scope) fails nanos::InstanceError uses wait {
+    try await task::scope(grants.exec, body: fn[mut instance, mut pending, mut reply, mut taken](s: task::Scope) fails nanos::InstanceError uses wait {
         let Some(call) = mut pending.extract() else {
             return
         }
@@ -641,7 +653,7 @@ fn answered(mut instance: nanos::Instance, hash: sys::ProtocolHash, number: u64,
             return attempt await inbox.call(hash, request: number, encoding: take call, alloc: grants.alloc)
         })
         try await instance.incoming()
-        discard try await mut instance.step()
+        try await mut instance.step_encoded(mut taken)
         reply = try await take replied.join()
     })
     return reply
@@ -1008,7 +1020,8 @@ fn tallies(mut tally: nanos::Instance, take forwarded: task::Receiver[Forwarded]
     say(text: "pending port ")
     say_number(port)
     say(text: "\n")
-    let Ok(None) = try await answered(mut tally, hash, number: 1, take request, grants) else {
+    var taken: Option[nanos::Stepped] = None
+    let Ok(None) = try await answered(mut tally, hash, number: 1, take request, mut taken, grants) else {
         stop(text: "unpostponed\n")
     }
     discard try await mut cues.receive()

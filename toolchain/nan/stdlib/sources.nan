@@ -20624,7 +20624,7 @@ const TEXT_NANOS_HELD: Str =
     \\fn ordered(take request: Request) -> Ordered {
     \\    match request {
     \\        Request.Step => return Ordered(order: Order.Step, stop: None)
-    \\        Request.StepEncoded => return Ordered(order: Order.StepEncoded, stop: None)
+    \\        Request.StepEncoded(known) => return Ordered(order: Order.StepEncoded, stop: Some(take known))
     \\        Request.TakeSent => return Ordered(order: Order.TakeSent, stop: None)
     \\        Request.Held => return Ordered(order: Order.Held, stop: None)
     \\        Request.StartHeld(key) => return Ordered(order: Order.StartHeld(key), stop: None)
@@ -20904,10 +20904,9 @@ const TEXT_NANOS_HELD: Str =
     \\        Sent.Flag(flag) => return Answer.Flag(flag)
     \\        Sent.Handled(None) => return Answer.Handled(None)
     \\        Sent.Handled(Some(Handling(header: header, operation: operation))) => return Answer.Handled(Some(sys::Handled(header: header_of(header), operation: operation)))
-    \\        Sent.Stepped(None) => return Answer.Stepped(None)
-    \\        Sent.Stepped(Some(Stepping(header: header, operation: operation, call: made))) => {
+    \\        Sent.Stepped(Stepping(header: header, operation: operation, call: made)) => {
     \\            let handled = sys::Handled(header: header_of(header), operation: operation)
-    \\            return Answer.Stepped(Some(Stepped(handled: handled, encoding: encoding_handed(take made, table, alloc))))
+    \\            return Answer.Stepped(Stepped(handled: handled, encoding: encoding_handed(take made, table, alloc)))
     \\        }
     \\        Sent.Taken(None) => return Answer.Taken(None)
     \\        Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: made))) => {
@@ -21101,7 +21100,7 @@ const TEXT_NANOS_HELD: Str =
     \\    Done
     \\    Flag(bool)
     \\    Handled(Option[Handling])
-    \\    Stepped(Option[Stepping])
+    \\    Stepped(Stepping)
     \\    Taken(Option[Taking])
     \\    HeldTasks(mem::List[HeldKey])
     \\    Started(u64)
@@ -21259,7 +21258,7 @@ const TEXT_NANOS_HELD: Str =
     \\fn trimmed(take sent: Sent, alloc: mem::Alloc) -> Sent {
     \\    match sent {
     \\        Sent.Served(_) => return Sent.Refused(Refusal.Malformed(decode_code(core::DecodeError.Invalid)))
-    \\        Sent.Stepped(Some(Stepping(header: header, operation: operation, call: _))) => return Sent.Stepped(Some(Stepping(header: header, operation: operation, call: Naming.empty(alloc))))
+    \\        Sent.Stepped(Stepping(header: header, operation: operation, call: _)) => return Sent.Stepped(Stepping(header: header, operation: operation, call: Naming.empty(alloc)))
     \\        Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: _))) => return Sent.Taken(Some(Taking(operation: operation, class: class, header: header, delay_ns: delay_ns, call: Naming.empty(alloc))))
     \\        else => return sent
     \\    }
@@ -21509,7 +21508,7 @@ const TEXT_NANOS_HELD: Str =
     \\fn requested(order: Order, id: u64, mut stops: mem::Map[u64, task::Sender[u8]], alloc: mem::Alloc) -> Request {
     \\    match order {
     \\        Order.Step => return Request.Step
-    \\        Order.StepEncoded => return Request.StepEncoded
+    \\        Order.StepEncoded => return Request.StepEncoded(stopped_by(id, mut stops, alloc))
     \\        Order.TakeSent => return Request.TakeSent
     \\        Order.Held => return Request.Held
     \\        Order.StartHeld(key) => return Request.StartHeld(key)
@@ -21813,9 +21812,8 @@ const TEXT_NANOS_HELD: Str =
     \\        Answer.Flag(flag) => return Sent.Flag(flag)
     \\        Answer.Handled(None) => return Sent.Handled(None)
     \\        Answer.Handled(Some(handled)) => return Sent.Handled(Some(Handling(header: header_bytes(handled.header), operation: handled.operation)))
-    \\        Answer.Stepped(None) => return Sent.Stepped(None)
-    \\        Answer.Stepped(Some(Stepped(handled: handled, encoding: encoding))) => {
-    \\            return Sent.Stepped(Some(Stepping(header: header_bytes(handled.header), operation: handled.operation, call: naming_of(encoding, base, alloc))))
+    \\        Answer.Stepped(Stepped(handled: handled, encoding: encoding)) => {
+    \\            return Sent.Stepped(Stepping(header: header_bytes(handled.header), operation: handled.operation, call: naming_of(encoding, base, alloc)))
     \\        }
     \\        Answer.Taken(None) => return Sent.Taken(None)
     \\        Answer.Taken(Some(SentCall(operation: operation, class: class, header: header, delay_ns: delay_ns, encoding: encoding))) => {
@@ -26770,8 +26768,8 @@ const TEXT_NANOS_NANOS: Str =
     \\    pub bytes: mem::Bytes
     \\} Checkpoint
     \\
-    \\/// A message an instance handled: what its step gave, and the encoding of the call the message
-    \\/// makes.
+    \\/// A message a step of an instance took: its header and its operation's number, and the encoding of
+    \\/// the call it makes.
     \\pub closed struct Stepped {
     \\    pub handled: sys::Handled
     \\    pub encoding: sys::Encoded
@@ -26858,11 +26856,21 @@ const TEXT_NANOS_NANOS: Str =
     \\    return handled
     \\} Instance.step
     \\
-    \\pub fn Instance.step_encoded(mut self) -> Option[Stepped] fails InstanceError uses wait {
-    \\    let Answer.Stepped(stepped) = try await self.ask(Request.StepEncoded) else {
+    \\pub fn Instance.step_encoded(mut self, mut taken: Option[Stepped]) fails InstanceError uses wait {
+    \\    taken = None
+    \\    let task::Channel(sender: sender, receiver: receiver) = task::Channel[u8].bounded(1, alloc: self.alloc)
+    \\    var answers = try await self.asked(Request.StepEncoded(take receiver))
+    \\    match try await mut answers.receive() {
+    \\        Some(Answer.Stepped(stepped)) => {
+    \\            taken = Some(take stepped)
+    \\        }
+    \\        Some(Answer.Done) => return
+    \\        else => fail InstanceError.Ended
+    \\    }
+    \\    discard sender
+    \\    let Some(_) = try await mut answers.receive() else {
     \\        fail InstanceError.Ended
     \\    }
-    \\    return stepped
     \\} Instance.step_encoded
     \\
     \\pub fn Instance.take_sent(mut self) -> Option[SentCall] fails InstanceError uses wait {
@@ -27046,10 +27054,11 @@ const TEXT_NANOS_NANOS: Str =
     \\} Asked
     \\
     \\/// A stepper operation an instance's holder asks for, a wait with the receiver whose sender the
-    \\/// holder releases to end it.
+    \\/// holder releases to end it, and an encoded step with the one whose sender it releases once it has
+    \\/// the message the step took.
     \\enum Request {
     \\    Step
-    \\    StepEncoded
+    \\    StepEncoded(task::Receiver[u8])
     \\    TakeSent
     \\    Held
     \\    StartHeld(u64)
@@ -27067,11 +27076,12 @@ const TEXT_NANOS_NANOS: Str =
     \\    Wake
     \\} Request
     \\
+    \\/// The answer to a request, or, before the answer to an encoded step, the message that step took.
     \\enum Answer {
     \\    Done
     \\    Flag(bool)
     \\    Handled(Option[sys::Handled])
-    \\    Stepped(Option[Stepped])
+    \\    Stepped(Stepped)
     \\    Taken(Option[SentCall])
     \\    HeldTasks(mem::List[sys::HeldTask])
     \\    Started(usize)
@@ -27143,17 +27153,27 @@ const TEXT_NANOS_NANOS: Str =
     \\    return Some(Awaited(id: number, answers: take receiver))
     \\} awaiting
     \\
-    \\/// Gives each answer of an instance's domain to its wait until the domain has ended, then ends
-    \\/// every wait left.
+    \\/// Gives each answer of an instance's domain to its wait, which the message an encoded step took
+    \\/// does not end, until the domain has ended, then ends every wait left.
     \\fn routed(take answered: task::Receiver[Routed], waits: task::Cown[Waits], alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var receiver = answered
     \\    loop {
     \\        let Some(Routed.Answered(Replied(id: id, answer: answer))) = try await mut receiver.receive() else {
     \\            break
     \\        }
+    \\        let last = match answer {
+    \\            Answer.Stepped(_) => false
+    \\            else => true
+    \\        }
     \\        let waiting = await when mut waits => mut waits.waiting.remove(id)
     \\        let Some(sender) = waiting else {
     \\            continue
+    \\        }
+    \\        if not last {
+    \\            let again = sender.split()
+    \\            await when mut waits {
+    \\                discard mut waits.waiting.insert(id, value: take again)
+    \\            }
     \\        }
     \\        discard attempt await sender.send(take answer)
     \\    }
@@ -27163,8 +27183,9 @@ const TEXT_NANOS_NANOS: Str =
     \\    }
     \\} routed
     \\
-    \\/// Has the instance's task carry out a request, failing with `Ended` once the instance has ended.
-    \\fn Instance.ask(self, take request: Request) -> Answer fails InstanceError uses wait {
+    \\/// Has the instance's task carry out a request, giving the receiver of its answer; fails with
+    \\/// `Ended` once the instance has ended.
+    \\fn Instance.asked(self, take request: Request) -> task::Receiver[Answer] fails InstanceError uses wait {
     \\    let Some(awaited) = try await awaiting(self.waits, alloc: self.alloc) else {
     \\        fail InstanceError.Ended
     \\    }
@@ -27174,7 +27195,13 @@ const TEXT_NANOS_NANOS: Str =
     \\        Err(task::SendError.Closed) => fail InstanceError.Ended
     \\        Err(task::SendError.Cancelled(cancelled)) => fail cancelled
     \\    }
-    \\    var answers = receiver
+    \\    return receiver
+    \\} Instance.asked
+    \\
+    \\/// Has the instance's task carry out a request and waits for its answer, failing with `Ended` once
+    \\/// the instance has ended.
+    \\fn Instance.ask(self, take request: Request) -> Answer fails InstanceError uses wait {
+    \\    var answers = try await self.asked(take request)
     \\    let Some(answer) = try await mut answers.receive() else {
     \\        fail InstanceError.Ended
     \\    }
@@ -27302,7 +27329,7 @@ const TEXT_NANOS_NANOS: Str =
     \\                let Some(wanted) = mut carrying.extract() else {
     \\                    return Answer.Done
     \\                }
-    \\                return try await carried(mut stepper, request: take wanted, exec, alloc)
+    \\                return try await carried(mut stepper, id, request: take wanted, answers, exec, alloc)
     \\            })
     \\            discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: take given)))
     \\        }
@@ -27364,17 +27391,20 @@ const TEXT_NANOS_NANOS: Str =
     \\    return try await task::paced(clock, at_ns, body)
     \\} under_deadline
     \\
-    \\/// Carries out a request of an instance's holder on its stepper, giving the answer, `Done` when the
-    \\/// holder ended the wait it asked for.
-    \\fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take request: Request, exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
+    \\/// Carries out the request numbered `id` of an instance's holder on its stepper, giving the answer,
+    \\/// `Done` when the holder ended the wait it asked for. An encoded step sends through `answers` the
+    \\/// message it took, and runs its handler once the holder has it or the request is cancelled.
+    \\fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], id: u64, take request: Request, answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
     \\    match request {
     \\        Request.Step => return Answer.Handled(mut stepper.step())
-    \\        Request.StepEncoded => {
-    \\            var encoding = sys::Encoded.empty(alloc)
-    \\            let Some(handled) = sys::Wire[P].step_encoded(mut stepper, out: mut encoding) else {
-    \\                return Answer.Stepped(None)
-    \\            }
-    \\            return Answer.Stepped(Some(Stepped(handled: handled, encoding: take encoding)))
+    \\        Request.StepEncoded(known) => {
+    \\            var held = known
+    \\            discard try await mut stepper.step_told(fn[mut held](handled: sys::Handled, message: P) fails task::Cancelled uses wait {
+    \\                var encoding = sys::Encoded.empty(alloc)
+    \\                discard sys::Wire[P].encode_any(message, out: mut encoding)
+    \\                discard attempt await answers.send(Routed.Answered(Replied(id: id, answer: Answer.Stepped(Stepped(handled: handled, encoding: take encoding)))))
+    \\                discard attempt await mut held.receive()
+    \\            })
     \\        }
     \\        Request.TakeSent => {
     \\            let Some(sys::Sent(message: message, header: header, delay_ns: delay_ns)) = mut stepper.take_sent() else {
@@ -31758,6 +31788,8 @@ const TEXT_SYS_SYS: Str =
     \\
     \\pub fn Stepper.step(mut self) -> Option[Handled]
     \\
+    \\pub fn Stepper.step_told[E](mut self, told: fn(handled: Handled, message: M) fails E uses wait) -> Option[Handled] fails E uses wait
+    \\
     \\pub fn Stepper.take_sent(mut self) -> Option[Sent[M]]
     \\
     \\pub fn Stepper.take_held(mut self) -> Option[u64]
@@ -33805,6 +33837,59 @@ const TEXT_SYS_SYS: Str =
     \\    expect posted and handled.operation == number and none.is_none()
     \\    expect out.bytes.view() == expected.bytes.view()
     \\} posted_messages_step_with_the_encoding_of_their_call
+    \\
+    \\test the_message_a_step_took_is_told_before_its_handler_traps for Stepper.step_told {
+    \\    let world = testing::world()
+    \\    let last = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    \\    let telling = last.share()
+    \\    let env = ProbeEnv(clock: world.clock, counted: 0xffff_ffff_ffff_ffff)
+    \\    let exec = world.exec
+    \\    let alloc = world.alloc
+    \\    let ended = attempt await Domain.run(fn[take telling, take env]() fails task::Cancelled uses wait {
+    \\        var stepper = try Stepper[Probe, ProbeEnv, ProbeMessage].start(take env, exec, alloc)
+    \\        defer take stepper.abandon()
+    \\        mut stepper.deliver(ProbeMessage.Echo)
+    \\        discard try await mut stepper.step_told(fn(handled: Handled, message: ProbeMessage) {
+    \\            let ProbeMessage.Count = message else {
+    \\                return
+    \\            }
+    \\            telling.contents().store(10 + u64.widen(handled.operation))
+    \\        })
+    \\        undefer stepper
+    \\        discard try await take stepper.end()
+    \\    }, exec, alloc)
+    \\    let trapped = match ended {
+    \\        Ok(Err(_)) => true
+    \\        else => false
+    \\    }
+    \\    let told = last.contents().load()
+    \\    expect trapped and told == 10
+    \\} the_message_a_step_took_is_told_before_its_handler_traps
+    \\
+    \\test the_handler_runs_before_a_step_fails_with_what_its_holder_was_told_failed_with for Stepper.step_told {
+    \\    let world = testing::world()
+    \\    var stepper = try Stepper[Probe, ProbeEnv, ProbeMessage].start(ProbeEnv(clock: world.clock, counted: 0), exec: world.exec, alloc: world.alloc)
+    \\    defer take stepper.abandon()
+    \\    let empty = attempt await mut stepper.step_told(fn(handled: Handled, message: ProbeMessage) fails RunnerError {
+    \\        fail RunnerError.Unknown
+    \\    })
+    \\    mut stepper.deliver(ProbeMessage.Echo)
+    \\    let refused = attempt await mut stepper.step_told(fn(handled: Handled, message: ProbeMessage) fails RunnerError {
+    \\        fail RunnerError.Unknown
+    \\    })
+    \\    undefer stepper
+    \\    let ended = try await take stepper.end()
+    \\    let told_nothing = match empty {
+    \\        Ok(None) => true
+    \\        else => false
+    \\    }
+    \\    let refused_after = match refused {
+    \\        Err(RunnerError.Unknown) => true
+    \\        else => false
+    \\    }
+    \\    expect told_nothing and refused_after
+    \\    expect ended.state.handled == 1
+    \\} the_handler_runs_before_a_step_fails_with_what_its_holder_was_told_failed_with
     \\
     \\test abandoned_stepper_refuses_posts for Stepper.abandon {
     \\    let world = testing::world()

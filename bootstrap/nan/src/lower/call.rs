@@ -14,7 +14,9 @@ use crate::check::db::ItemId;
 use crate::check::sig::{FnSig, SigKind};
 use crate::check::tir::Form;
 use crate::check::ty::{Arg, Args, FnTy, Subst, Ty};
-use crate::nir::{BlockId, Call, Callable, Callee, FnRef, NTy, Op, Operand, Role, Value};
+use crate::nir::{
+    BlockId, Call, Callable, Callee, FnRef, NTy, Op, Operand, Place, Role, Terminator, Value,
+};
 use crate::syntax::ast::{FnKind, Mode};
 
 /// What a call calls.
@@ -451,8 +453,7 @@ impl Body<'_, '_, '_, '_> {
     }
 
     /// Where the function value an operand passes comes from: a closure or named function
-    /// written there, through the temporary holding it, or one of the function's own
-    /// parameters.
+    /// written there or one of the function's own parameters, through the slots holding it.
     fn fn_source(&mut self, operand: &Operand) -> FnSource {
         let ty = match operand {
             Operand::Value(value) => Some(self.nty(*value).ty().clone()),
@@ -463,28 +464,36 @@ impl Body<'_, '_, '_, '_> {
             Some(Ty::Fn(fn_ty)) => fn_ty.limits.stack,
             _ => None,
         };
-        let mut value = match operand {
-            Operand::Value(value) => *value,
-            Operand::Place(_, place) if place.steps.is_empty() => place.root,
-            _ => return FnSource::Other(bound),
+        let Some(value) = self.origin(operand) else {
+            return FnSource::Other(bound);
         };
         if let Some(position) = self.own_param(value) {
             return FnSource::Param(position);
         }
-        for _ in 0..2 {
-            match self.definition(value) {
-                Some(Op::Closure { index, .. }) => return FnSource::Closure(*index),
-                Some(Op::FnRef(fn_ref)) => return FnSource::Named(fn_ref.clone()),
-                Some(Op::Load(place) | Op::Move(place)) if place.steps.is_empty() => {
-                    match self.initializer(place.root) {
-                        Some(Operand::Value(initial)) => value = *initial,
-                        _ => return FnSource::Other(bound),
-                    }
-                }
-                _ => return FnSource::Other(bound),
-            }
+        match self.definition(value) {
+            Some(Op::Closure { index, .. }) => FnSource::Closure(*index),
+            Some(Op::FnRef(fn_ref)) => FnSource::Named(fn_ref.clone()),
+            _ => FnSource::Other(bound),
         }
-        FnSource::Other(bound)
+    }
+
+    /// The value an operand passes, followed through the slots that hold it; none for a literal,
+    /// a part of a place, or a value that the function may replace.
+    fn origin(&self, operand: &Operand) -> Option<Value> {
+        let whole = |operand: &Operand| match operand {
+            Operand::Value(value) => Some(*value),
+            Operand::Place(_, place) if place.steps.is_empty() => Some(place.root),
+            _ => None,
+        };
+        let mut value = whole(operand)?;
+        while !self.lent(value) {
+            value = match self.definition(value) {
+                Some(Op::Load(place) | Op::Move(place)) if place.steps.is_empty() => place.root,
+                Some(Op::Slot { .. }) => whole(self.initializer(value)?)?,
+                _ => return self.writes(value).next().is_none().then_some(value),
+            };
+        }
+        None
     }
 
     /// The operation defining a value of the function.
@@ -500,19 +509,38 @@ impl Body<'_, '_, '_, '_> {
     /// The operand initialising a slot, when the function initialises it once and never
     /// assigns it.
     fn initializer(&self, slot: Value) -> Option<&Operand> {
-        let mut writes = self
-            .function()
+        let mut writes = self.writes(slot);
+        let (place, operand) = writes.next()?;
+        (writes.next().is_none() && place.steps.is_empty()).then_some(operand)
+    }
+
+    /// The places rooted at a value that the function initialises or assigns, each with the
+    /// operand it stores.
+    fn writes(&self, root: Value) -> impl Iterator<Item = (&Place, &Operand)> {
+        self.function()
             .blocks
             .iter()
             .flat_map(|block| &block.insts)
-            .filter_map(|inst| match &inst.op {
-                Op::Init(place, operand) | Op::Assign(place, operand) if place.root == slot => {
+            .filter_map(move |inst| match &inst.op {
+                Op::Init(place, operand) | Op::Assign(place, operand) if place.root == root => {
                     Some((place, operand))
                 }
                 _ => None,
-            });
-        let (place, operand) = writes.next()?;
-        (writes.next().is_none() && place.steps.is_empty()).then_some(operand)
+            })
+    }
+
+    /// Whether the function lends a value, or a part of it, by `mut`.
+    fn lent(&self, value: Value) -> bool {
+        let lends = |operand: &Operand| matches!(operand, Operand::Place(Mode::Mut, place) if place.root == value);
+        self.function().blocks.iter().any(|block| {
+            block.insts.iter().any(|inst| match &inst.op {
+                Op::RefMut(place) => place.root == value,
+                Op::Call(call) => call.args.iter().any(lends),
+                Op::Closure { captures, .. } => captures.iter().any(lends),
+                Op::When { accesses, .. } => accesses.iter().any(lends),
+                _ => false,
+            }) || matches!(&block.term, Terminator::Call { call, .. } if call.args.iter().any(lends))
+        })
     }
 
     /// What an operand passes for a function-typed parameter of a direct call's callee.
@@ -526,32 +554,19 @@ impl Body<'_, '_, '_, '_> {
     }
 
     /// What an operand passes for a `Dyn` parameter of a direct call's callee: the methods of a
-    /// `Dyn` value the function makes, through the temporary holding it, or one of the
-    /// function's own parameters.
+    /// `Dyn` value the function makes or one of the function's own parameters, through the slots
+    /// holding it.
     fn dyn_binding(&self, operand: &Operand) -> stack::Binding {
-        let mut value = match operand {
-            Operand::Value(value) => *value,
-            Operand::Place(_, place) if place.steps.is_empty() => place.root,
-            _ => return stack::Binding::Bounded(None),
+        let Some(value) = self.origin(operand) else {
+            return stack::Binding::Bounded(None);
         };
         if let Some(position) = self.own_param(value) {
             return stack::Binding::Param(position);
         }
-        for _ in 0..2 {
-            if let Some(methods) = self.dyn_methods(value) {
-                return stack::Binding::Methods(methods.to_vec());
-            }
-            match self.definition(value) {
-                Some(Op::Load(place) | Op::Move(place)) if place.steps.is_empty() => {
-                    match self.initializer(place.root) {
-                        Some(Operand::Value(initial)) => value = *initial,
-                        _ => break,
-                    }
-                }
-                _ => break,
-            }
+        match self.dyn_methods(value) {
+            Some(methods) => stack::Binding::Methods(methods.to_vec()),
+            None => stack::Binding::Bounded(None),
         }
-        stack::Binding::Bounded(None)
     }
 
     /// What an operand passes for a `task fn` parameter of a direct call's callee: the walk

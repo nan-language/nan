@@ -755,6 +755,49 @@ fn main(take world: host::World) fails task::Cancelled uses wait {
 ```
 
 ```nan
+// file: lines/package.nan
+//! Line lengths measured in a domain of their own.
+
+package lines {
+    language 1
+    targets x86_64-linux
+    entry main
+} lines
+
+// file: lines/lines.nan
+//! Measures a line in a domain of its own, and labels readings.
+
+fn contained(take body: task fn() -> usize, exec: task::Executor, alloc: mem::Alloc) -> usize fails task::Cancelled uses wait {
+    return match try await sys::Domain.run(take body, exec, alloc) {
+        Ok(given) => given
+        Err(_) => 0
+    }
+} contained
+
+pub fn measured(take line: text::String, exec: task::Executor, alloc: mem::Alloc) -> usize fails task::Cancelled uses wait limits stack 16_384 {
+    return try await contained(fn[take line]() => line.byte_len(), exec, alloc)
+} measured
+
+fn change(mut shown: Dyn[Render], take other: Dyn[Render]) {
+    shown = other
+} change
+
+pub fn label(reading: u64, take other: Dyn[Render]) -> text::Fixed[32] limits stack 4_096 {
+    var line = text::Fixed[32].empty()
+    var shown = Dyn[Render].view(reading)
+    change(mut shown, take other)
+    mut line.write(shown, budget: 32) // error: limit.stack-unbounded
+    return line
+} label
+
+fn main(take world: host::World) fails task::Cancelled uses wait {
+    let line = text::String.of("nesting", alloc: world.alloc)
+    let length = try await measured(take line, exec: world.exec, alloc: world.alloc)
+    world.log.info(label(7, other: text::fmt("{seven}", seven: 7u8)).as_str(), value: length)
+} main
+```
+
+```nan
 // file: hoards/package.nan
 //! A chain grown in a cown.
 

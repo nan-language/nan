@@ -586,8 +586,7 @@ fn Body.own_param(self, lo: Lowering, value: nir::Value) -> Option[usize] {
 } Body.own_param
 
 /// Where the function value an operand passes comes from: a closure or named function
-/// written there, through the temporary holding it, or one of the function's own
-/// parameters.
+/// written there or one of the function's own parameters, through the slots holding it.
 fn Body.fn_source(mut self, mut lo: Lowering, mut fx: Fx, operand: nir::Operand) -> FnSource {
     var ty: Option[ty::Ty] = None
     match operand {
@@ -610,50 +609,113 @@ fn Body.fn_source(mut self, mut lo: Lowering, mut fx: Fx, operand: nir::Operand)
         }
         None => {}
     }
-    var value = nir::Value(index: 0)
-    match operand {
-        nir::Operand.Value(operand_value) => {
-            value = operand_value
-        }
-        nir::Operand.Place(mode: _, place: place) => if place.contents().steps.len() == 0 {
-            value = place.contents().root
-        } else {
-            return FnSource.Other(bound)
-        }
-        else => return FnSource.Other(bound)
+    let Some(value) = self.origin(operand) else {
+        return FnSource.Other(bound)
     }
     match self.own_param(lo, value) {
         Some(position) => return FnSource.Param(position)
         None => {}
     }
-    return self.traced_source(lo, value, bound)
+    let Some(defining) = self.definition(value) else {
+        return FnSource.Other(bound)
+    }
+    return match defining {
+        nir::Op.Closure(index: index, captures: _) => FnSource.Closure(index)
+        nir::Op.FnRef(fn_ref) => FnSource.Named(fn_ref.copy(lo.alloc))
+        else => FnSource.Other(bound)
+    }
 } Body.fn_source
 
-/// Where the function value a value of the function holds comes from, followed through one
-/// temporary: a closure or named function written there, or any other value with `bound`.
-fn Body.traced_source(self, lo: Lowering, value: nir::Value, bound: Option[u64]) -> FnSource {
-    var traced = value
-    for _ in 0..<2usize {
-        let Some(defining) = self.definition(traced) else {
-            return FnSource.Other(bound)
+/// The value an operand passes, followed through the slots that hold it; none for a literal, a
+/// part of a place, or a value that the function may replace.
+fn Body.origin(self, operand: nir::Operand) -> Option[nir::Value] {
+    let function = self.function()
+    var origin = whole_value(operand)
+    loop {
+        let Some(value) = origin else {
+            return None
+        }
+        if lends_value(function, value) {
+            return None
+        }
+        let Some(defining) = self.definition(value) else {
+            return unwritten(function, value)
         }
         match defining {
-            nir::Op.Closure(index: index, captures: _) => return FnSource.Closure(index)
-            nir::Op.FnRef(fn_ref) => return FnSource.Named(fn_ref.copy(lo.alloc))
-            nir::Op.Load(place) or nir::Op.Move(place) => {
-                if place.steps.len() != 0 {
-                    return FnSource.Other(bound)
-                }
-                let Some(nir::Operand.Value(initial)) = self.initializer(place.root) else {
-                    return FnSource.Other(bound)
-                }
-                traced = initial
+            nir::Op.Load(place) or nir::Op.Move(place) => if place.steps.len() == 0 {
+                origin = Some(place.root)
+                continue
             }
-            else => return FnSource.Other(bound)
+            nir::Op.Slot(name: _, ty: _) => {
+                let Some(initial) = self.initializer(value) else {
+                    return None
+                }
+                origin = whole_value(initial)
+                continue
+            }
+            else => {}
+        }
+        return unwritten(function, value)
+    }
+} Body.origin
+
+/// The value or the root of the whole place an operand passes.
+fn whole_value(operand: nir::Operand) -> Option[nir::Value] {
+    match operand {
+        nir::Operand.Value(value) => return Some(value)
+        nir::Operand.Place(mode: _, place: place) => if place.contents().steps.len() == 0 {
+            return Some(place.contents().root)
+        }
+        else => {}
+    }
+    return None
+} whole_value
+
+/// A value the function neither initialises nor assigns a place of, none for another.
+fn unwritten(function: nir::Function, value: nir::Value) -> Option[nir::Value] {
+    if value_writes(function, value) != 0 {
+        return None
+    }
+    return Some(value)
+} unwritten
+
+/// Whether a function lends a value, or a part of it, by `mut`.
+fn lends_value(function: nir::Function, value: nir::Value) -> bool {
+    for block in function.blocks {
+        for inst in function.insts_of(block) {
+            let lent = match inst.op {
+                nir::Op.RefMut(place) => place.root == value
+                nir::Op.Call(call) => any_lends(call.args.view(), value)
+                nir::Op.Closure(index: _, captures: captures) => any_lends(captures.view(), value)
+                nir::Op.When(attempted: _, accesses: accesses, region: _) => any_lends(accesses.view(), value)
+                else => false
+            }
+            if lent {
+                return true
+            }
+        }
+        match block.term {
+            nir::Terminator.Call(call: call, ok: _, failure: _) => if any_lends(call.args.view(), value) {
+                return true
+            }
+            else => {}
         }
     }
-    return FnSource.Other(bound)
-} Body.traced_source
+    return false
+} lends_value
+
+/// Whether one of some operands lends a value, or a part of it, by `mut`.
+fn any_lends(operands: Slice[nir::Operand], value: nir::Value) -> bool {
+    for operand in operands {
+        match operand {
+            nir::Operand.Place(mode: ast::Mode.Mut, place: place) => if place.contents().root == value {
+                return true
+            }
+            else => {}
+        }
+    }
+    return false
+} any_lends
 
 /// The operation defining a value of the function.
 proj fn Body.definition(self, value: nir::Value) -> Option[nir::Op] {
@@ -670,12 +732,12 @@ proj fn Body.definition(self, value: nir::Value) -> Option[nir::Op] {
 /// The operand initialising a slot, when the function initialises it once and never
 /// assigns it.
 proj fn Body.initializer(self, slot: nir::Value) -> Option[nir::Operand] {
-    if slot_writes(self.function(), slot) != 1 {
+    if value_writes(self.function(), value: slot) != 1 {
         return None
     }
     for block in self.function().blocks {
         for inst in self.function().insts_of(block) {
-            if not writes_slot(inst.op, slot) {
+            if not writes_value(inst.op, value: slot) {
                 continue
             }
             match inst.op {
@@ -690,27 +752,27 @@ proj fn Body.initializer(self, slot: nir::Value) -> Option[nir::Operand] {
     return None
 } Body.initializer
 
-/// Whether an operation initialises or assigns a place rooted at a slot.
-fn writes_slot(op: nir::Op, slot: nir::Value) -> bool {
+/// Whether an operation initialises or assigns a place rooted at a value.
+fn writes_value(op: nir::Op, value: nir::Value) -> bool {
     return match op {
-        nir::Op.Init(place: place, operand: _) or nir::Op.Assign(place: place, operand: _) => place.root == slot
+        nir::Op.Init(place: place, operand: _) or nir::Op.Assign(place: place, operand: _) => place.root == value
         else => false
     }
-} writes_slot
+} writes_value
 
-/// How many operations of a function initialise or assign a place rooted at a slot.
-fn slot_writes(function: nir::Function, slot: nir::Value) -> usize {
+/// How many operations of a function initialise or assign a place rooted at a value.
+fn value_writes(function: nir::Function, value: nir::Value) -> usize {
     var count: usize = 0
     for block in function.blocks {
         for inst in function.insts_of(block) {
-            if writes_slot(inst.op, slot) {
+            if writes_value(inst.op, value) {
                 expect count < 0xFFFF_FFFF_FFFF_FFFF
                 count += 1
             }
         }
     }
     return count
-} slot_writes
+} value_writes
 
 /// What an operand passes for a function-typed parameter of a direct call's callee.
 fn Body.binding(mut self, mut lo: Lowering, mut fx: Fx, operand: nir::Operand) -> Binding {
@@ -723,53 +785,24 @@ fn Body.binding(mut self, mut lo: Lowering, mut fx: Fx, operand: nir::Operand) -
 } Body.binding
 
 /// What an operand passes for a `Dyn` parameter of a direct call's callee: the methods of a
-/// `Dyn` value the function makes, through the temporary holding it, or one of the
-/// function's own parameters.
+/// `Dyn` value the function makes or one of the function's own parameters, through the slots
+/// holding it.
 fn Body.dyn_binding(self, lo: Lowering, operand: nir::Operand) -> Binding {
-    var traced = nir::Value(index: 0)
-    match operand {
-        nir::Operand.Value(operand_value) => {
-            traced = operand_value
-        }
-        nir::Operand.Place(mode: _, place: place) => if place.contents().steps.len() == 0 {
-            traced = place.contents().root
-        } else {
-            return Binding.Bounded(None)
-        }
-        else => return Binding.Bounded(None)
+    let Some(value) = self.origin(operand) else {
+        return Binding.Bounded(None)
     }
-    match self.own_param(lo, value: traced) {
+    match self.own_param(lo, value) {
         Some(position) => return Binding.Param(position)
         None => {}
     }
-    for _ in 0..<2usize {
-        match self.made_dyns.get(traced) {
-            Some(made) => {
-                var methods = mem::List[object::FuncId].empty(lo.alloc)
-                for method in made {
-                    mut methods.push(method)
-                }
-                return Binding.Methods(take methods)
-            }
-            None => {}
-        }
-        let Some(defining) = self.definition(traced) else {
-            break
-        }
-        match defining {
-            nir::Op.Load(place) or nir::Op.Move(place) => {
-                if place.steps.len() != 0 {
-                    break
-                }
-                let Some(nir::Operand.Value(initial)) = self.initializer(place.root) else {
-                    break
-                }
-                traced = initial
-            }
-            else => break
-        }
+    let Some(made) = self.made_dyns.get(value) else {
+        return Binding.Bounded(None)
     }
-    return Binding.Bounded(None)
+    var methods = mem::List[object::FuncId].empty(lo.alloc)
+    for method in made {
+        mut methods.push(method)
+    }
+    return Binding.Methods(take methods)
 } Body.dyn_binding
 
 /// What an operand passes for a `task fn` parameter of a direct call's callee: the walk moving

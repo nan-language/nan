@@ -523,7 +523,7 @@ fn entry_glue(lo: &mut Lowering, fn_ty: &FnTy) -> FuncId {
             };
             fx.store(outcome, record, task::OUTCOME);
             lo.disown_extended(fx, owned);
-            lo.call_routine(fx, Routine::TaskEnvFree, &[env]);
+            lo.call_routine(fx, Routine::HeldFree, &[env]);
             fx.b.ins().return_(&[]);
         },
     )

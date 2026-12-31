@@ -1,0 +1,315 @@
+//! Shares: the handles of a record that several handles reach, a shared value's or a cown's, counted so that settlement gives up those an abandoned domain owned. A handle is the address of its **group**, the handles of one owner: their count, the record, and the holding by which settlement ends the group, zero for none. A record starts with a group of its own, then holds how many of its groups have handles, and its reach. The handles of a group without a holding belong to the record's reach when the group is the record's own, and otherwise to no domain that settles. A handle moved to another owner joins a group of its own unless it is alone in its group, which then changes owner; one moved with the storage several handles reach takes its whole group along, as others may read it.
+
+const SHARES_COUNT: u64 = 0
+
+const SHARES_NAMED: u64 = 8
+
+const SHARES_HOLDING: u64 = 16
+
+const SHARES_GROUP_SIZE: u64 = 24
+
+/// The offset of a record's count of groups, after its own group.
+const SHARES_GROUPS: u64 = SHARES_GROUP_SIZE
+
+/// The offset of a record's reach.
+const SHARES_REACH: u64 = SHARES_GROUPS + 8
+
+/// The bytes of a record before what its type holds.
+const SHARES_HEADER: u64 = SHARES_REACH + 8
+
+/// Makes a record's memory one handle's, whose reach is the running task's domain.
+fn shares_begin(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
+    let one = mut fx.ptr(1)
+    let zero = mut fx.ptr(0)
+    mut fx.store(one, addr: record, offset: SHARES_COUNT)
+    mut fx.store(record, addr: record, offset: SHARES_NAMED)
+    mut fx.store(zero, addr: record, offset: SHARES_HOLDING)
+    mut fx.store(one, addr: record, offset: SHARES_GROUPS)
+    let reach = current_domain(mut lo, mut fx)
+    mut fx.store(reach, addr: record, offset: SHARES_REACH)
+} shares_begin
+
+/// The record a handle reaches.
+fn shares_record(mut fx: Fx, handle: clif::Value) -> clif::Value {
+    return mut fx.load(PTR, addr: handle, offset: SHARES_NAMED)
+} shares_record
+
+/// Counts one more handle of a handle's group, which the new one names as well.
+fn shares_share(mut fx: Fx, handle: clif::Value) {
+    let one = mut fx.ptr(1)
+    let count = mut fx.offset(handle, offset: SHARES_COUNT)
+    discard fetch_add(mut fx, address: count, amount: one)
+} shares_share
+
+/// Whether a handle is the only one of its record.
+fn shares_unique(mut fx: Fx, handle: clif::Value) -> clif::Value {
+    let count = shares_load(mut fx, address: handle, offset: SHARES_COUNT)
+    let record = shares_record(mut fx, handle)
+    let groups = shares_load(mut fx, address: record, offset: SHARES_GROUPS)
+    let alone = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: count, y: 1)
+    let only = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: groups, y: 1)
+    return mut fx.b.band(alone, y: only)
+} shares_unique
+
+/// Releases a handle: gives its record when no handle of it is left, which the caller then
+/// releases, and zero otherwise.
+fn shares_release(mut lo: Lowering, mut fx: Fx, handle: clif::Value) -> clif::Value {
+    let less = mut fx.int(PTR, value: -1)
+    let count = mut fx.offset(handle, offset: SHARES_COUNT)
+    let before = fetch_add(mut fx, address: count, amount: less)
+    let last = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: before, y: 1)
+    let left = mut fx.choose_in(mut lo, condition: last, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return mut lo1.call_routine(mut fx1, routine: Routine.ShareEnd, args: fx1.list1(handle).view())
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
+    })
+    return left[0]
+} shares_release
+
+/// The address of the glue by which settlement ends a group of handles of a type: a record left
+/// without handles is released by `last`, unless its reach is a domain being settled, which
+/// frees what it holds.
+fn shares_settling(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, last: fn(mut lo: Lowering, mut fx: Fx, record: clif::Value)) -> clif::Value {
+    let glue = mut lo.glue_function(Glue.Settled(ty), signature: record_signature(lo.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
+        let params = mut fx1.entry()
+        expect params.len() > 0
+        let group = params[0]
+        let zero = mut fx1.ptr(0)
+        mut fx1.store(zero, addr: group, offset: SHARES_HOLDING)
+        let ended = mut lo1.call_routine(mut fx1, routine: Routine.ShareEnd, args: fx1.list1(group).view())
+        expect ended.len() > 0
+        let record = ended[0]
+        let unused = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
+        mut fx1.if_true(unused, then: fn[mut lo1](mut fx2: Fx) {
+            let outlives = shares_outlives(mut lo1, fx: mut fx2, record, reach: SHARES_REACH)
+            mut fx2.if_true(outlives, then: fn[mut lo1](mut fx3: Fx) {
+                last(mut lo1, fx: mut fx3, record)
+            })
+        })
+        mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
+    })
+    let reference = mut lo.func_ref(mut fx, id: glue)
+    return mut fx.b.func_addr(PTR, func_ref: reference)
+} shares_settling
+
+/// Whether the reach that a record holds at an offset outlives the settlement the running task
+/// carries out: whether it encloses the task's domain.
+fn shares_outlives(mut lo: Lowering, mut fx: Fx, record: clif::Value, reach: u64) -> clif::Value {
+    let outer = shares_load(mut fx, address: record, offset: reach)
+    let settling = current_domain(mut lo, mut fx)
+    return tasks_within(mut fx, inner: settling, outer)
+} shares_outlives
+
+/// Moves the handle at an address to the owner of holdings a walk gives, `settling` being the
+/// glue of its type.
+fn shares_own(mut lo: Lowering, mut fx: Fx, address: clif::Value, owner: clif::Value, settling: clif::Value) {
+    let moves = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: owner, y: TRANSFER_KEEP)
+    mut fx.if_true(moves, then: fn[mut lo](mut fx1: Fx) {
+        let handle = mut fx1.load(PTR, addr: address, offset: 0)
+        let owned = mut lo.call_routine(mut fx1, routine: Routine.ShareOwn, args: fx1.list3(handle, b: owner, c: settling).view())
+        expect owned.len() > 0
+        let changed = mut fx1.b.icmp(clif::IntCC.NotEqual, x: owned[0], y: handle)
+        mut fx1.if_true(changed, then: fn(mut fx2: Fx) {
+            mut fx2.store(owned[0], addr: address, offset: 0)
+        })
+    })
+} shares_own
+
+/// Whether a domain, not zero, is one the reach of a handle's record must widen to. The handles
+/// of the record's own group then get a holding for the domain they belong to, unless the handle
+/// is one of them, whose owner the new reach becomes.
+fn shares_widens(mut lo: Lowering, mut fx: Fx, handle: clif::Value, to: clif::Value, settling: clif::Value) -> clif::Value {
+    let record = shares_record(mut fx, handle)
+    let reach = shares_load(mut fx, address: record, offset: SHARES_REACH)
+    let widens = nested_in(mut fx, inner: reach, outer: to)
+    let other = mut fx.b.icmp(clif::IntCC.NotEqual, x: handle, y: record)
+    let keeps = mut fx.b.band(widens, y: other)
+    mut fx.if_true(keeps, then: fn[mut lo](mut fx1: Fx) {
+        discard mut lo.call_routine(mut fx1, routine: Routine.ShareKeep, args: fx1.list2(record, b: settling).view())
+    })
+    return widens
+} shares_widens
+
+fn shares_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
+    let params = mut fx.entry()
+    match routine {
+        Routine.ShareEnd => {
+            expect params.len() > 0
+            let record = shares_end(mut lo, mut fx, group: params[0])
+            mut fx.b.ret(fx.list1(record).view())
+        }
+        Routine.ShareOwn => {
+            expect params.len() > 2
+            let handle = shares_owned(mut lo, mut fx, handle: params[0], owner: params[1], settling: params[2])
+            mut fx.b.ret(fx.list1(handle).view())
+        }
+        Routine.ShareKeep => {
+            expect params.len() > 1
+            shares_keep(mut lo, mut fx, record: params[0], settling: params[1])
+            mut fx.b.ret(mem::List[clif::Value].empty(fx.alloc).view())
+        }
+        else => {
+            expect false
+        }
+    }
+} shares_define
+
+/// `ShareEnd(group) -> record`: ends a group without handles, giving its record when it was the
+/// last group having some, zero otherwise.
+fn shares_end(mut lo: Lowering, mut fx: Fx, group: clif::Value) -> clif::Value {
+    let holding = mut fx.load(PTR, addr: group, offset: SHARES_HOLDING)
+    let held = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: holding, y: 0)
+    mut fx.if_true(held, then: fn[mut lo](mut fx1: Fx) {
+        discard mut lo.call_routine(mut fx1, routine: Routine.Unhold, args: fx1.list1(holding).view())
+    })
+    let record = shares_record(mut fx, handle: group)
+    let other = mut fx.b.icmp(clif::IntCC.NotEqual, x: group, y: record)
+    mut fx.if_true(other, then: fn[mut lo](mut fx1: Fx) {
+        mut lo.record_free(mut fx1, address: group)
+    })
+    let groups = mut fx.offset(record, offset: SHARES_GROUPS)
+    let less = mut fx.int(PTR, value: -1)
+    let before = fetch_add(mut fx, address: groups, amount: less)
+    let last = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: before, y: 1)
+    let zero = mut fx.ptr(0)
+    return mut fx.b.select(last, x: record, y: zero)
+} shares_end
+
+/// `ShareOwn(handle, owner, settling) -> handle`: moves a handle to an owner of holdings, giving
+/// the handle once moved.
+fn shares_owned(mut lo: Lowering, mut fx: Fx, handle: clif::Value, owner: clif::Value, settling: clif::Value) -> clif::Value {
+    let record = shares_record(mut fx, handle)
+    let own = mut fx.b.icmp(clif::IntCC.Equal, x: handle, y: record)
+    // The reach is read first, as it widens only once a group it owned has its holding.
+    let reach = shares_load(mut fx, address: record, offset: SHARES_REACH)
+    let holding = shares_load(mut fx, address: handle, offset: SHARES_HOLDING)
+    let held = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: holding, y: 0)
+    let raise_bit = mut fx.b.band_imm_s(owner, y: TRANSFER_RAISE)
+    let raise = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: raise_bit, y: 0)
+    mut fx.if_true(raise, then: fn[mut lo](mut fx1: Fx) {
+        mut fx1.if_true(held, then: fn[mut lo](mut fx2: Fx) {
+            discard mut lo.call_routine(mut fx2, routine: Routine.Rehome, args: fx2.list2(holding, b: owner).view())
+        })
+        mut fx1.b.ret(fx1.list1(handle).view())
+    })
+    let owners = mut fx.choose(held, results: fx.types1(PTR).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let holder = mut fx1.load(PTR, addr: holding, offset: HOLDING_OWNER)
+        return fx1.list1(holder)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        let implied = mut fx1.b.select(own, x: reach, y: none)
+        return fx1.list1(implied)
+    })
+    let current = owners[0]
+    let same = mut fx.b.icmp(clif::IntCC.Equal, x: current, y: owner)
+    let settles = tasks_settles(mut fx, domain: owner)
+    let settled = tasks_settles(mut fx, domain: current)
+    let either = mut fx.b.bor(settles, y: settled)
+    let neither = mut fx.b.bxor_imm_s(either, y: 1)
+    let stays = mut fx.b.bor(same, y: neither)
+    mut fx.if_true(stays, then: fn(mut fx1: Fx) {
+        mut fx1.b.ret(fx1.list1(handle).view())
+    })
+    let count = shares_load(mut fx, address: handle, offset: SHARES_COUNT)
+    let alone = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: count, y: 1)
+    mut fx.if_true(alone, then: fn[mut lo](mut fx1: Fx) {
+        let in_reach = mut fx1.b.icmp(clif::IntCC.Equal, x: owner, y: reach)
+        let within = mut fx1.b.band(own, y: in_reach)
+        let beyond = mut fx1.b.bxor_imm_s(within, y: 1)
+        let holds = mut fx1.b.band(settles, y: beyond)
+        shares_pass(mut lo, fx: mut fx1, group: handle, holding, held, owner, holds, settling)
+        mut fx1.b.ret(fx1.list1(handle).view())
+    })
+    return shares_split(mut lo, mut fx, handle, record, owner, settles, settling)
+} shares_owned
+
+/// Passes a group to another owner, which has a holding of it when `holds`.
+fn shares_pass(mut lo: Lowering, mut fx: Fx, group: clif::Value, holding: clif::Value, held: clif::Value, owner: clif::Value, holds: clif::Value, settling: clif::Value) {
+    let passes = mut fx.b.band(held, y: holds)
+    mut fx.if_true(passes, then: fn[mut lo](mut fx1: Fx) {
+        discard mut lo.call_routine(mut fx1, routine: Routine.Rehome, args: fx1.list2(holding, b: owner).view())
+        mut fx1.b.ret(fx1.list1(group).view())
+    })
+    mut fx.if_true(held, then: fn[mut lo](mut fx1: Fx) {
+        discard mut lo.call_routine(mut fx1, routine: Routine.Unhold, args: fx1.list1(holding).view())
+    })
+    let made = mut fx.choose_in(mut lo, condition: holds, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let fresh = shares_hold(mut lo1, fx: mut fx1, group, owner, settling)
+        return fx1.list1(fresh)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
+    })
+    mut fx.store(made[0], addr: group, offset: SHARES_HOLDING)
+} shares_pass
+
+/// Moves a handle out of its group to a new one of another owner, which has a holding of it when
+/// it `settles`.
+fn shares_split(mut lo: Lowering, mut fx: Fx, handle: clif::Value, record: clif::Value, owner: clif::Value, settles: clif::Value, settling: clif::Value) -> clif::Value {
+    let size = mut fx.ptr(SHARES_GROUP_SIZE)
+    let group = mut lo.record_alloc(mut fx, size)
+    let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: group, y: 0)
+    mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
+        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
+    })
+    let one = mut fx.ptr(1)
+    mut fx.store(one, addr: group, offset: SHARES_COUNT)
+    mut fx.store(record, addr: group, offset: SHARES_NAMED)
+    let groups = mut fx.offset(record, offset: SHARES_GROUPS)
+    discard fetch_add(mut fx, address: groups, amount: one)
+    mut fx.if_true(settles, then: fn[mut lo](mut fx1: Fx) {
+        let holding = shares_hold(mut lo, fx: mut fx1, group, owner, settling)
+        mut fx1.store(holding, addr: group, offset: SHARES_HOLDING)
+    })
+    discard shares_release(mut lo, mut fx, handle)
+    return group
+} shares_split
+
+/// A holding of a group that a domain owns.
+fn shares_hold(mut lo: Lowering, mut fx: Fx, group: clif::Value, owner: clif::Value, settling: clif::Value) -> clif::Value {
+    let holdings = mut lo.call_routine(mut fx, routine: Routine.Hold, args: fx.list2(settling, b: group).view())
+    expect holdings.len() > 0
+    discard mut lo.call_routine(mut fx, routine: Routine.Rehome, args: fx.list2(holdings[0], b: owner).view())
+    return holdings[0]
+} shares_hold
+
+/// `ShareKeep(record, settling)`: gives the handles of a record's own group, when it has some, a
+/// holding of the domain the record's reach is, before the reach widens. The caller has a handle
+/// of another group.
+fn shares_keep(mut lo: Lowering, mut fx: Fx, record: clif::Value, settling: clif::Value) {
+    let flags = clif::MemFlags.owned()
+    let holding = shares_load(mut fx, address: record, offset: SHARES_HOLDING)
+    let held = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: holding, y: 0)
+    mut fx.if_true(held, then: fn(mut fx1: Fx) {
+        mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
+    })
+    // One more handle keeps the group from ending meanwhile.
+    discard mut fx.repeat(mem::List[clif::Value].empty(fx.alloc).view(), body: fn(mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
+        let count = shares_load(mut fx1, address: record, offset: SHARES_COUNT)
+        let unused = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: count, y: 0)
+        mut fx1.if_true(unused, then: fn(mut fx2: Fx) {
+            mut fx2.b.ret(mem::List[clif::Value].empty(fx2.alloc).view())
+        })
+        let more = mut fx1.b.iadd_imm_s(count, y: 1)
+        let seen = mut fx1.b.atomic_cas(flags, p: record, e: count, x: more)
+        let again = mut fx1.b.icmp(clif::IntCC.NotEqual, x: seen, y: count)
+        return Pass(again: again, next: mem::List[clif::Value].empty(fx1.alloc))
+    })
+    let reach = shares_load(mut fx, address: record, offset: SHARES_REACH)
+    let made = shares_hold(mut lo, mut fx, group: record, owner: reach, settling)
+    let word = mut fx.offset(record, offset: SHARES_HOLDING)
+    let none = mut fx.ptr(0)
+    let seen = mut fx.b.atomic_cas(flags, p: word, e: none, x: made)
+    let late = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: seen, y: 0)
+    mut fx.if_true(late, then: fn[mut lo](mut fx1: Fx) {
+        discard mut lo.call_routine(mut fx1, routine: Routine.Unhold, args: fx1.list1(made).view())
+    })
+    discard shares_release(mut lo, mut fx, handle: record)
+} shares_keep
+
+/// A word other tasks may change, read atomically.
+fn shares_load(mut fx: Fx, address: clif::Value, offset: u64) -> clif::Value {
+    let word = mut fx.offset(address, offset)
+    return mut fx.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: word)
+} shares_load

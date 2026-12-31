@@ -95,7 +95,7 @@ pub enum Family {
     /// The glue calling a hook of a kernel policy, which a CPU never calls while a hook runs on
     /// it.
     Policy,
-    /// The release of a value of a type.
+    /// The release of a value of a type, or of what settlement finds a domain holding.
     Release,
 }
 

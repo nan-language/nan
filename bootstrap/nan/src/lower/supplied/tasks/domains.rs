@@ -316,10 +316,16 @@ pub fn run_nested(
     fx.store(record, caller_domain, domain::CHILDREN);
     lo.call_routine(fx, Routine::Unlock, &[parent_lock]);
     let region = fx.load(PTR, current, task::REGION);
-    let none = fx.ptr(0);
+    let target = transfer::copying(fx, record);
     match fx.fn_params.get(&function).copied() {
-        Some(position) => transfer::move_captures(lo, fx, function, none, record, Some(position)),
-        None => lo.transfer(fx, &Ty::Fn(body_ty.clone().into()), function, none, record),
+        Some(position) => transfer::move_captures(lo, fx, function, target, record, Some(position)),
+        None => lo.transfer(
+            fx,
+            &Ty::Fn(body_ty.clone().into()),
+            function,
+            target,
+            record,
+        ),
     }
     let end = domain_end(lo);
     let start = |lo: &mut Lowering, fx: &mut Fx| {

@@ -1,13 +1,9 @@
-//! Allocators, budgets and stores: heaps, boxes, shared values, arenas, pools and once maps. An allocator or heap is a cell handle, and a budget the holding of one. A box is the address of its contents. A shared value is the address of its count, its allocator handle, its reach and its contents. An arena or once map is the address of the header of its segments. A pool is a vector of slots, each its generation, whether it is occupied and its value, then the count of occupied slots and its free list: the count of free slots and the indexes of the first and last freed. A free slot holds the index of the next one in place of its value; a retired slot, vacant at generation 2^32 − 1, is in no list.
+//! Allocators, budgets and stores: heaps, boxes, shared values, arenas, pools and once maps. An allocator or heap is a cell handle, and a budget the holding of one. A box is the address of its contents. A shared value is a handle of a shared record, which then holds its allocator handle and its contents. An arena or once map is the address of the header of its segments. A pool is a vector of slots, each its generation, whether it is occupied and its value, then the count of occupied slots and its free list: the count of free slots and the indexes of the first and last freed. A free slot holds the index of the next one in place of its value; a retired slot, vacant at generation 2^32 − 1, is in no list.
 
-/// The offsets of a shared value's count, allocator handle and reach, and of its contents.
-const SHARED_COUNT: u64 = 0
+/// The offsets of the allocator handle and of the contents of a shared value's record.
+const SHARED_ALLOC: u64 = SHARES_HEADER
 
-const SHARED_ALLOC: u64 = 8
-
-const SHARED_REACH: u64 = 16
-
-const SHARED_HEADER: u64 = 24
+const SHARED_HEADER: u64 = SHARED_ALLOC + 8
 
 /// The offsets of a pool's count of occupied slots and of its free list's count, first and last.
 const POOL_COUNT: u64 = 32
@@ -284,24 +280,23 @@ fn stores_shared(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             supply.done(mut lo, mut fx)
         }
         "share" => {
-            let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
-            let one = mut fx.ptr(1)
-            discard mut fx.b.atomic_rmw(PTR, flags: clif::MemFlags.owned(), op: clif::AtomicRmwOp.Add, p: record, x: one)
+            let handle = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
+            shares_share(mut fx, handle)
             let Some(sret) = supply.sret else {
                 expect false
                 return
             }
-            mut fx.store(record, addr: sret, offset: 0)
+            mut fx.store(handle, addr: sret, offset: 0)
             supply.done(mut lo, mut fx)
         }
         "is_unique" => {
-            let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
-            let count = mut fx.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: record)
-            let unique = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: count, y: 1)
+            let handle = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
+            let unique = shares_unique(mut fx, handle)
             supply.ret(mut lo, mut fx, held: Held.Scalar(unique))
         }
         "contents" => {
-            let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
+            let handle = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
+            let record = shares_record(mut fx, handle)
             let contents = mut fx.offset(record, offset: at)
             supply.ret(mut lo, mut fx, held: Held.Address(contents))
         }
@@ -309,9 +304,10 @@ fn stores_shared(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             let receiver = supply.param(0).address_value()
             let clone = supply.param(1).address_value()
             let fn_ty = fn_param(lo, supply, index: 1)
-            let record = mut fx.load(PTR, addr: receiver, offset: 0)
-            let count = mut fx.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: record)
-            let shared_more = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: count, y: 1)
+            let handle = mut fx.load(PTR, addr: receiver, offset: 0)
+            let record = shares_record(mut fx, handle)
+            let unique = shares_unique(mut fx, handle)
+            let shared_more = mut fx.b.bxor_imm_s(unique, y: 1)
             mut fx.if_true(shared_more, then: fn[mut lo](mut fx1: Fx) {
                 let contents = mut fx1.offset(record, offset: at)
                 let cell = mut fx1.load(PTR, addr: record, offset: SHARED_ALLOC)
@@ -329,10 +325,10 @@ fn stores_shared(mut lo: Lowering, mut fx: Fx, supply: Supply) {
                 release_shared(mut lo, fx: mut fx1, value_ty, address: receiver)
                 mut fx1.store(fresh, addr: receiver, offset: 0)
             })
+            take_in(mut lo, mut fx, value_ty, address: receiver)
             let current = mut fx.load(PTR, addr: receiver, offset: 0)
-            let reach = current_domain(mut lo, mut fx)
-            mut fx.store(reach, addr: current, offset: SHARED_REACH)
-            let contents = mut fx.offset(current, offset: at)
+            let owned = shares_record(mut fx, handle: current)
+            let contents = mut fx.offset(owned, offset: at)
             supply.ret(mut lo, mut fx, held: Held.Address(contents))
         }
         else => {
@@ -359,11 +355,8 @@ fn new_shared(mut lo: Lowering, mut fx: Fx, cell: clif::Value, value_ty: ty::Ty,
     let record = drawn[0]
     let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
     mut fx.if_true(present, then: fn[mut lo](mut fx1: Fx) {
-        let one = mut fx1.ptr(1)
-        mut fx1.store(one, addr: record, offset: SHARED_COUNT)
+        shares_begin(mut lo, fx: mut fx1, record)
         mut fx1.store(cell, addr: record, offset: SHARED_ALLOC)
-        let reach = current_domain(mut lo, fx: mut fx1)
-        mut fx1.store(reach, addr: record, offset: SHARED_REACH)
         let contents = mut fx1.offset(record, offset: at)
         mut lo.store_held(mut fx1, address: contents, held: value, ty: value_ty)
     })
@@ -372,34 +365,83 @@ fn new_shared(mut lo: Lowering, mut fx: Fx, cell: clif::Value, value_ty: ty::Ty,
 
 /// Releases a shared value at an address: the last one releases the contents and frees them.
 fn release_shared(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value) {
-    let record = mut fx.load(PTR, addr: address, offset: 0)
-    let minus = mut fx.ptr(0xFFFF_FFFF_FFFF_FFFF)
-    let before = mut fx.b.atomic_rmw(PTR, flags: clif::MemFlags.owned(), op: clif::AtomicRmwOp.Add, p: record, x: minus)
-    let last = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: before, y: 1)
-    let at = contents_at(mut lo, value: value_ty)
+    let handle = mut fx.load(PTR, addr: address, offset: 0)
+    let record = shares_release(mut lo, mut fx, handle)
+    let last = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
     mut fx.if_true(last, then: fn[mut lo](mut fx1: Fx) {
-        let contents = mut fx1.offset(record, offset: at)
-        mut lo.release(mut fx1, ty: value_ty, address: contents)
-        let free_args = fx1.list1(record)
-        discard mut lo.call_routine(mut fx1, routine: Routine.Free, args: free_args.view())
+        release_shared_record(mut lo, fx: mut fx1, value_ty, record)
     })
 } release_shared
 
-/// Moves a shared value into another domain's reach: when its reach widens, its record and
-/// contents follow, the contents' holdings raised to the new reach.
-fn transfer_shared(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value, target: clif::Value) {
+/// Releases a shared value's record left without handles.
+fn release_shared_record(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, record: clif::Value) {
+    let at = contents_at(mut lo, value: value_ty)
+    let contents = mut fx.offset(record, offset: at)
+    mut lo.release(mut fx, ty: value_ty, address: contents)
+    discard mut lo.call_routine(mut fx, routine: Routine.Free, args: fx.list1(record).view())
+} release_shared_record
+
+/// Moves the contents of the only handle of a shared value, at an address, into a record of the
+/// running task's domain when they lie in the reach of another, as what is written into them
+/// then belongs to the running task's.
+fn take_in(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value) {
+    if not mut lo.transfers(value_ty) {
+        return
+    }
+    let handle = mut fx.load(PTR, addr: address, offset: 0)
+    let record = shares_record(mut fx, handle)
+    let reach = mut fx.load(PTR, addr: record, offset: SHARES_REACH)
+    let domain = current_domain(mut lo, mut fx)
+    let outside = mut fx.b.icmp(clif::IntCC.NotEqual, x: reach, y: domain)
+    mut fx.if_true(outside, then: fn[mut lo](mut fx1: Fx) {
+        let at = contents_at(mut lo, value: value_ty)
+        let contents = mut fx1.offset(record, offset: at)
+        let cell = mut fx1.load(PTR, addr: record, offset: SHARED_ALLOC)
+        let held = mut lo.held_at(mut fx1, ty: value_ty, address: contents)
+        let fresh = new_shared(mut lo, fx: mut fx1, cell, value_ty, value: held)
+        let failed = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: fresh, y: 0)
+        mut fx1.if_true(failed, then: fn[mut lo](mut fx2: Fx) {
+            raise_kind(mut lo, fx: mut fx2, kind: "trap.exhausted")
+        })
+        let moved = mut fx1.offset(fresh, offset: at)
+        let target = transfer_copying(mut fx1, domain)
+        mut lo.transfer(mut fx1, ty: value_ty, address: moved, lift: target, owner: domain)
+        mut fx1.store(fresh, addr: address, offset: 0)
+        let emptied = shares_release(mut lo, fx: mut fx1, handle)
+        discard mut lo.call_routine(mut fx1, routine: Routine.Free, args: fx1.list1(emptied).view())
+    })
+} take_in
+
+/// Moves a shared value into another domain's reach: its handle passes to `owner`, and when its
+/// reach widens, its record and contents follow, the contents' holdings raised to the new reach.
+fn transfer_shared(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value, target: clif::Value, owner: clif::Value) {
+    var contents = mem::List[ty::Ty].empty(lo.alloc)
+    mut contents.push(value_ty)
+    let shared_ty = lo.std_ty("mem", type_name: "Shared", args: take contents)
+    let settling = shares_settling(mut lo, mut fx, ty: shared_ty, last: fn(mut lo1: Lowering, mut fx1: Fx, record: clif::Value) {
+        release_shared_record(mut lo1, fx: mut fx1, value_ty, record)
+    })
+    shares_own(mut lo, mut fx, address, owner, settling)
     let lift = transfer_whole(mut fx, lift: target)
     let lifting = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: lift, y: 0)
     mut fx.if_true(lifting, then: fn[mut lo](mut fx1: Fx) {
-        let record = mut fx1.load(PTR, addr: address, offset: 0)
-        let reach = mut fx1.offset(record, offset: SHARED_REACH)
-        let widened = transfer_widen(mut fx1, reach_at: reach, to: lift)
-        mut fx1.if_true(widened, then: fn[mut lo](mut fx2: Fx) {
+        let handle = mut fx1.load(PTR, addr: address, offset: 0)
+        let widens = shares_widens(mut lo, fx: mut fx1, handle, to: lift, settling)
+        let record = shares_record(mut fx1, handle)
+        let reach = mut fx1.offset(record, offset: SHARES_REACH)
+        let widened = mut fx1.choose(widens, results: fx1.types1(clif::Type.Int8).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let wider = transfer_widen(mut fx2, reach_at: reach, to: lift)
+            return fx2.list1(wider)
+        }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let none = mut fx2.int(clif::Type.Int8, value: 0)
+            return fx2.list1(none)
+        })
+        mut fx1.if_true(widened[0], then: fn[mut lo](mut fx2: Fx) {
             transfer_lift(mut lo, fx: mut fx2, address: record, lift)
             let at = contents_at(mut lo, value: value_ty)
-            let contents = mut fx2.offset(record, offset: at)
-            let owner = transfer_raised(mut fx2, reach: lift)
-            mut lo.transfer(mut fx2, ty: value_ty, address: contents, lift, owner)
+            let held = mut fx2.offset(record, offset: at)
+            let raised = transfer_raised(mut fx2, reach: lift)
+            mut lo.transfer(mut fx2, ty: value_ty, address: held, lift, owner: raised)
         })
     })
 } transfer_shared
@@ -438,7 +480,8 @@ fn contents_address(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, pointer: clif::Val
             return pointer
         }
         let at = contents_at(mut lo, value: value_ty)
-        return mut fx.offset(pointer, offset: at)
+        let record = shares_record(mut fx, handle: pointer)
+        return mut fx.offset(record, offset: at)
     }
     return pointer
 } contents_address

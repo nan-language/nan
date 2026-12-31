@@ -32,6 +32,7 @@ mod nested;
 mod place;
 mod release;
 mod runtime;
+mod shares;
 mod slots;
 pub mod stack;
 mod supplied;
@@ -209,6 +210,9 @@ pub enum Glue {
     Transfer(Ty),
     /// Releases a value of a type of the release group whose first member is the type.
     Release(Ty),
+    /// Ends, as settlement does, a group of handles of a shared value's or cown's type, or the
+    /// receiver of a channel's type.
+    Settled(Ty),
     /// Moves the captures of a task closure, the closure function's instance, into another
     /// domain's reach.
     Captures(Instance),
@@ -245,6 +249,7 @@ impl Glue {
             Glue::Written(_) => Some(stack::Family::Written),
             Glue::Captures(_) => Some(stack::Family::Captures),
             Glue::Policy(..) => Some(stack::Family::Policy),
+            Glue::Settled(_) => Some(stack::Family::Release),
             _ => None,
         }
     }

@@ -129,7 +129,7 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, ty: &Ty) {
     }
     if let Ty::Fn(_) = ty {
         let env = fx.load(super::fx::PTR, address, 8);
-        lo.call_routine(fx, super::runtime::Routine::TaskEnvFree, &[env]);
+        lo.call_routine(fx, super::runtime::Routine::HeldFree, &[env]);
         fx.b.ins().return_(&[]);
         return;
     }

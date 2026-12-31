@@ -1,14 +1,16 @@
 //! Transfer: what moving a value into another domain's reach does, where a value leaves a
-//! domain. The allocations holding the value's memory in chunks that domains nested in a target
-//! domain own pass to it, and the holdings the value owns pass to their new owner.
+//! domain or a task of a nested domain takes one. The allocations holding the value's memory in
+//! chunks that domains nested in a target domain own pass to it, those only the value points to
+//! also from the chunks of a domain the target is nested in, and the holdings the value owns
+//! pass to their new owner.
 //!
 //! A walk gives the target of its chunks, zero for none, with `COPY` set when the value moves
 //! itself, and the new owner of holdings: a domain, zero for none, `KEEP`, or a domain with
 //! `RAISE` set, which passes only holdings that domains nested in it own. Storage that several
 //! handles reach, a cown's value, a shared value's contents and a channel's buffer, records its
 //! reach, the innermost domain enclosing every domain that reaches it: a walk enters it only
-//! when its reach widens, its allocations passing without a copy, and the holdings inside it are raised to
-//! that reach.
+//! when its reach widens, its allocations passing without a copy, and the holdings inside it are
+//! raised to that reach.
 
 use cranelift_codegen::ir::{
     AbiParam, Inst, InstBuilder, MemFlagsData, Signature, Value, condcodes::IntCC, types,
@@ -17,7 +19,7 @@ use cranelift_module::FuncId;
 
 use super::fx::{Fx, PTR};
 use super::layout::Shape;
-use super::runtime::Routine;
+use super::runtime::{Routine, holdings};
 use super::{CALL_CONV, Glue, Instance, Lowering, stack, supplied};
 use crate::check::props::Property;
 use crate::check::sig::SigKind;
@@ -130,9 +132,10 @@ pub fn call_walker(lo: &mut Lowering, fx: &mut Fx, walker: Value, args: &[Value]
     lo.call_code(fx, signature(), walker, args, None)
 }
 
-/// Moves the captures of the task closure a function value at an address holds, through the
-/// walk its environment names; as the walk of the calling function's own `task fn` parameter at
-/// `own` when given, for stack limits.
+/// Moves the environment of the task closure a function value at an address holds, a runtime
+/// record its domain holds, and its captures, through the walk the environment names; as the
+/// walk of the calling function's own `task fn` parameter at `own` when given, for stack
+/// limits.
 pub fn move_captures(
     lo: &mut Lowering,
     fx: &mut Fx,
@@ -144,6 +147,8 @@ pub fn move_captures(
     let env = fx.load(PTR, function, 8);
     let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, env, 0);
     fx.when(present, |fx| {
+        let holding = holdings::of_record(fx, env);
+        rehome_holding(lo, fx, holding, owner);
         let walker = fx.load(PTR, env, 0);
         let walks = fx.b.ins().icmp_imm_s(IntCC::NotEqual, walker, 0);
         fx.when(walks, |fx| {
@@ -177,6 +182,15 @@ pub fn relocate(lo: &mut Lowering, fx: &mut Fx, at: Value, lift: Value) {
     });
 }
 
+/// The target of a value that a task of a domain takes from a channel or storage of a reach: the
+/// domain, which the value moves itself to, or zero when the reach is the domain.
+pub fn taking(fx: &mut Fx, reach: Value, domain: Value) -> Value {
+    let same = fx.b.ins().icmp(IntCC::Equal, reach, domain);
+    let target = copying(fx, domain);
+    let none = fx.ptr(0);
+    fx.b.ins().select(same, none, target)
+}
+
 /// The target of a value moving itself to a domain.
 pub fn copying(fx: &mut Fx, domain: Value) -> Value {
     fx.b.ins().bor_imm_s(domain, COPY)
@@ -189,9 +203,14 @@ pub fn whole(fx: &mut Fx, lift: Value) -> Value {
 
 /// Passes the holding a word at an address names to `owner` unless it is `KEEP`.
 pub fn rehome(lo: &mut Lowering, fx: &mut Fx, address: Value, owner: Value) {
+    let holding = fx.load(PTR, address, 0);
+    rehome_holding(lo, fx, holding, owner);
+}
+
+/// Passes a holding to `owner` unless it is `KEEP`.
+pub fn rehome_holding(lo: &mut Lowering, fx: &mut Fx, holding: Value, owner: Value) {
     let moves = fx.b.ins().icmp_imm_s(IntCC::NotEqual, owner, KEEP);
     fx.when(moves, |fx| {
-        let holding = fx.load(PTR, address, 0);
         lo.call_routine(fx, Routine::Rehome, &[holding, owner]);
     });
 }

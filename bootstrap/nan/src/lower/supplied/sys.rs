@@ -19,7 +19,7 @@ use super::super::body::{Body, Held};
 use super::super::call::Called;
 use super::super::fx::{Fx, PTR};
 use super::super::runtime::tables::{self, RESOLUTION, entry, kind, live_entry};
-use super::super::runtime::{Routine, holdings, seeded, tasks, timers};
+use super::super::runtime::{Routine, holdings, seeded, state, tasks, timers};
 use super::super::transfer;
 use super::super::{Lowering, host};
 use super::Supply;
@@ -780,10 +780,12 @@ fn runner(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let called = served::call(lo, fx, "RunnerService", member, kind, &supply.params[1..]);
     supply.forward_failure(lo, fx, &called);
     if matches!(member, "resource" | "take_resource") {
-        let none = fx.ptr(0);
         let domain = tasks::current_domain(lo, fx);
+        let state_address = lo.state(fx);
+        let process = fx.load(PTR, state_address, state::PROCESS);
+        let target = transfer::taking(fx, process, domain);
         let result = supply.abi.result.clone();
-        lo.transfer(fx, &result, called.result.address(), none, domain);
+        lo.transfer(fx, &result, called.result.address(), target, domain);
     }
     supply.ret(lo, fx, called.result);
 }

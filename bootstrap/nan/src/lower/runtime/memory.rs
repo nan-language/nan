@@ -276,19 +276,6 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
             let bytes = fx.load(PTR, record, field);
             fx.b.ins().return_(&[bytes]);
         }
-        Routine::TaskEnv => {
-            let size = params[0];
-            let address = lo.record_alloc(fx, size);
-            let failed = fx.b.ins().icmp_imm_s(IntCC::Equal, address, 0);
-            fx.when(failed, |fx| {
-                super::report::raise_kind(lo, fx, "trap.exhausted");
-            });
-            fx.b.ins().return_(&[address]);
-        }
-        Routine::TaskEnvFree => {
-            lo.record_free(fx, params[0]);
-            fx.b.ins().return_(&[]);
-        }
         Routine::Lift => {
             let state_address = lo.state(fx);
             let lock = fx.offset(state_address, state::LOCK);
@@ -1505,9 +1492,10 @@ pub fn cell_of(lo: &mut Lowering, fx: &mut Fx, address: Value) -> Value {
 }
 
 /// `Lift(address, target) -> address`: moves an allocation to the domain a target names when a
-/// domain nested in it owns the run of chunks it lies in: with `COPY` set in the target, a copy
-/// replaces a carved allocation that shares its chunk; otherwise, or when no copy is carved, the
-/// allocation passes to the domain.
+/// domain nested in it owns the run of chunks it lies in, or with `COPY` set in the target, a
+/// domain it is nested in. `COPY` has a copy replace a carved allocation that shares its chunk;
+/// otherwise, or when no copy is carved, the allocation passes to a domain enclosing its owner
+/// alone or with the run, and to a nested one only with the run.
 fn lift(lo: &mut Lowering, fx: &mut Fx, address: Value, target: Value) -> Value {
     let to = fx.b.ins().band_imm_s(target, !COPY);
     let record = chunk_of(lo, fx, address);
@@ -1519,14 +1507,23 @@ fn lift(lo: &mut Lowering, fx: &mut Fx, address: Value, target: Value) -> Value 
         |lo, fx| {
             let owner = fx.load(PTR, record, chunk::DOMAIN);
             let inside = tasks::nested_in(fx, owner, to);
+            let enters = tasks::nested_in(fx, to, owner);
+            let copying = fx.b.ins().icmp(IntCC::NotEqual, target, to);
+            let enters = fx.b.ins().band(enters, copying);
+            let moves = fx.b.ins().bor(inside, enters);
             fx.choose_in(
                 lo,
-                inside,
+                moves,
                 &[PTR],
                 |lo, fx| {
                     let copy = copy_out(lo, fx, record, address, target, to);
                     let kept = fx.b.ins().icmp_imm_s(IntCC::Equal, copy, 0);
-                    fx.when(kept, |fx| pass(lo, fx, record, address, to));
+                    let live = fx.load(PTR, record, chunk::LIVE);
+                    let shared = fx.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, live, 1);
+                    let stays = fx.b.ins().band(enters, shared);
+                    let passes = fx.b.ins().bxor_imm_s(stays, 1);
+                    let passes = fx.b.ins().band(kept, passes);
+                    fx.when(passes, |fx| pass(lo, fx, record, address, to));
                     vec![fx.b.ins().select(kept, address, copy)]
                 },
                 |_, _| vec![address],

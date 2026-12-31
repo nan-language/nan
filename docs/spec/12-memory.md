@@ -482,7 +482,7 @@ pub proj fn Shared.make_mut(mut self, clone: fn(value: T, alloc: Alloc) -> T) ->
 - `is_unique` returns whether the count is 1 when it reads it: whether no other `mem::Shared` shares the contents.
 - The count is not part of the contents: `share` and release change it, and `is_unique` reads it, atomically and through no access to the contents. The contents are read only through `contents` and written only through `make_mut`.
 - Each release of a `mem::Shared` synchronises with the `make_mut`, `is_unique` or release that later observes the count it left ([memory model](23-low-level.md#memory-model)).
-- `make_mut` yields a writable view of the contents. When the count is above 1 it first calls `clone` with a read of the contents and the stored allocator, moves the result into a new box drawn through that allocator, trapping on exhaustion (`trap.exhausted`), makes the receiver hold that box with a count of 1, and subtracts 1 from the old count, releasing the old contents and box when that brings it to 0. When the count is 1 it calls nothing.
+- `make_mut` yields a writable view of the contents. When the count is above 1 it first calls `clone` with a read of the contents and the stored allocator, moves the result into a new box drawn through that allocator, trapping on exhaustion (`trap.exhausted`), makes the receiver hold that box with a count of 1, and subtracts 1 from the old count, releasing the old contents and box when that brings it to 0. When the count is 1 it calls nothing, but contents holding memory or resources that lie in the reach of another [domain](11-errors-domains.md#domain-memory) first move into a new box of the calling task's domain, drawn and trapping the same way.
 
 ```nan
 pub closed struct Playlist {

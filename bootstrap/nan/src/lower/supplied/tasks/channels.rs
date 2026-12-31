@@ -15,8 +15,8 @@ use super::super::super::body::Held;
 use super::super::super::fx::{Fx, PTR};
 use super::super::super::runtime::regions::WAITING;
 use super::super::super::runtime::{Routine, holdings, settle, tasks};
-use super::super::super::transfer;
 use super::super::super::{Glue, Lowering};
+use super::super::super::{shares, transfer};
 use super::super::Supply;
 use super::super::mem::lists::fn_param;
 use super::super::mem::vector::Element;
@@ -56,7 +56,8 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             fx.store(senders, record, channel::SENDERS);
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             let sret = supply.sret.expect("a sender's address");
-            let holding = hold(lo, fx, record, holdings::kind::SENDER);
+            let kind = fx.ptr(holdings::kind::SENDER as u64);
+            let holding = hold(lo, fx, record, kind);
             fx.store(holding, sret, 0);
             supply.done(lo, fx);
         }
@@ -99,10 +100,9 @@ fn bounded(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
     fx.store(reach, record, channel::REACH);
     let channel_ty = supply.abi.result.clone();
     let sret = supply.sret.expect("a channel's address");
-    for (field, kind) in [
-        ("sender", holdings::kind::SENDER),
-        ("receiver", holdings::kind::RECEIVER),
-    ] {
+    let sender = fx.ptr(holdings::kind::SENDER as u64);
+    let receiver = receiver_kind(lo, fx, element);
+    for (field, kind) in [("sender", sender), ("receiver", receiver)] {
         let at = lo.layouts.field(lo.ck, &channel_ty, None, field).offset;
         let holding = hold(lo, fx, record, kind);
         fx.store(holding, sret, at);
@@ -111,8 +111,7 @@ fn bounded(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
 }
 
 /// A new holding of a channel's record as a sender or its receiver.
-fn hold(lo: &mut Lowering, fx: &mut Fx, record: Value, kind: i64) -> Value {
-    let kind = fx.ptr(kind as u64);
+fn hold(lo: &mut Lowering, fx: &mut Fx, record: Value, kind: Value) -> Value {
     lo.call_routine(fx, Routine::Hold, &[kind, record])[0]
 }
 
@@ -126,12 +125,13 @@ fn slot_at(fx: &mut Fx, record: Value, shape: Element, position: Value) -> Value
     shape.at(fx, buffer, index)
 }
 
-/// Passes the holdings of a value just received to the receiving task's domain.
-fn receive_into(lo: &mut Lowering, fx: &mut Fx, element: &Ty, address: Value) {
+/// Passes a value just received from a channel to the receiving task's domain.
+fn receive_into(lo: &mut Lowering, fx: &mut Fx, record: Value, element: &Ty, address: Value) {
     if lo.transfers(element) {
-        let none = fx.ptr(0);
         let domain = tasks::current_domain(lo, fx);
-        lo.transfer(fx, element, address, none, domain);
+        let reach = fx.load(PTR, record, channel::REACH);
+        let target = transfer::taking(fx, reach, domain);
+        lo.transfer(fx, element, address, target, domain);
     }
 }
 
@@ -299,8 +299,7 @@ fn send(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
 }
 
 /// `sender.offer(v)`: appends `v` when the buffer has room and the receiver is unreleased,
-/// giving `None`, and otherwise gives `v` back at once, its holdings returned to the running
-/// task's domain.
+/// giving `None`, and otherwise gives `v` back at once, returned to the running task's domain.
 fn offer(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
     let record = holdings::payload(fx, supply.param(0).address());
     let value = supply.param(1);
@@ -348,8 +347,7 @@ fn offer(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
         fx.when(refused, |fx| {
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             if moves {
-                let none = fx.ptr(0);
-                lo.transfer(fx, element, value.address(), none, domain);
+                receive_into(lo, fx, record, element, value.address());
             }
             let given = fx.int(types::I8, 1);
             lo.write_option_with(fx, &option, result, given, |lo, fx, payload| {
@@ -481,7 +479,7 @@ fn receive(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
             let element = element.clone();
             lo.write_option_with(fx, &option, result, buffered, |lo, fx, payload| {
                 take_oldest(lo, fx, record, &element, payload);
-                receive_into(lo, fx, &element, payload);
+                receive_into(lo, fx, record, &element, payload);
             });
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             let held = lo.held_at(fx, &option, result);
@@ -544,7 +542,7 @@ fn drain(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, element: &Ty) {
             |lo, fx| {
                 take_oldest(lo, fx, record, &element, value);
                 lo.call_routine(fx, Routine::Unlock, &[lock]);
-                receive_into(lo, fx, &element, value);
+                receive_into(lo, fx, record, &element, value);
                 let held = lo.held_at(fx, &element, value);
                 lo.call_value(fx, &visit_ty, visit, &[held]);
                 vec![fx.int(types::I8, 1)]
@@ -595,21 +593,50 @@ pub fn release(lo: &mut Lowering, fx: &mut Fx, path: &str, ty: &Ty, address: Val
     let record = fx.load(PTR, holding, holdings::holding::PAYLOAD);
     lo.call_routine(fx, Routine::Unhold, &[holding]);
     end(lo, fx, record, path == "task::Sender", |lo, fx| {
-        let zero = fx.ptr(0);
-        if lo.needs_release(&element) {
-            let shape = Element::of(lo, &element);
-            let len = fx.load(PTR, record, channel::LEN);
-            fx.each(zero, len, |fx, position| {
-                let slot = slot_at(fx, record, shape, position);
-                lo.release(fx, &element, slot);
-            });
-        }
-        fx.store(zero, record, channel::LEN);
+        release_buffered(lo, fx, record, &element);
     });
 }
 
-/// Counts a sender or the receiver of a channel as released, as settlement does, releasing
-/// none of the values it buffers; the last handle frees the channel.
+/// Releases the values a channel buffers.
+fn release_buffered(lo: &mut Lowering, fx: &mut Fx, record: Value, element: &Ty) {
+    let zero = fx.ptr(0);
+    if lo.needs_release(element) {
+        let shape = Element::of(lo, element);
+        let len = fx.load(PTR, record, channel::LEN);
+        fx.each(zero, len, |fx, position| {
+            let slot = slot_at(fx, record, shape, position);
+            lo.release(fx, element, slot);
+        });
+    }
+    fx.store(zero, record, channel::LEN);
+}
+
+/// The kind of the holding of a channel's receiver: a glue ending it as settlement does when
+/// releasing a value it buffers does anything.
+fn receiver_kind(lo: &mut Lowering, fx: &mut Fx, element: &Ty) -> Value {
+    if linear(lo, element) || !lo.needs_release(element) {
+        return fx.ptr(holdings::kind::RECEIVER as u64);
+    }
+    let element = element.clone();
+    let settled = Ty::clone(&lo.std_ty("task", "Receiver", vec![element.clone()]));
+    let glue = lo.glue_function(
+        Glue::Settled(settled),
+        super::record_signature(),
+        move |lo, fx| {
+            let record = fx.entry()[0];
+            end(lo, fx, record, false, |lo, fx| {
+                let outlives = shares::outlives(lo, fx, record, channel::REACH);
+                fx.when(outlives, |fx| release_buffered(lo, fx, record, &element));
+            });
+            fx.b.ins().return_(&[]);
+        },
+    );
+    let glue = lo.func_ref(fx, glue);
+    fx.b.ins().func_addr(PTR, glue)
+}
+
+/// Counts a sender, or a receiver whose buffered values release nothing, as released, as
+/// settlement does; the last handle frees the channel.
 pub fn settle_end(lo: &mut Lowering, fx: &mut Fx, record: Value, sender: bool) {
     end(lo, fx, record, sender, |_, _| {});
 }

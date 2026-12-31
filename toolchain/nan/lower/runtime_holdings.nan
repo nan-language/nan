@@ -1,4 +1,4 @@
-//! Holdings: what a domain owns that settlement releases once the domain is abandoned, each a record linked in its owner's list, which the lock of the cell and capability tables guards: a file or listener, whose descriptor closes; a connection, which is abandoned; a file, listener or connection a kind serves, which the kind releases or resets; a revoker, which revokes; a budget or an allocator's revoker, whose cell closes; a channel's sender or receiver, which counts as released; a minter of a capability kind, which revokes its entries and keeps its state; a device installed behind an IRQ-safe lock, which is uninstalled and whose record is freed, the device left as it is; a stepper, whose record is settled; a gate's pin of the code it calls or a load's pin of its placement, which counts as released; and on a machine target a DMA buffer's mapping in an I/O domain, an I/O domain, a PCI function or a PCI port, which std's `hw` unmaps, closes, cuts off or frees. A holding's record is its links, its owner, zero while no domain owns it, its kind and what it holds: a descriptor, a kind's record of a served resource, a capability or cell handle, a channel's record, a minter's state record, a device's record, a stepper's record, the address of a pin count, zero while it pins nothing, or the record `hw` keeps.
+//! Holdings: what a domain owns that settlement releases once the domain is abandoned, each a record linked in its owner's list, which the lock of the cell and capability tables guards: a file or listener, whose descriptor closes; a connection, which is abandoned; a file, listener or connection a kind serves, which the kind releases or resets; a revoker, which revokes; a budget or an allocator's revoker, whose cell closes; a channel's sender or receiver, which counts as released; a minter of a capability kind, which revokes its entries and keeps its state; a device installed behind an IRQ-safe lock, which is uninstalled and whose record is freed, the device left as it is; a stepper, whose record is settled; a gate's pin of the code it calls or a load's pin of its placement, which counts as released; on a machine target a DMA buffer's mapping in an I/O domain, an I/O domain, a PCI function or a PCI port, which std's `hw` unmaps, closes, cuts off or frees; a runtime record, which is freed; and what the glue of its type settles, a group of the handles of a shared value or a cown, or a channel's receiver. A holding's record is its links, its owner, zero while no domain owns it, its kind, or the address of a glue given what it holds, and what it holds: a descriptor, a kind's record of a served resource, a capability or cell handle, a channel's record, a minter's state record, a device's record, a stepper's record, the address of a pin count, zero while it pins nothing, the record `hw` keeps, a group of handles, or nothing for a runtime record, which follows the holding's. A domain that no settlement ends lists no holding.
 
 const HOLDING_NEXT: u64 = 0
 
@@ -38,6 +38,11 @@ const HOLDINGS_KIND_PIN: i64 = 11
 
 const HOLDINGS_KIND_SERVED: i64 = 12
 
+const HOLDINGS_KIND_RECORD: i64 = 13
+
+/// The bytes of a holding before the runtime record it holds, which keeps a record's alignment.
+const HOLDINGS_BEFORE_RECORD: u64 = 48
+
 fn holdings_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
     let params = mut fx.entry()
     let state_address = mut lo.state(mut fx)
@@ -46,25 +51,39 @@ fn holdings_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
         Routine.Hold => {
             expect params.len() > 1
             let size = mut fx.ptr(HOLDING_SIZE)
-            let record = mut lo.record_alloc(mut fx, size)
-            let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: record, y: 0)
-            mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
-                raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
-            })
-            mut fx.store(params[0], addr: record, offset: HOLDING_KIND)
+            let record = holdings_begin(mut lo, mut fx, lock, size, kind: params[0])
             mut fx.store(params[1], addr: record, offset: HOLDING_PAYLOAD)
-            let owner = current_domain(mut lo, mut fx)
-            discard mut lo.call_routine(mut fx, routine: Routine.Lock, args: fx.list1(lock).view())
-            holdings_link(mut fx, record, owner)
-            discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
             mut fx.b.ret(fx.list1(record).view())
         }
         Routine.Unhold => {
             expect params.len() > 0
-            discard mut lo.call_routine(mut fx, routine: Routine.Lock, args: fx.list1(lock).view())
-            holdings_unlink(mut fx, record: params[0])
-            discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
-            mut lo.record_free(mut fx, address: params[0])
+            let record = params[0]
+            let owner = mut fx.load(PTR, addr: record, offset: HOLDING_OWNER)
+            let listed = tasks_settles(mut fx, domain: owner)
+            mut fx.if_true(listed, then: fn[mut lo](mut fx1: Fx) {
+                discard mut lo.call_routine(mut fx1, routine: Routine.Lock, args: fx1.list1(lock).view())
+                holdings_unlink(mut fx1, record)
+                discard mut lo.call_routine(mut fx1, routine: Routine.Unlock, args: fx1.list1(lock).view())
+            })
+            mut lo.record_free(mut fx, address: record)
+            mut fx.b.ret(mem::List[clif::Value].empty(fx.alloc).view())
+        }
+        Routine.HeldAlloc => {
+            expect params.len() > 0
+            let size = mut fx.b.iadd_imm_s(params[0], y: i64.fit(HOLDINGS_BEFORE_RECORD))
+            let kind = mut fx.ptr(u64.fit(HOLDINGS_KIND_RECORD))
+            let record = holdings_begin(mut lo, mut fx, lock, size, kind)
+            let held = mut fx.offset(record, offset: HOLDINGS_BEFORE_RECORD)
+            mut fx.b.ret(fx.list1(held).view())
+        }
+        Routine.HeldFree => {
+            expect params.len() > 0
+            let record = params[0]
+            let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
+            mut fx.if_true(present, then: fn[mut lo](mut fx1: Fx) {
+                let holding = holdings_of_record(mut fx1, address: record)
+                discard mut lo.call_routine(mut fx1, routine: Routine.Unhold, args: fx1.list1(holding).view())
+            })
             mut fx.b.ret(mem::List[clif::Value].empty(fx.alloc).view())
         }
         Routine.Rehome => {
@@ -93,21 +112,46 @@ fn holdings_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
     }
 } holdings_define
 
+/// A new record of `size` bytes starting with a holding of a kind that the running task's domain
+/// owns, trapping when none can be drawn.
+fn holdings_begin(mut lo: Lowering, mut fx: Fx, lock: clif::Value, size: clif::Value, kind: clif::Value) -> clif::Value {
+    let record = mut lo.record_alloc(mut fx, size)
+    let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: record, y: 0)
+    mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
+        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
+    })
+    mut fx.store(kind, addr: record, offset: HOLDING_KIND)
+    let owner = current_domain(mut lo, mut fx)
+    mut fx.store(owner, addr: record, offset: HOLDING_OWNER)
+    let listed = tasks_settles(mut fx, domain: owner)
+    mut fx.if_true(listed, then: fn[mut lo](mut fx1: Fx) {
+        discard mut lo.call_routine(mut fx1, routine: Routine.Lock, args: fx1.list1(lock).view())
+        holdings_link(mut fx1, record, owner)
+        discard mut lo.call_routine(mut fx1, routine: Routine.Unlock, args: fx1.list1(lock).view())
+    })
+    return record
+} holdings_begin
+
+/// The holding of a runtime record a domain holds.
+fn holdings_of_record(mut fx: Fx, address: clif::Value) -> clif::Value {
+    return mut fx.b.iadd_imm_s(address, y: -i64.fit(HOLDINGS_BEFORE_RECORD))
+} holdings_of_record
+
 /// What a holding holds, from the address of the word naming its record.
 fn holdings_payload(mut fx: Fx, address: clif::Value) -> clif::Value {
     let record = mut fx.load(PTR, addr: address, offset: 0)
     return mut fx.load(PTR, addr: record, offset: HOLDING_PAYLOAD)
 } holdings_payload
 
-/// Links a holding first in its owner's list, or leaves it unowned for a zero owner. The
-/// caller holds the lock.
+/// Links a holding first in its owner's list, or in none for an owner no settlement ends or a
+/// zero one. The caller holds the lock.
 fn holdings_link(mut fx: Fx, record: clif::Value, owner: clif::Value) {
     mut fx.store(owner, addr: record, offset: HOLDING_OWNER)
     let zero = mut fx.ptr(0)
     mut fx.store(zero, addr: record, offset: HOLDING_PREVIOUS)
     mut fx.store(zero, addr: record, offset: HOLDING_NEXT)
-    let owned = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: owner, y: 0)
-    mut fx.if_true(owned, then: fn(mut fx1: Fx) {
+    let listed = tasks_settles(mut fx, domain: owner)
+    mut fx.if_true(listed, then: fn(mut fx1: Fx) {
         let head = mut fx1.load(PTR, addr: owner, offset: DOMAIN_HOLDINGS)
         mut fx1.store(head, addr: record, offset: HOLDING_NEXT)
         let has_head = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: head, y: 0)
@@ -121,8 +165,8 @@ fn holdings_link(mut fx: Fx, record: clif::Value, owner: clif::Value) {
 /// Takes a holding out of its owner's list. The caller holds the lock.
 fn holdings_unlink(mut fx: Fx, record: clif::Value) {
     let owner = mut fx.load(PTR, addr: record, offset: HOLDING_OWNER)
-    let owned = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: owner, y: 0)
-    mut fx.if_true(owned, then: fn(mut fx1: Fx) {
+    let listed = tasks_settles(mut fx, domain: owner)
+    mut fx.if_true(listed, then: fn(mut fx1: Fx) {
         let next = mut fx1.load(PTR, addr: record, offset: HOLDING_NEXT)
         let previous = mut fx1.load(PTR, addr: record, offset: HOLDING_PREVIOUS)
         let has_previous = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: previous, y: 0)
@@ -168,9 +212,20 @@ fn holdings_each(mut fx: Fx, head: clif::Value, visit: fn(mut fx: Fx, record: cl
     })
 } holdings_each
 
-/// Releases every holding of an abandoned domain as settlement does, with no wait.
+/// Releases every holding of an abandoned domain as settlement does, with no wait: first those
+/// with a glue, whose code a pin among the others may keep loaded.
 fn release_all(mut lo: Lowering, mut fx: Fx, domain: clif::Value) {
     let head = take_all(mut lo, mut fx, domain)
+    holdings_each(mut fx, head, visit: fn(mut fx1: Fx, record: clif::Value) {
+        let kind = mut fx1.load(PTR, addr: record, offset: HOLDING_KIND)
+        let glue = mut fx1.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: kind, y: HOLDINGS_KIND_RECORD)
+        mut fx1.if_true(glue, then: fn(mut fx2: Fx) {
+            let payload = mut fx2.load(PTR, addr: record, offset: HOLDING_PAYLOAD)
+            let signature = mut fx2.b.import_signature(record_signature(fx2.alloc))
+            let call = mut fx2.b.call_indirect(signature, callee: kind, args: fx2.list1(payload).view())
+            mut fx2.classify(call, kind: StackKind.Glues(StackFamily.Release))
+        })
+    })
     holdings_each(mut fx, head, visit: fn[mut lo](mut fx1: Fx, record: clif::Value) {
         let kind = mut fx1.load(PTR, addr: record, offset: HOLDING_KIND)
         let payload = mut fx1.load(PTR, addr: record, offset: HOLDING_PAYLOAD)

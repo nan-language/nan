@@ -633,7 +633,7 @@ impl Body<'_, '_, '_, '_> {
             let size = self.fx.ptr(size.max(8));
             let call = self
                 .lo
-                .call_routine(self.fx, super::runtime::Routine::TaskEnv, &[size]);
+                .call_routine(self.fx, super::runtime::Routine::HeldAlloc, &[size]);
             call[0]
         } else {
             self.fx.slot(size, 8)

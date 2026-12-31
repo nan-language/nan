@@ -206,9 +206,7 @@ fn machine_bytes(mut lo: Lowering, mut fx: Fx, routine: Routine, params: Slice[c
 
 /// The memory routines, `Alloc`, `AllocIn`, `Free`, `Lift` and `FreeChunks` under the lock of allocations
 /// alone, as on a machine target.
-fn memory_define(mut lo: Lowering, mut fx: Fx, routine: Routine)
-    waive length "one arm per memory routine, as the Rust defines them"
-{
+fn memory_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
     let params = mut fx.entry()
     expect params.len() > 0
     match routine {
@@ -270,18 +268,6 @@ fn memory_define(mut lo: Lowering, mut fx: Fx, routine: Routine)
             }
             let bytes = mut fx.load(PTR, addr: record, offset: field)
             mut fx.b.ret(fx.list1(bytes).view())
-        }
-        Routine.TaskEnv => {
-            let address = mut lo.record_alloc(mut fx, size: params[0])
-            let failed = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: address, y: 0)
-            mut fx.if_true(failed, then: fn[mut lo](mut fx1: Fx) {
-                raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
-            })
-            mut fx.b.ret(fx.list1(address).view())
-        }
-        Routine.TaskEnvFree => {
-            mut lo.record_free(mut fx, address: params[0])
-            mut fx.b.ret(mem::List[clif::Value].empty(fx.alloc).view())
         }
         Routine.Lift => {
             let state_address = mut lo.state(mut fx)
@@ -1484,9 +1470,10 @@ fn memory_cell_of(mut lo: Lowering, mut fx: Fx, address: clif::Value) -> clif::V
 } memory_cell_of
 
 /// `Lift(address, target) -> address`: moves an allocation to the domain a target names when a
-/// domain nested in it owns the run of chunks it lies in: with `TRANSFER_COPY` set in the
-/// target, a copy replaces a carved allocation that shares its chunk; otherwise, or when no copy
-/// is carved, the allocation passes to the domain.
+/// domain nested in it owns the run of chunks it lies in, or with `TRANSFER_COPY` set in the
+/// target, a domain it is nested in. `TRANSFER_COPY` has a copy replace a carved allocation that
+/// shares its chunk; otherwise, or when no copy is carved, the allocation passes to a domain
+/// enclosing its owner alone or with the run, and to a nested one only with the run.
 fn memory_lift(mut lo: Lowering, mut fx: Fx, address: clif::Value, target: clif::Value) -> clif::Value {
     let to = mut fx.b.band_imm_s(target, y: ~TRANSFER_COPY)
     let record = chunk_of(mut lo, mut fx, address)
@@ -1494,10 +1481,13 @@ fn memory_lift(mut lo: Lowering, mut fx: Fx, address: clif::Value, target: clif:
     let lifted = mut fx.choose_in(mut lo, condition: present, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         let owner = mut fx1.load(PTR, addr: record, offset: CHUNK_DOMAIN)
         let inside = nested_in(mut fx1, inner: owner, outer: to)
-        return mut fx1.choose_in(mut lo1, condition: inside, results: fx1.types1(PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
+        let enters = lift_enters(mut fx1, owner, target, to)
+        let moves = mut fx1.b.bor(inside, y: enters)
+        return mut fx1.choose_in(mut lo1, condition: moves, results: fx1.types1(PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
             let copy = copy_out(mut lo2, fx: mut fx2, record, address, target, to)
             let kept = mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: copy, y: 0)
-            mut fx2.if_true(kept, then: fn[mut lo2](mut fx3: Fx) {
+            let passes = lift_passes(mut fx2, record, enters, kept)
+            mut fx2.if_true(passes, then: fn[mut lo2](mut fx3: Fx) {
                 pass_allocation(mut lo2, fx: mut fx3, record, address, to)
             })
             let moved = mut fx2.b.select(kept, x: address, y: copy)
@@ -1510,6 +1500,23 @@ fn memory_lift(mut lo: Lowering, mut fx: Fx, address: clif::Value, target: clif:
     })
     return lifted[0]
 } memory_lift
+
+/// Whether a target copies what it moves into a domain nested in the one owning it.
+fn lift_enters(mut fx: Fx, owner: clif::Value, target: clif::Value, to: clif::Value) -> clif::Value {
+    let nested = nested_in(mut fx, inner: to, outer: owner)
+    let copying = mut fx.b.icmp(clif::IntCC.NotEqual, x: target, y: to)
+    return mut fx.b.band(nested, y: copying)
+} lift_enters
+
+/// Whether an allocation `kept` where it lies passes to the domain it moves to, one that
+/// `enters` a nested domain staying in a run it shares.
+fn lift_passes(mut fx: Fx, record: clif::Value, enters: clif::Value, kept: clif::Value) -> clif::Value {
+    let live = mut fx.load(PTR, addr: record, offset: CHUNK_LIVE)
+    let shared = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: live, y: 1)
+    let stays = mut fx.b.band(enters, y: shared)
+    let leaves = mut fx.b.bxor_imm_s(stays, y: 1)
+    return mut fx.b.band(kept, y: leaves)
+} lift_passes
 
 /// The copy of a carved allocation of a run that `TRANSFER_COPY` in the target asks for and that
 /// other allocations share, carved in the domain for the cell the run would be charged to, else

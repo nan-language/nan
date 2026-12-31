@@ -147,7 +147,7 @@ fn of(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let process = fx.load(PTR, state_address, state::PROCESS);
     let held = fx.slot(8, 8);
     fx.store(record, held, 0);
-    transfer_shared(lo, fx, &state_ty, held, process);
+    transfer_shared(lo, fx, &state_ty, held, process, process);
     let kind = fx.ptr(holdings::kind::MINTER as u64);
     let holding = lo.call_routine(fx, Routine::Hold, &[kind, record])[0];
     let sret = supply.sret.expect("a minter's address");

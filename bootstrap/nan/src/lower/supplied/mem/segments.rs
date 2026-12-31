@@ -1,6 +1,6 @@
 //! Storage whose elements never move, for the stores that give parts through a read receiver:
 //! segment k holds 4 × 2^k elements and is drawn through the allocator when first needed. Its
-//! header, in runtime memory, is its length, its allocator handle, each segment's address, the
+//! header, a runtime record that the domain owning the store holds, is its length, its allocator handle, each segment's address, the
 //! lock its insertions hold, for a once map its seed and its hash index's table record, and its
 //! reach, the domain holding the store, to which an insertion by a task of a domain nested in it
 //! passes what it stores; reads by position take no lock, an element being written before the
@@ -10,7 +10,7 @@ use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 
 use super::super::super::Lowering;
 use super::super::super::fx::{Fx, PTR};
-use super::super::super::runtime::{Routine, tasks};
+use super::super::super::runtime::{Routine, holdings, tasks};
 use super::super::super::transfer;
 use super::vector::Element;
 use crate::check::ty::Ty;
@@ -28,11 +28,7 @@ const SIZE: u64 = REACH + 8;
 /// A new empty header drawing through an allocator handle, its reach the running task's domain.
 pub fn header(lo: &mut Lowering, fx: &mut Fx, alloc: Value) -> Value {
     let size = fx.ptr(SIZE);
-    let header = lo.record_alloc(fx, size);
-    let failed = fx.b.ins().icmp_imm_s(IntCC::Equal, header, 0);
-    fx.when(failed, |fx| {
-        super::super::super::runtime::report::raise_kind(lo, fx, "trap.exhausted");
-    });
+    let header = lo.call_routine(fx, Routine::HeldAlloc, &[size])[0];
     fx.store(alloc, header, ALLOC);
     let reach = tasks::current_domain(lo, fx);
     fx.store(reach, header, REACH);
@@ -141,11 +137,11 @@ pub fn release(lo: &mut Lowering, fx: &mut Fx, header: Value, element: &Ty) {
             lo.call_routine(fx, Routine::Free, &[base]);
         });
     });
-    lo.record_free(fx, header);
+    lo.call_routine(fx, Routine::HeldFree, &[header]);
 }
 
-/// Moves every element and the segments into another domain's reach, which becomes the
-/// storage's.
+/// Moves the header, every element and the segments into another domain's reach, which becomes
+/// the storage's.
 pub fn transfer(
     lo: &mut Lowering,
     fx: &mut Fx,
@@ -154,9 +150,23 @@ pub fn transfer(
     lift: Value,
     owner: Value,
 ) {
-    let lift = transfer::whole(fx, lift);
-    let lifting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, lift, 0);
-    fx.when(lifting, |fx| fx.store(lift, header, REACH));
+    let holding = holdings::of_record(fx, header);
+    transfer::rehome_holding(lo, fx, holding, owner);
+    let reach = transfer::whole(fx, lift);
+    let lifting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, reach, 0);
+    fx.when(lifting, |fx| fx.store(reach, header, REACH));
+    let zero = fx.ptr(0);
+    let count = fx.ptr(COUNT);
+    fx.each(zero, count, |fx, segment| {
+        let slot = fx.b.ins().ishl_imm_s(segment, 3);
+        let slot = fx.b.ins().iadd(header, slot);
+        let base = fx.load(PTR, slot, SEGMENTS);
+        let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, base, 0);
+        fx.when(drawn, |fx| {
+            let base = fx.offset(slot, SEGMENTS);
+            transfer::relocate(lo, fx, base, lift);
+        });
+    });
     let shape = Element::of(lo, element);
     if lo.transfers(element) {
         let len = fx.load(PTR, header, LEN);
@@ -166,17 +176,6 @@ pub fn transfer(
             lo.transfer(fx, element, address, lift, owner);
         });
     }
-    let zero = fx.ptr(0);
-    let count = fx.ptr(COUNT);
-    fx.each(zero, count, |fx, segment| {
-        let slot = fx.b.ins().ishl_imm_s(segment, 3);
-        let slot = fx.b.ins().iadd(header, slot);
-        let base = fx.load(PTR, slot, SEGMENTS);
-        let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, base, 0);
-        fx.when(drawn, |fx| {
-            transfer::lift(lo, fx, base, lift);
-        });
-    });
 }
 
 /// The allocator handle the storage draws through.

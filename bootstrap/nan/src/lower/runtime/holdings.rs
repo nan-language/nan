@@ -6,23 +6,27 @@
 //! capability kind, which revokes its entries and keeps its state; a device installed behind an
 //! IRQ-safe lock, which is uninstalled and whose record is freed, the device left as it is; a
 //! stepper, whose record is settled; a gate's pin of the code it calls or a load's pin of its
-//! placement, which counts as released; and on a machine target a DMA buffer's mapping in an
+//! placement, which counts as released; on a machine target a DMA buffer's mapping in an
 //! I/O domain, an I/O domain, a PCI function or a PCI port, which std's `hw` unmaps, closes,
-//! cuts off or frees.
+//! cuts off or frees; a runtime record, which is freed; and what the glue of its type settles,
+//! a group of the handles of a shared value or a cown, or a channel's receiver.
 //!
-//! A holding's record is its links, its owner, zero while no domain owns it, its kind and what
-//! it holds: a descriptor, a kind's record of a served resource, a capability or cell handle, a
-//! channel's record, a minter's state record, a device's record, a stepper's record, the address
-//! of a pin count, zero while it pins nothing, or the record `hw` keeps. The lock of the cell
-//! and capability tables guards the lists.
+//! A holding's record is its links, its owner, zero while no domain owns it, its kind, or the
+//! address of a glue given what it holds, and what it holds: a descriptor, a kind's record of a
+//! served resource, a capability or cell handle, a channel's record, a minter's state record, a
+//! device's record, a stepper's record, the address of a pin count, zero while it pins nothing,
+//! the record `hw` keeps, a group of handles, or nothing for a runtime record, which follows the
+//! holding's. A domain that no settlement ends lists no holding. The lock of the cell and
+//! capability tables guards the lists.
 
 use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 
 use super::super::Lowering;
 use super::super::body::Held;
 use super::super::fx::{Fx, PTR};
+use super::super::stack::{Family, Kind};
 use super::super::supplied::hw::iommu;
-use super::super::supplied::tasks::{channels, components};
+use super::super::supplied::tasks::{channels, components, record_signature};
 use super::super::supplied::{served, sims};
 use super::super::transfer;
 use super::{Routine, state, tasks};
@@ -50,7 +54,11 @@ pub mod kind {
     pub const DETACH: i64 = 10;
     pub const PIN: i64 = 11;
     pub const SERVED: i64 = 12;
+    pub const RECORD: i64 = 13;
 }
+
+/// The bytes of a holding before the runtime record it holds, which keeps a record's alignment.
+const BEFORE_RECORD: u64 = holding::SIZE.next_multiple_of(16);
 
 pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
     let params = fx.entry();
@@ -59,24 +67,35 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
     match routine {
         Routine::Hold => {
             let size = fx.ptr(holding::SIZE);
-            let record = lo.record_alloc(fx, size);
-            let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
-            fx.when(missing, |fx| {
-                super::report::raise_kind(lo, fx, "trap.exhausted")
-            });
-            fx.store(params[0], record, holding::KIND);
+            let record = begin(lo, fx, lock, size, params[0]);
             fx.store(params[1], record, holding::PAYLOAD);
-            let owner = tasks::current_domain(lo, fx);
-            lo.call_routine(fx, Routine::Lock, &[lock]);
-            link(fx, record, owner);
-            lo.call_routine(fx, Routine::Unlock, &[lock]);
             fx.b.ins().return_(&[record]);
         }
         Routine::Unhold => {
-            lo.call_routine(fx, Routine::Lock, &[lock]);
-            unlink(fx, params[0]);
-            lo.call_routine(fx, Routine::Unlock, &[lock]);
+            let owner = fx.load(PTR, params[0], holding::OWNER);
+            let listed = tasks::settles(fx, owner);
+            fx.when(listed, |fx| {
+                lo.call_routine(fx, Routine::Lock, &[lock]);
+                unlink(fx, params[0]);
+                lo.call_routine(fx, Routine::Unlock, &[lock]);
+            });
             lo.record_free(fx, params[0]);
+            fx.b.ins().return_(&[]);
+        }
+        Routine::HeldAlloc => {
+            let size = fx.b.ins().iadd_imm_s(params[0], BEFORE_RECORD as i64);
+            let kind = fx.ptr(kind::RECORD as u64);
+            let record = begin(lo, fx, lock, size, kind);
+            let held = fx.offset(record, BEFORE_RECORD);
+            fx.b.ins().return_(&[held]);
+        }
+        Routine::HeldFree => {
+            let record = params[0];
+            let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+            fx.when(present, |fx| {
+                let holding = of_record(fx, record);
+                lo.call_routine(fx, Routine::Unhold, &[holding]);
+            });
             fx.b.ins().return_(&[]);
         }
         Routine::Rehome => {
@@ -101,21 +120,46 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
     }
 }
 
+/// A new record of `size` bytes starting with a holding of a kind that the running task's domain
+/// owns, trapping when none can be drawn.
+fn begin(lo: &mut Lowering, fx: &mut Fx, lock: Value, size: Value, kind: Value) -> Value {
+    let record = lo.record_alloc(fx, size);
+    let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
+    fx.when(missing, |fx| {
+        super::report::raise_kind(lo, fx, "trap.exhausted")
+    });
+    fx.store(kind, record, holding::KIND);
+    let owner = tasks::current_domain(lo, fx);
+    fx.store(owner, record, holding::OWNER);
+    let listed = tasks::settles(fx, owner);
+    fx.when(listed, |fx| {
+        lo.call_routine(fx, Routine::Lock, &[lock]);
+        link(fx, record, owner);
+        lo.call_routine(fx, Routine::Unlock, &[lock]);
+    });
+    record
+}
+
+/// The holding of a runtime record a domain holds.
+pub fn of_record(fx: &mut Fx, address: Value) -> Value {
+    fx.b.ins().iadd_imm_s(address, -(BEFORE_RECORD as i64))
+}
+
 /// What a holding holds, from the address of the word naming its record.
 pub fn payload(fx: &mut Fx, address: Value) -> Value {
     let record = fx.load(PTR, address, 0);
     fx.load(PTR, record, holding::PAYLOAD)
 }
 
-/// Links a holding first in its owner's list, or leaves it unowned for a zero owner. The
-/// caller holds the lock.
+/// Links a holding first in its owner's list, or in none for an owner no settlement ends or a
+/// zero one. The caller holds the lock.
 fn link(fx: &mut Fx, record: Value, owner: Value) {
     fx.store(owner, record, holding::OWNER);
     let zero = fx.ptr(0);
     fx.store(zero, record, holding::PREVIOUS);
     fx.store(zero, record, holding::NEXT);
-    let owned = fx.b.ins().icmp_imm_s(IntCC::NotEqual, owner, 0);
-    fx.when(owned, |fx| {
+    let listed = tasks::settles(fx, owner);
+    fx.when(listed, |fx| {
         let head = fx.load(PTR, owner, tasks::domain::HOLDINGS);
         fx.store(head, record, holding::NEXT);
         let has_head = fx.b.ins().icmp_imm_s(IntCC::NotEqual, head, 0);
@@ -127,8 +171,8 @@ fn link(fx: &mut Fx, record: Value, owner: Value) {
 /// Takes a holding out of its owner's list. The caller holds the lock.
 fn unlink(fx: &mut Fx, record: Value) {
     let owner = fx.load(PTR, record, holding::OWNER);
-    let owned = fx.b.ins().icmp_imm_s(IntCC::NotEqual, owner, 0);
-    fx.when(owned, |fx| {
+    let listed = tasks::settles(fx, owner);
+    fx.when(listed, |fx| {
         let next = fx.load(PTR, record, holding::NEXT);
         let previous = fx.load(PTR, record, holding::PREVIOUS);
         let has_previous = fx.b.ins().icmp_imm_s(IntCC::NotEqual, previous, 0);
@@ -176,9 +220,22 @@ fn each(fx: &mut Fx, first: Value, visit: &mut dyn FnMut(&mut Fx, Value)) {
     });
 }
 
-/// Releases every holding of an abandoned domain without waiting, as settlement does.
+/// Releases every holding of an abandoned domain without waiting, as settlement does: first
+/// those with a glue, whose code a pin among the others may keep loaded.
 pub fn release_all(lo: &mut Lowering, fx: &mut Fx, domain: Value) {
     let first = take_all(lo, fx, domain);
+    each(fx, first, &mut |fx, record| {
+        let kind = fx.load(PTR, record, holding::KIND);
+        let glue =
+            fx.b.ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThan, kind, kind::RECORD);
+        fx.when(glue, |fx| {
+            let payload = fx.load(PTR, record, holding::PAYLOAD);
+            let signature = fx.b.import_signature(record_signature());
+            let call = fx.b.ins().call_indirect(signature, kind, &[payload]);
+            fx.classify(call, Kind::Glues(Family::Release));
+        });
+    });
     each(fx, first, &mut |fx, record| {
         let kind = fx.load(PTR, record, holding::KIND);
         let payload = fx.load(PTR, record, holding::PAYLOAD);

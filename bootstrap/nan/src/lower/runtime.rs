@@ -69,10 +69,11 @@ pub enum Routine {
     Peak,
     /// `(cell) -> bytes`: a cell's limit.
     Limit,
-    /// `(size) -> address`: the environment of a task closure, in runtime memory.
-    TaskEnv,
-    /// `(address)`: frees a task closure's environment.
-    TaskEnvFree,
+    /// `(size) -> address`: a zeroed runtime record of `size` bytes that the running task's
+    /// domain holds, freed when that domain is settled.
+    HeldAlloc,
+    /// `(address)`: frees a runtime record a domain holds.
+    HeldFree,
     /// `(thunk, record, need)`: calls a grown call's thunk with its record, on a new segment of
     /// the running task's stack when the running one lacks `need` bytes above its limit.
     Grow,
@@ -87,7 +88,8 @@ pub enum Routine {
     /// bytes above its limit; `OutOfMemory`'s code when the segment cannot be drawn.
     Nested,
     /// `(address, target) -> address`: moves an allocation to the domain a target names when a
-    /// domain nested in it owns the chunks it lies in, giving its address once moved.
+    /// domain nested in it owns the chunks it lies in, or one it is nested in when the moving
+    /// value alone points to it, giving its address once moved.
     Lift,
     /// `(domain)`: takes every run of chunks out of a domain that ends, which returns those that
     /// no allocation passed alone in and passes the others to their heirs; its pools end with
@@ -99,6 +101,15 @@ pub enum Routine {
     Unhold,
     /// `(holding, domain)`: passes a holding to a domain, or to none for zero.
     Rehome,
+    /// `(group) -> record`: ends a group without handles, giving its record when it was the last
+    /// group having some, zero otherwise.
+    ShareEnd,
+    /// `(handle, owner, settling) -> handle`: moves a handle of a shared record to an owner of
+    /// holdings, giving the handle once moved.
+    ShareOwn,
+    /// `(record, settling)`: gives the handles of a record's own group a holding of the domain
+    /// the record's reach is, before the reach widens.
+    ShareKeep,
     /// `(world)`: fills a root grant's capabilities and allocator.
     MintRoot,
     /// `(handle, word, floor, text, len) -> handle`: a new entry deriving from a capability's
@@ -248,13 +259,16 @@ impl Routine {
             Routine::Charged => "_NScap_table_charged",
             Routine::Peak => "_NScap_table_peak",
             Routine::Limit => "_NScap_table_limit",
-            Routine::TaskEnv => "_NScap_table_task_env",
-            Routine::TaskEnvFree => "_NScap_table_task_env_free",
+            Routine::HeldAlloc => "_NScap_table_held_alloc",
+            Routine::HeldFree => "_NScap_table_held_free",
             Routine::Lift => "_NScap_table_lift",
             Routine::FreeChunks => "_NScap_table_free_chunks",
             Routine::Hold => "_NScap_table_hold",
             Routine::Unhold => "_NScap_table_unhold",
             Routine::Rehome => "_NScap_table_rehome",
+            Routine::ShareEnd => "_NScap_table_share_end",
+            Routine::ShareOwn => "_NScap_table_share_own",
+            Routine::ShareKeep => "_NScap_table_share_keep",
             Routine::MintRoot => "_NScap_table_mint_root",
             Routine::Derive => "_NScap_table_derive",
             Routine::Revoke => "_NScap_table_revoke",
@@ -335,14 +349,18 @@ impl Routine {
             Routine::Split | Routine::Hold => (&[P, P], &[P]),
             Routine::Derive | Routine::Nested => (&[P, P, P, P, P], &[P]),
             Routine::Lift => (&[P, P], &[P]),
-            Routine::Rehome | Routine::KindRevoke | Routine::TrapReport | Routine::TimerArm => {
-                (&[P, P], &[])
-            }
+            Routine::ShareOwn => (&[P, P, P], &[P]),
+            Routine::Rehome
+            | Routine::ShareKeep
+            | Routine::KindRevoke
+            | Routine::TrapReport
+            | Routine::TimerArm => (&[P, P], &[]),
             Routine::KindPin => (&[P, P], &[P]),
             Routine::Charged
             | Routine::Peak
             | Routine::Limit
-            | Routine::TaskEnv
+            | Routine::HeldAlloc
+            | Routine::ShareEnd
             | Routine::OutboxClaim
             | Routine::RegionOpen
             | Routine::RecordAlloc
@@ -352,7 +370,7 @@ impl Routine {
             Routine::Free
             | Routine::RecordFree
             | Routine::Close
-            | Routine::TaskEnvFree
+            | Routine::HeldFree
             | Routine::FreeChunks
             | Routine::Unhold
             | Routine::MintRoot
@@ -773,11 +791,16 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
         | Routine::Charged
         | Routine::Peak
         | Routine::Limit
-        | Routine::TaskEnv
-        | Routine::TaskEnvFree
         | Routine::Lift
         | Routine::FreeChunks => memory::define(lo, fx, routine),
-        Routine::Hold | Routine::Unhold | Routine::Rehome => holdings::define(lo, fx, routine),
+        Routine::Hold
+        | Routine::Unhold
+        | Routine::Rehome
+        | Routine::HeldAlloc
+        | Routine::HeldFree => holdings::define(lo, fx, routine),
+        Routine::ShareEnd | Routine::ShareOwn | Routine::ShareKeep => {
+            super::shares::define(lo, fx, routine)
+        }
         Routine::MintRoot
         | Routine::Derive
         | Routine::Revoke

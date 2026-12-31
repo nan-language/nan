@@ -32,10 +32,11 @@ enum Routine derives Copy, Eq, Hash {
     Peak
     /// `(cell) -> bytes`: a cell's limit.
     Limit
-    /// `(size) -> address`: the environment of a task closure, in runtime memory.
-    TaskEnv
-    /// `(address)`: frees a task closure's environment.
-    TaskEnvFree
+    /// `(size) -> address`: a zeroed runtime record of `size` bytes that the running task's
+    /// domain holds, freed when that domain is settled.
+    HeldAlloc
+    /// `(address)`: frees a runtime record a domain holds.
+    HeldFree
     /// `(thunk, record, need)`: calls a grown call's thunk with its record, on a new segment of
     /// the running task's stack when the running one lacks `need` bytes above its limit.
     Grow
@@ -50,7 +51,8 @@ enum Routine derives Copy, Eq, Hash {
     /// bytes above its limit; `OutOfMemory`'s code when the segment cannot be drawn.
     Nested
     /// `(address, target) -> address`: moves an allocation to the domain a target names when a
-    /// domain nested in it owns the chunks it lies in, giving its address once moved.
+    /// domain nested in it owns the chunks it lies in, or one it is nested in when the moving
+    /// value alone points to it, giving its address once moved.
     Lift
     /// `(domain)`: takes every run of chunks out of a domain that ends, which returns those that
     /// no allocation passed alone in and passes the others to their heirs; its pools end with
@@ -78,6 +80,15 @@ enum Routine derives Copy, Eq, Hash {
     Unhold
     /// `(holding, domain)`: passes a holding to a domain, or to none for zero.
     Rehome
+    /// `(group) -> record`: ends a group without handles, giving its record when it was the last
+    /// group having some, zero otherwise.
+    ShareEnd
+    /// `(handle, owner, settling) -> handle`: moves a handle of a shared record to an owner of
+    /// holdings, giving the handle once moved.
+    ShareOwn
+    /// `(record, settling)`: gives the handles of a record's own group a holding of the domain
+    /// the record's reach is, before the reach widens.
+    ShareKeep
     /// `(world)`: fills a root grant's capabilities and allocator.
     MintRoot
     /// `(handle, word, floor, text, len) -> handle`: a new entry deriving from a capability's
@@ -234,8 +245,8 @@ proj fn Routine.name(self) -> Str
         Routine.Charged => "_NScap_table_charged"
         Routine.Peak => "_NScap_table_peak"
         Routine.Limit => "_NScap_table_limit"
-        Routine.TaskEnv => "_NScap_table_task_env"
-        Routine.TaskEnvFree => "_NScap_table_task_env_free"
+        Routine.HeldAlloc => "_NScap_table_held_alloc"
+        Routine.HeldFree => "_NScap_table_held_free"
         Routine.Lift => "_NScap_table_lift"
         Routine.FreeChunks => "_NScap_table_free_chunks"
         Routine.PoolAdd => "_NScap_table_pool_add"
@@ -247,6 +258,9 @@ proj fn Routine.name(self) -> Str
         Routine.Hold => "_NScap_table_hold"
         Routine.Unhold => "_NScap_table_unhold"
         Routine.Rehome => "_NScap_table_rehome"
+        Routine.ShareEnd => "_NScap_table_share_end"
+        Routine.ShareOwn => "_NScap_table_share_own"
+        Routine.ShareKeep => "_NScap_table_share_keep"
         Routine.MintRoot => "_NScap_table_mint_root"
         Routine.Derive => "_NScap_table_derive"
         Routine.Revoke => "_NScap_table_revoke"
@@ -325,11 +339,12 @@ fn Routine.types(self, alloc: mem::Alloc) -> RoutineTypes {
         Routine.PoolDraw or Routine.AllocLarge => RoutineTypes(params: type_list(None, count: 3, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
         Routine.FreeUnpooled => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.ChunkReturn or Routine.LockWait => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
-        Routine.Rehome or Routine.KindRevoke or Routine.TrapReport or Routine.TimerArm => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
+        Routine.ShareOwn => RoutineTypes(params: type_list(None, count: 3, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
+        Routine.Rehome or Routine.ShareKeep or Routine.KindRevoke or Routine.TrapReport or Routine.TimerArm => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.KindPin => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
-        Routine.Charged or Routine.Peak or Routine.Limit or Routine.TaskEnv or Routine.OutboxClaim or Routine.RegionOpen or Routine.RecordAlloc or Routine.Extended or Routine.ExtendedOwn => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
+        Routine.Charged or Routine.Peak or Routine.Limit or Routine.HeldAlloc or Routine.ShareEnd or Routine.OutboxClaim or Routine.RegionOpen or Routine.RecordAlloc or Routine.Extended or Routine.ExtendedOwn => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
         Routine.RecordResize => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
-        Routine.Free or Routine.RecordFree or Routine.Close or Routine.TaskEnvFree or Routine.FreeChunks or Routine.Unhold or Routine.MintRoot or Routine.Revoke or Routine.KindClose or Routine.OutboxRetire or Routine.Wake or Routine.Ready or Routine.Enqueue or Routine.Turn or Routine.TaskStart or Routine.GrownStart or Routine.Cancel or Routine.CownRelease or Routine.Exit or Routine.ThreadMain or Routine.Terminations or Routine.Lock or Routine.Unlock or Routine.Settle or Routine.Reacquired or Routine.Stop => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
+        Routine.Free or Routine.RecordFree or Routine.Close or Routine.HeldFree or Routine.FreeChunks or Routine.Unhold or Routine.MintRoot or Routine.Revoke or Routine.KindClose or Routine.OutboxRetire or Routine.Wake or Routine.Ready or Routine.Enqueue or Routine.Turn or Routine.TaskStart or Routine.GrownStart or Routine.Cancel or Routine.CownRelease or Routine.Exit or Routine.ThreadMain or Routine.Terminations or Routine.Lock or Routine.Unlock or Routine.Settle or Routine.Reacquired or Routine.Stop => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.Preempt or Routine.Overflow or Routine.CpuLimit => RoutineTypes(params: type_list(Some(int32), count: 2, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.OverflowRaise => RoutineTypes(params: type_list(None, count: 0, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.TrapRaise or Routine.ReportText => RoutineTypes(params: type_list(None, count: 4, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
@@ -819,8 +834,9 @@ fn runtime_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
             }
         }
         Routine.PoolAdd or Routine.PoolDraw or Routine.AllocLarge or Routine.ChunkReturn or Routine.FreeUnpooled or Routine.LockWait => pools_define(mut lo, mut fx, routine)
-        Routine.Split or Routine.Close or Routine.Charged or Routine.Peak or Routine.Limit or Routine.TaskEnv or Routine.TaskEnvFree => memory_define(mut lo, mut fx, routine)
-        Routine.Hold or Routine.Unhold or Routine.Rehome => holdings_define(mut lo, mut fx, routine)
+        Routine.Split or Routine.Close or Routine.Charged or Routine.Peak or Routine.Limit => memory_define(mut lo, mut fx, routine)
+        Routine.Hold or Routine.Unhold or Routine.Rehome or Routine.HeldAlloc or Routine.HeldFree => holdings_define(mut lo, mut fx, routine)
+        Routine.ShareEnd or Routine.ShareOwn or Routine.ShareKeep => shares_define(mut lo, mut fx, routine)
         Routine.MintRoot or Routine.Derive or Routine.Revoke or Routine.OutboxMint or Routine.OutboxRetire or Routine.OutboxClaim or Routine.KindMint or Routine.KindPin or Routine.KindDerive or Routine.KindRevoke or Routine.KindClose => tables_define(mut lo, mut fx, routine)
         Routine.TrapRaise or Routine.TrapReport or Routine.Reacquired or Routine.ReportScalar or Routine.ReportText or Routine.WriteErr or Routine.OverflowRaise => report_define(mut lo, mut fx, routine)
         Routine.Settle => settle_define(mut lo, mut fx, routine)

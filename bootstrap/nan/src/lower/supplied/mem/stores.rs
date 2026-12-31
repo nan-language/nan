@@ -1,22 +1,20 @@
 //! Allocators, budgets and stores: heaps, boxes, shared values, arenas, pools and once maps.
 //!
 //! An allocator or heap is a cell handle, and a budget the holding of one. A box is the address
-//! of its contents. A shared value is the address of its count, its allocator handle, its reach
-//! and its contents. An arena or once map is the address of the header of its segments. A pool
-//! is a vector of slots, each its generation, whether it is occupied and its value, then the
+//! of its contents. A shared value is a handle of a shared record, which then holds its allocator
+//! handle and its contents. An arena or once map is the address of the header of its segments. A
+//! pool is a vector of slots, each its generation, whether it is occupied and its value, then the
 //! count of occupied slots and its free list: the count of free slots and the indexes of the
 //! first and last freed. A free slot holds the index of the next one in place of its value; a
 //! retired slot, vacant at generation 2^32 − 1, is in no list.
 
-use cranelift_codegen::ir::{
-    AtomicRmwOp, InstBuilder, MemFlagsData, Value, condcodes::IntCC, types,
-};
+use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 
 use super::super::super::Lowering;
 use super::super::super::body::Held;
 use super::super::super::fx::{Fx, PTR};
 use super::super::super::runtime::{Routine, holdings, report, tasks};
-use super::super::super::transfer;
+use super::super::super::{shares, transfer};
 use super::super::{Supply, hw};
 use super::index;
 use super::maps::Entries;
@@ -24,12 +22,12 @@ use super::segments;
 use super::vector::{self, Element};
 use crate::check::ty::Ty;
 
-/// The offsets of a shared value's count, allocator handle and reach, and of its contents.
+/// The offsets of the allocator handle and of the contents of a shared value's record.
 mod shared {
-    pub const COUNT: u64 = 0;
-    pub const ALLOC: u64 = 8;
-    pub const REACH: u64 = 16;
-    pub const HEADER: u64 = 24;
+    use super::super::super::super::shares;
+
+    pub const ALLOC: u64 = shares::HEADER;
+    pub const HEADER: u64 = ALLOC + 8;
 }
 
 /// The offsets of a pool's count of occupied slots and of its free list's count, first and last.
@@ -222,22 +220,20 @@ fn shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             supply.done(lo, fx);
         }
         "share" => {
-            let record = fx.load(PTR, supply.param(0).address(), 0);
-            let one = fx.ptr(1);
-            fx.b.ins()
-                .atomic_rmw(PTR, MemFlagsData::trusted(), AtomicRmwOp::Add, record, one);
+            let handle = fx.load(PTR, supply.param(0).address(), 0);
+            shares::share(fx, handle);
             let sret = supply.sret.expect("a shared value's address");
-            fx.store(record, sret, 0);
+            fx.store(handle, sret, 0);
             supply.done(lo, fx);
         }
         "is_unique" => {
-            let record = fx.load(PTR, supply.param(0).address(), 0);
-            let count = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), record);
-            let unique = fx.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+            let handle = fx.load(PTR, supply.param(0).address(), 0);
+            let unique = shares::unique(fx, handle);
             supply.ret(lo, fx, Held::Scalar(unique));
         }
         "contents" => {
-            let record = fx.load(PTR, supply.param(0).address(), 0);
+            let handle = fx.load(PTR, supply.param(0).address(), 0);
+            let record = shares::record(fx, handle);
             let contents = fx.offset(record, at);
             supply.ret(lo, fx, Held::Address(contents));
         }
@@ -245,9 +241,10 @@ fn shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             let receiver = supply.param(0).address();
             let clone = supply.param(1).address();
             let fn_ty = super::lists::fn_param(supply, 1);
-            let record = fx.load(PTR, receiver, 0);
-            let count = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), record);
-            let shared_more = fx.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, count, 1);
+            let handle = fx.load(PTR, receiver, 0);
+            let record = shares::record(fx, handle);
+            let unique = shares::unique(fx, handle);
+            let shared_more = fx.b.ins().bxor_imm_s(unique, 1);
             fx.when(shared_more, |fx| {
                 let contents = fx.offset(record, at);
                 let cell = fx.load(PTR, record, shared::ALLOC);
@@ -263,9 +260,9 @@ fn shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
                 release_shared(lo, fx, &value_ty, receiver);
                 fx.store(fresh, receiver, 0);
             });
+            take_in(lo, fx, &value_ty, receiver);
             let record = fx.load(PTR, receiver, 0);
-            let reach = tasks::current_domain(lo, fx);
-            fx.store(reach, record, shared::REACH);
+            let record = shares::record(fx, record);
             let contents = fx.offset(record, at);
             supply.ret(lo, fx, Held::Address(contents));
         }
@@ -289,11 +286,8 @@ pub fn new_shared(
     let record = lo.call_routine(fx, Routine::Alloc, &[cell, size, align])[0];
     let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
     fx.when(drawn, |fx| {
-        let one = fx.ptr(1);
-        fx.store(one, record, shared::COUNT);
+        shares::begin(lo, fx, record);
         fx.store(cell, record, shared::ALLOC);
-        let reach = tasks::current_domain(lo, fx);
-        fx.store(reach, record, shared::REACH);
         let contents = fx.offset(record, at);
         lo.store_held(fx, contents, value, value_ty);
     });
@@ -302,33 +296,78 @@ pub fn new_shared(
 
 /// Releases a shared value at an address: the last one releases the contents and frees them.
 pub fn release_shared(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, address: Value) {
-    let record = fx.load(PTR, address, 0);
-    let minus = fx.ptr(u64::MAX);
-    let before = fx.b.ins().atomic_rmw(
-        PTR,
-        MemFlagsData::trusted(),
-        AtomicRmwOp::Add,
-        record,
-        minus,
-    );
-    let last = fx.b.ins().icmp_imm_s(IntCC::Equal, before, 1);
+    let handle = fx.load(PTR, address, 0);
+    let record = shares::release(lo, fx, handle);
+    let last = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+    fx.when(last, |fx| release_record(lo, fx, value_ty, record));
+}
+
+/// Releases a shared value's record left without handles.
+fn release_record(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, record: Value) {
     let at = contents_at(lo, value_ty);
-    fx.when(last, |fx| {
+    let contents = fx.offset(record, at);
+    lo.release(fx, value_ty, contents);
+    lo.call_routine(fx, Routine::Free, &[record]);
+}
+
+/// Moves the contents of the only handle of a shared value, at an address, into a record of the
+/// running task's domain when they lie in the reach of another, as what is written into them
+/// then belongs to the running task's.
+fn take_in(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, address: Value) {
+    if !lo.transfers(value_ty) {
+        return;
+    }
+    let handle = fx.load(PTR, address, 0);
+    let record = shares::record(fx, handle);
+    let reach = fx.load(PTR, record, shares::REACH);
+    let domain = tasks::current_domain(lo, fx);
+    let outside = fx.b.ins().icmp(IntCC::NotEqual, reach, domain);
+    fx.when(outside, |fx| {
+        let at = contents_at(lo, value_ty);
         let contents = fx.offset(record, at);
-        lo.release(fx, value_ty, contents);
-        lo.call_routine(fx, Routine::Free, &[record]);
+        let cell = fx.load(PTR, record, shared::ALLOC);
+        let held = lo.held_at(fx, value_ty, contents);
+        let fresh = new_shared(lo, fx, cell, value_ty, held);
+        let failed = fx.b.ins().icmp_imm_s(IntCC::Equal, fresh, 0);
+        fx.when(failed, |fx| report::raise_kind(lo, fx, "trap.exhausted"));
+        let moved = fx.offset(fresh, at);
+        let target = transfer::copying(fx, domain);
+        lo.transfer(fx, value_ty, moved, target, domain);
+        fx.store(fresh, address, 0);
+        let emptied = shares::release(lo, fx, handle);
+        lo.call_routine(fx, Routine::Free, &[emptied]);
     });
 }
 
-/// Moves a shared value into another domain's reach: when its reach widens, its record and
-/// contents follow, the contents' holdings raised to the new reach.
-pub fn transfer_shared(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, address: Value, lift: Value) {
+/// Moves a shared value into another domain's reach: its handle passes to `owner`, and when its
+/// reach widens, its record and contents follow, the contents' holdings raised to the new reach.
+pub fn transfer_shared(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    value_ty: &Ty,
+    address: Value,
+    lift: Value,
+    owner: Value,
+) {
+    let shared_ty = lo.std_ty("mem", "Shared", vec![value_ty.clone()]);
+    let contents_ty = value_ty.clone();
+    let settling = shares::settling(lo, fx, &shared_ty, move |lo, fx, record| {
+        release_record(lo, fx, &contents_ty, record);
+    });
+    shares::own(lo, fx, address, owner, settling);
     let lift = transfer::whole(fx, lift);
     let lifting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, lift, 0);
     fx.when(lifting, |fx| {
-        let record = fx.load(PTR, address, 0);
-        let reach = fx.offset(record, shared::REACH);
-        let widened = transfer::widen(fx, reach, lift);
+        let handle = fx.load(PTR, address, 0);
+        let widens = shares::widens(lo, fx, handle, lift, settling);
+        let record = shares::record(fx, handle);
+        let reach = fx.offset(record, shares::REACH);
+        let widened = fx.choose(
+            widens,
+            &[types::I8],
+            |fx| vec![transfer::widen(fx, reach, lift)],
+            |fx| vec![fx.int(types::I8, 0)],
+        )[0];
         fx.when(widened, |fx| {
             transfer::lift(lo, fx, record, lift);
             let at = contents_at(lo, value_ty);
@@ -377,7 +416,8 @@ pub fn contents_address(lo: &mut Lowering, fx: &mut Fx, ty: &Ty, pointer: Value)
     if lo.ck.is_std(ty, "mem::Shared") {
         let value_ty = ty.type_arg(0).cloned().expect("a shared value's type");
         let at = contents_at(lo, &value_ty);
-        return fx.offset(pointer, at);
+        let record = shares::record(fx, pointer);
+        return fx.offset(record, at);
     }
     pointer
 }

@@ -1,4 +1,4 @@
-//! Storage whose elements never move, for the stores that give parts through a read receiver: segment k holds 4 × 2^k elements and is drawn through the allocator when first needed. Its header, in runtime memory, is its length, its allocator handle, each segment's address, the lock its insertions hold, for a once map its seed and its hash index's table record, and its reach, the domain holding the store, to which an insertion by a task of a domain nested in it passes what it stores; reads by position take no lock, an element being written before the length grows past it.
+//! Storage whose elements never move, for the stores that give parts through a read receiver: segment k holds 4 × 2^k elements and is drawn through the allocator when first needed. Its header, a runtime record that the domain owning the store holds, is its length, its allocator handle, each segment's address, the lock its insertions hold, for a once map its seed and its hash index's table record, and its reach, the domain holding the store, to which an insertion by a task of a domain nested in it passes what it stores; reads by position take no lock, an element being written before the length grows past it.
 
 const SEGMENTS_LEN: u64 = 0
 
@@ -21,11 +21,9 @@ const SEGMENTS_SIZE: u64 = SEGMENTS_REACH + 8
 /// A new empty header drawing through an allocator handle, its reach the running task's domain.
 fn segments_header(mut lo: Lowering, mut fx: Fx, alloc: clif::Value) -> clif::Value {
     let size = mut fx.ptr(SEGMENTS_SIZE)
-    let header = mut lo.record_alloc(mut fx, size)
-    let failed = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: header, y: 0)
-    mut fx.if_true(failed, then: fn[mut lo](mut fx1: Fx) {
-        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
-    })
+    let headers = mut lo.call_routine(mut fx, routine: Routine.HeldAlloc, args: fx.list1(size).view())
+    expect headers.len() > 0
+    let header = headers[0]
     mut fx.store(alloc, addr: header, offset: SEGMENTS_ALLOC)
     let reach = current_domain(mut lo, mut fx)
     mut fx.store(reach, addr: header, offset: SEGMENTS_REACH)
@@ -133,16 +131,30 @@ fn segments_release(mut lo: Lowering, mut fx: Fx, header: clif::Value, element: 
             discard mut lo.call_routine(mut fx2, routine: Routine.Free, args: free_args.view())
         })
     })
-    mut lo.record_free(mut fx, address: header)
+    discard mut lo.call_routine(mut fx, routine: Routine.HeldFree, args: fx.list1(header).view())
 } segments_release
 
-/// Moves every element and the segments into another domain's reach, which becomes the
-/// storage's.
-fn segments_transfer(mut lo: Lowering, mut fx: Fx, header: clif::Value, element: ty::Ty, target: clif::Value, owner: clif::Value) {
-    let lift = transfer_whole(mut fx, lift: target)
-    let lifting = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: lift, y: 0)
+/// Moves the header, every element and the segments into another domain's reach, which becomes
+/// the storage's.
+fn segments_transfer(mut lo: Lowering, mut fx: Fx, header: clif::Value, element: ty::Ty, lift: clif::Value, owner: clif::Value) {
+    let holding = holdings_of_record(mut fx, address: header)
+    rehome_holding(mut lo, mut fx, holding, owner)
+    let reach = transfer_whole(mut fx, lift)
+    let lifting = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: reach, y: 0)
     mut fx.if_true(lifting, then: fn(mut fx1: Fx) {
-        mut fx1.store(lift, addr: header, offset: SEGMENTS_REACH)
+        mut fx1.store(reach, addr: header, offset: SEGMENTS_REACH)
+    })
+    let start = mut fx.ptr(0)
+    let count = mut fx.ptr(SEGMENTS_COUNT)
+    mut fx.each(start, end: count, body: fn[mut lo](mut fx1: Fx, segment: clif::Value) {
+        let offset = mut fx1.b.ishl_imm_s(segment, y: 3)
+        let slot = mut fx1.b.iadd(header, y: offset)
+        let base = mut fx1.load(PTR, addr: slot, offset: SEGMENTS)
+        let drawn = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: base, y: 0)
+        mut fx1.if_true(drawn, then: fn[mut lo](mut fx2: Fx) {
+            let at = mut fx2.offset(slot, offset: SEGMENTS)
+            transfer_relocate(mut lo, fx: mut fx2, at, lift)
+        })
     })
     let shape = Element.of(mut lo, ty: element)
     if mut lo.transfers(element) {
@@ -153,17 +165,6 @@ fn segments_transfer(mut lo: Lowering, mut fx: Fx, header: clif::Value, element:
             mut lo.transfer(mut fx1, ty: element, address, lift, owner)
         })
     }
-    let zero = mut fx.ptr(0)
-    let count = mut fx.ptr(SEGMENTS_COUNT)
-    mut fx.each(zero, end: count, body: fn[mut lo](mut fx1: Fx, segment: clif::Value) {
-        let offset = mut fx1.b.ishl_imm_s(segment, y: 3)
-        let slot = mut fx1.b.iadd(header, y: offset)
-        let base = mut fx1.load(PTR, addr: slot, offset: SEGMENTS)
-        let drawn = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: base, y: 0)
-        mut fx1.if_true(drawn, then: fn[mut lo](mut fx2: Fx) {
-            transfer_lift(mut lo, fx: mut fx2, address: base, lift)
-        })
-    })
 } segments_transfer
 
 /// The allocator handle the storage draws through.

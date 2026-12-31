@@ -18,15 +18,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, Block, InstBuilder, MemFlagsData, Signature, TrapCode, Value,
-    condcodes::IntCC,
+    AbiParam, Block, InstBuilder, Signature, TrapCode, Value, condcodes::IntCC,
 };
 
 use super::super::fx::{Fx, PTR};
 use super::super::layout::Shape;
 use super::super::runtime::Routine;
 use super::super::supplied::mem::{maps, stores, vector};
-use super::super::{CALL_CONV, Glue, Lowering, supplied};
+use super::super::{CALL_CONV, Glue, Lowering, shares, supplied};
 use crate::check::ty::Ty;
 
 /// A box's or shared value's word once the value it holds is released.
@@ -447,15 +446,8 @@ fn held(
             let word = fx.load(PTR, address, 0);
             let more = fx.b.ins().icmp_imm_s(IntCC::NotEqual, word, DONE);
             fx.when(more, |fx| {
-                let minus = fx.ptr(u64::MAX);
-                let before = fx.b.ins().atomic_rmw(
-                    PTR,
-                    MemFlagsData::trusted(),
-                    AtomicRmwOp::Add,
-                    word,
-                    minus,
-                );
-                let shared = fx.b.ins().icmp_imm_s(IntCC::NotEqual, before, 1);
+                let record = shares::release(lo, fx, word);
+                let shared = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
                 fx.when(shared, |fx| {
                     let done = fx.ptr(DONE as u64);
                     fx.store(done, address, 0);
@@ -465,7 +457,7 @@ fn held(
                     );
                 });
                 let at = stores::contents_at(lo, contents);
-                let child = fx.offset(word, at);
+                let child = fx.offset(record, at);
                 let link = link(fx, parent, index);
                 fx.store(link, address, 0);
                 enter(fx, walk, contents, child, member, frame);

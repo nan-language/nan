@@ -156,7 +156,7 @@ const RECORD: &str = "_NSloaded_";
 
 /// The support routines a kernel exports: every one the lowered code of a kernel or of a nanos
 /// bundle calls.
-pub const ROUTINES: [Routine; 61] = [
+pub const ROUTINES: [Routine; 64] = [
     Routine::Copy,
     Routine::Fill,
     Routine::Compare,
@@ -171,13 +171,16 @@ pub const ROUTINES: [Routine; 61] = [
     Routine::Charged,
     Routine::Peak,
     Routine::Limit,
-    Routine::TaskEnv,
-    Routine::TaskEnvFree,
     Routine::Lift,
     Routine::FreeChunks,
     Routine::Hold,
     Routine::Unhold,
     Routine::Rehome,
+    Routine::HeldAlloc,
+    Routine::HeldFree,
+    Routine::ShareEnd,
+    Routine::ShareOwn,
+    Routine::ShareKeep,
     Routine::MintRoot,
     Routine::Derive,
     Routine::Revoke,

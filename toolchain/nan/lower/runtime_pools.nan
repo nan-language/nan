@@ -232,10 +232,10 @@ fn pools_lift(mut lo: Lowering, mut fx: Fx, lock: clif::Value, address: clif::Va
 } pools_lift
 
 /// Under the lock of the pool carving a run of chunks, when one does, then the lock of
-/// allocations at `lock`, the pool read again under both: when a domain nested in `to` owns the
-/// run, the bytes of the copy of the allocation at `address` that the target asks for, and the
-/// cells it is carved for; otherwise zeros, the allocation passed to `to` when such a domain owns
-/// it.
+/// allocations at `lock`, the pool read again under both: when a domain the target moves the
+/// allocation at `address` from owns the run, the bytes of the copy of it that the target asks
+/// for, and the cells it is carved for; otherwise zeros, the allocation passed to `to` when it
+/// passes from such a domain.
 fn pools_settle(mut lo: Lowering, mut fx: Fx, lock: clif::Value, record: clif::Value, address: clif::Value, target: clif::Value, to: clif::Value) -> mem::List[clif::Value] {
     let zero = mut fx.ptr(0)
     return mut fx.repeat(fx.list3(zero, b: zero, c: zero).view(), body: fn[mut lo](mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
@@ -251,9 +251,12 @@ fn pools_settle(mut lo: Lowering, mut fx: Fx, lock: clif::Value, record: clif::V
         let outcome = mut fx1.choose_in(mut lo, condition: same, results: fx1.types3(PTR, b: PTR, c: PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
             let owner = mut fx2.load(PTR, addr: record, offset: CHUNK_DOMAIN)
             let inside = nested_in(mut fx2, inner: owner, outer: to)
-            return mut fx2.choose_in(mut lo2, condition: inside, results: fx2.types3(PTR, b: PTR, c: PTR).view(), then: fn(mut lo3: Lowering, mut fx3: Fx) -> mem::List[clif::Value] {
+            let enters = lift_enters(mut fx2, owner, target, to)
+            let moves = mut fx2.b.bor(inside, y: enters)
+            return mut fx2.choose_in(mut lo2, condition: moves, results: fx2.types3(PTR, b: PTR, c: PTR).view(), then: fn(mut lo3: Lowering, mut fx3: Fx) -> mem::List[clif::Value] {
                 let picked = pools_copy_size(mut lo3, fx: mut fx3, record, address, target, to)
-                let passing = mut fx3.b.icmp_imm_s(clif::IntCC.Equal, x: picked[0], y: 0)
+                let kept = mut fx3.b.icmp_imm_s(clif::IntCC.Equal, x: picked[0], y: 0)
+                let passing = lift_passes(mut fx3, record, enters, kept)
                 mut fx3.if_true(passing, then: fn[mut lo3](mut fx4: Fx) {
                     pass_allocation(mut lo3, fx: mut fx4, record, address, to)
                 })

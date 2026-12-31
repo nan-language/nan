@@ -159,7 +159,6 @@ pub fn transfer(
             let entry = entry(lo);
             segments::transfer(lo, fx, header, &entry, lift, owner);
             let record = fx.offset(header, segments::INDEX);
-            let lift = transfer::whole(fx, lift);
             index::lift(lo, fx, record, lift);
         }
         "mem::Box" => {
@@ -167,7 +166,7 @@ pub fn transfer(
             let contents = fx.load(PTR, address, 0);
             lo.transfer(fx, &arg(0), contents, lift, owner);
         }
-        "mem::Shared" => stores::transfer_shared(lo, fx, &arg(0), address, lift),
+        "mem::Shared" => stores::transfer_shared(lo, fx, &arg(0), address, lift, owner),
         "mem::Budget" => transfer::rehome(lo, fx, address, owner),
         _ => return false,
     }

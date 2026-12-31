@@ -81,17 +81,16 @@ pub fn transfer(lo: &mut Lowering, fx: &mut Fx, path: &str, address: Value, lift
             vector::transfer(lo, fx, address, &lists::byte(), None, lift, none);
         }
         "text::Interner" => {
-            let lift = transfer::whole(fx, lift);
+            transfer::relocate(lo, fx, address, lift);
             let record = fx.load(PTR, address, 0);
-            let lifting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, lift, 0);
-            fx.when(lifting, |fx| fx.store(lift, record, interner::REACH));
-            transfer::lift(lo, fx, record, lift);
+            let reach = transfer::whole(fx, lift);
+            let lifting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, reach, 0);
+            fx.when(lifting, |fx| fx.store(reach, record, interner::REACH));
             let count = fx.load(PTR, record, interner::COUNT);
             let zero = fx.ptr(0);
             fx.each(zero, count, |fx, index| {
                 let entry = text_entry(fx, record, index);
-                let text = fx.load(PTR, entry, 0);
-                transfer::lift(lo, fx, text, lift);
+                transfer::relocate(lo, fx, entry, lift);
             });
             lift_tables(lo, fx, record, lift);
         }
@@ -456,8 +455,8 @@ fn lift_tables(lo: &mut Lowering, fx: &mut Fx, record: Value, lift: Value) {
         let held = fx.load(PTR, record, size);
         let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0);
         fx.when(present, |fx| {
-            let storage = fx.load(PTR, record, field);
-            transfer::lift(lo, fx, storage, lift);
+            let storage = fx.offset(record, field);
+            transfer::relocate(lo, fx, storage, lift);
         });
     }
 }

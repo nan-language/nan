@@ -1,22 +1,18 @@
-//! Cowns and `await when`. A cown's record is its count of handles, its rank, whether it is poisoned, its lock, whether an `await when` holds it, the first and last of the requests waiting for it, its reach, then its value. A request is a node on the requesting task's stack: the task, the next request, whether the cown was granted to it and whether it waits in the cown's queue. The cowns an `await when` holds are its count, then for each cown its record, the address of its value and the walk moving its value; its requests follow on its stack, one per cown in the same order, and its task's wait record names both.
+//! Cowns and `await when`. A cown is a handle of a shared record, which then holds its rank, whether it is poisoned, its lock, whether an `await when` holds it, the first and last of the requests waiting for it, then its value. A request is a node on the requesting task's stack: the task, the next request, whether the cown was granted to it and whether it waits in the cown's queue. The cowns an `await when` holds are its count, then for each cown its record, the address of its value and the walk moving its value; its requests follow on its stack, one per cown in the same order, and its task's wait record names both.
 
-const COWN_COUNT: u64 = 0
+const COWN_RANK: u64 = SHARES_HEADER
 
-const COWN_RANK: u64 = 8
+const COWN_POISONED: u64 = COWN_RANK + 8
 
-const COWN_POISONED: u64 = 16
+const COWN_LOCK: u64 = COWN_POISONED + 8
 
-const COWN_LOCK: u64 = 24
+const COWN_HOLDER: u64 = COWN_LOCK + 8
 
-const COWN_HOLDER: u64 = 32
+const COWN_HEAD: u64 = COWN_HOLDER + 8
 
-const COWN_HEAD: u64 = 40
+const COWN_TAIL: u64 = COWN_HEAD + 8
 
-const COWN_TAIL: u64 = 48
-
-const COWN_REACH: u64 = 56
-
-const COWN_VALUE: u64 = 64
+const COWN_VALUE: u64 = COWN_TAIL + 8
 
 /// The offsets of the words of a cown an `await when` holds, after the count.
 const HELD_RECORD: u64 = 0
@@ -73,12 +69,10 @@ fn cowns_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             fill_args[1] = zero
             fill_args[2] = header
             discard mut lo.call_routine(mut fx, routine: Routine.Fill, args: fill_args.view())
-            let one = mut fx.ptr(1)
-            mut fx.store(one, addr: record, offset: COWN_COUNT)
-            let reach = current_domain(mut lo, mut fx)
-            mut fx.store(reach, addr: record, offset: COWN_REACH)
+            shares_begin(mut lo, mut fx, record)
             let state_address = mut lo.state(mut fx)
             let ranks = mut fx.offset(state_address, offset: STATE_RANKS)
+            let one = mut fx.ptr(1)
             let previous_rank = fetch_add(mut fx, address: ranks, amount: one)
             let rank = mut fx.b.iadd_imm_s(previous_rank, y: 1)
             mut fx.store(rank, addr: record, offset: COWN_RANK)
@@ -92,15 +86,13 @@ fn cowns_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             supply.done(mut lo, mut fx)
         }
         "share" => {
-            let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
-            let count = mut fx.offset(record, offset: COWN_COUNT)
-            let one = mut fx.ptr(1)
-            discard fetch_add(mut fx, address: count, amount: one)
+            let handle = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
+            shares_share(mut fx, handle)
             let Some(sret) = supply.sret else {
                 expect false
                 return
             }
-            mut fx.store(record, addr: sret, offset: 0)
+            mut fx.store(handle, addr: sret, offset: 0)
             supply.done(mut lo, mut fx)
         }
         else => {
@@ -109,29 +101,31 @@ fn cowns_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     }
 } cowns_lower
 
-/// Releases a cown handle: the last one releases the value of a cown not poisoned, and frees
-/// the cown.
+/// Releases a cown handle, the last one releasing the cown.
 fn cowns_release(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value) {
     let Some(value_ty) = lo.ck.types().type_arg(ty, index: 0) else {
         expect false
         return
     }
-    let record = mut fx.load(PTR, addr: address, offset: 0)
-    let count = mut fx.offset(record, offset: COWN_COUNT)
-    let minus = mut fx.ptr(0xFFFF_FFFF_FFFF_FFFF)
-    let previous = fetch_add(mut fx, address: count, amount: minus)
-    let last = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: previous, y: 1)
+    let handle = mut fx.load(PTR, addr: address, offset: 0)
+    let record = shares_release(mut lo, mut fx, handle)
+    let last = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: record, y: 0)
     mut fx.if_true(last, then: fn[mut lo](mut fx1: Fx) {
-        let poisoned = mut fx1.load(PTR, addr: record, offset: COWN_POISONED)
-        let healthy = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: poisoned, y: 0)
-        mut fx1.if_true(healthy, then: fn[mut lo](mut fx2: Fx) {
-            let at = cowns_value_at(mut lo, value: value_ty)
-            let value = mut fx2.offset(record, offset: at)
-            mut lo.release(mut fx2, ty: value_ty, address: value)
-            discard mut lo.call_routine(mut fx2, routine: Routine.Free, args: Array[clif::Value, 1].filled(record).view())
-        })
+        cowns_release_record(mut lo, fx: mut fx1, value_ty, record)
     })
 } cowns_release
+
+/// Releases the value of a cown without handles unless it is poisoned, and frees the cown.
+fn cowns_release_record(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, record: clif::Value) {
+    let poisoned = mut fx.load(PTR, addr: record, offset: COWN_POISONED)
+    let healthy = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: poisoned, y: 0)
+    mut fx.if_true(healthy, then: fn[mut lo](mut fx1: Fx) {
+        let at = cowns_value_at(mut lo, value: value_ty)
+        let value = mut fx1.offset(record, offset: at)
+        mut lo.release(mut fx1, ty: value_ty, address: value)
+    })
+    discard mut lo.call_routine(mut fx, routine: Routine.Free, args: fx.list1(record).view())
+} cowns_release_record
 
 /// The address of the words of the cown at an index of those an `await when` holds.
 fn cowns_held_at(mut fx: Fx, held: clif::Value, index: clif::Value) -> clif::Value {
@@ -160,7 +154,7 @@ fn release_routine(mut lo: Lowering, mut fx: Fx) {
             expect walk_state.len() == 1
             let moved = walk_state[0]
             discard mut lo.call_routine(mut fx2, routine: Routine.Lock, args: Array[clif::Value, 1].filled(lock).view())
-            let reach = mut fx2.load(PTR, addr: record, offset: COWN_REACH)
+            let reach = mut fx2.load(PTR, addr: record, offset: SHARES_REACH)
             let walks = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: walk, y: 0)
             let wider = mut fx2.b.icmp(clif::IntCC.NotEqual, x: reach, y: moved)
             let pending = mut fx2.b.band(walks, y: wider)
@@ -201,7 +195,7 @@ fn poison(mut lo: Lowering, mut fx: Fx, held: clif::Value, domain: clif::Value) 
         let one = mut fx1.ptr(1)
         let flag = mut fx1.offset(record, offset: COWN_POISONED)
         mut fx1.atomic_store(one, addr: flag)
-        let reach = mut fx1.load(PTR, addr: record, offset: COWN_REACH)
+        let reach = mut fx1.load(PTR, addr: record, offset: SHARES_REACH)
         let walk = mut fx1.load(PTR, addr: entry, offset: HELD_WALK)
         let walking = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: walk, y: 0)
         let wider = mut fx1.b.icmp(clif::IntCC.NotEqual, x: reach, y: domain)
@@ -220,24 +214,31 @@ fn poison(mut lo: Lowering, mut fx: Fx, held: clif::Value, domain: clif::Value) 
     })
 } poison
 
-/// Moves a cown handle into another domain's reach: when the cown's reach widens, its record
-/// follows, and its value, holdings raised to the new reach, when no `await when` holds it and it
-/// is not poisoned; an `await when` holding it moves the value as it releases the cown.
-fn cowns_transfer(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value, target: clif::Value) {
+/// Moves a cown handle into another domain's reach: it passes to `owner`, and when the cown's
+/// reach widens, its record follows, and its value, holdings raised to the new reach, when no
+/// `await when` holds it and it is not poisoned; an `await when` holding it moves the value as
+/// it releases the cown.
+fn cowns_transfer(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value, target: clif::Value, owner: clif::Value) {
     let Some(value_ty) = lo.ck.types().type_arg(ty, index: 0) else {
         expect false
         return
     }
+    let settling = shares_settling(mut lo, mut fx, ty, last: fn(mut lo1: Lowering, mut fx1: Fx, record: clif::Value) {
+        cowns_release_record(mut lo1, fx: mut fx1, value_ty, record)
+    })
+    shares_own(mut lo, mut fx, address, owner, settling)
     let lift = transfer_whole(mut fx, lift: target)
     let lifting = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: lift, y: 0)
     mut fx.if_true(lifting, then: fn[mut lo](mut fx1: Fx) {
-        let record = mut fx1.load(PTR, addr: address, offset: 0)
+        let handle = mut fx1.load(PTR, addr: address, offset: 0)
+        discard shares_widens(mut lo, fx: mut fx1, handle, to: lift, settling)
+        let record = shares_record(mut fx1, handle)
         let lock = mut fx1.offset(record, offset: COWN_LOCK)
         discard mut lo.call_routine(mut fx1, routine: Routine.Lock, args: Array[clif::Value, 1].filled(lock).view())
-        let reach = mut fx1.load(PTR, addr: record, offset: COWN_REACH)
+        let reach = mut fx1.load(PTR, addr: record, offset: SHARES_REACH)
         let widened = nested_in(mut fx1, inner: reach, outer: lift)
         mut fx1.if_true(widened, then: fn(mut fx2: Fx) {
-            mut fx2.store(lift, addr: record, offset: COWN_REACH)
+            mut fx2.store(lift, addr: record, offset: SHARES_REACH)
         })
         let holder = mut fx1.load(PTR, addr: record, offset: COWN_HOLDER)
         let head = mut fx1.load(PTR, addr: record, offset: COWN_HEAD)
@@ -257,8 +258,8 @@ fn cowns_transfer(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value
         mut fx1.if_true(free, then: fn[mut lo](mut fx2: Fx) {
             let at = cowns_value_at(mut lo, value: value_ty)
             let value = mut fx2.offset(record, offset: at)
-            let owner = transfer_raised(mut fx2, reach: lift)
-            mut lo.transfer(mut fx2, ty: value_ty, address: value, lift, owner)
+            let raised = transfer_raised(mut fx2, reach: lift)
+            mut lo.transfer(mut fx2, ty: value_ty, address: value, lift, owner: raised)
             grant_next(mut lo, fx: mut fx2, record)
         })
     })
@@ -484,8 +485,9 @@ fn cowns_when(mut body: Body, mut lo: Lowering, mut fx: Fx, attempted: bool, acc
     var values = mem::List[ty::Ty].empty(alloc)
     for access in accesses {
         let accessed = mut body.operand(mut lo, mut fx, operand: access)
-        let handle = tasks_address_of(mut lo, mut fx, ty: accessed.nty.ty(), held: accessed.held)
-        mut cowns.push(mut fx.load(PTR, addr: handle, offset: 0))
+        let accessed_at = tasks_address_of(mut lo, mut fx, ty: accessed.nty.ty(), held: accessed.held)
+        let handle = mut fx.load(PTR, addr: accessed_at, offset: 0)
+        mut cowns.push(shares_record(mut fx, handle))
         let Some(value_ty) = lo.ck.types().type_arg(accessed.nty.ty(), index: 0) else {
             expect false
             return Held.Empty

@@ -58,7 +58,8 @@ fn channels_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
                 expect false
                 return
             }
-            let holding = hold(mut lo, mut fx, record, kind: HOLDINGS_KIND_SENDER)
+            let kind = mut fx.ptr(u64.fit(HOLDINGS_KIND_SENDER))
+            let holding = hold(mut lo, mut fx, record, kind)
             mut fx.store(holding, addr: sret, offset: 0)
             supply.done(mut lo, mut fx)
         }
@@ -113,21 +114,22 @@ fn channels_bounded(mut lo: Lowering, mut fx: Fx, supply: Supply, element: ty::T
         expect false
         return
     }
+    let sender_kind = mut fx.ptr(u64.fit(HOLDINGS_KIND_SENDER))
+    let receiver_kind = channels_receiver_kind(mut lo, mut fx, element)
     let sender_field = mut lo.layouts.field(lo.ck, ty: channel_ty, variant: None, label: "sender")
     let sender_at = sender_field.offset
-    let sender = hold(mut lo, mut fx, record, kind: HOLDINGS_KIND_SENDER)
+    let sender = hold(mut lo, mut fx, record, kind: sender_kind)
     mut fx.store(sender, addr: sret, offset: sender_at)
     let receiver_field = mut lo.layouts.field(lo.ck, ty: channel_ty, variant: None, label: "receiver")
     let receiver_at = receiver_field.offset
-    let receiver = hold(mut lo, mut fx, record, kind: HOLDINGS_KIND_RECEIVER)
+    let receiver = hold(mut lo, mut fx, record, kind: receiver_kind)
     mut fx.store(receiver, addr: sret, offset: receiver_at)
     supply.done(mut lo, mut fx)
 } channels_bounded
 
 /// A new holding of a channel's record as a sender or its receiver.
-fn hold(mut lo: Lowering, mut fx: Fx, record: clif::Value, kind: i64) -> clif::Value {
-    let kind_value = mut fx.ptr(u64.fit(kind))
-    var hold_args = Array[clif::Value, 2].filled(kind_value)
+fn hold(mut lo: Lowering, mut fx: Fx, record: clif::Value, kind: clif::Value) -> clif::Value {
+    var hold_args = Array[clif::Value, 2].filled(kind)
     hold_args[1] = record
     let returned = mut lo.call_routine(mut fx, routine: Routine.Hold, args: hold_args.view())
     expect returned.len() == 1
@@ -144,12 +146,13 @@ fn channels_slot_at(mut fx: Fx, record: clif::Value, shape: Element, position: c
     return shape.at(mut fx, data: buffer, index)
 } channels_slot_at
 
-/// Passes the holdings of a value just received to the receiving task's domain.
-fn receive_into(mut lo: Lowering, mut fx: Fx, element: ty::Ty, address: clif::Value) {
+/// Passes a value just received from a channel to the receiving task's domain.
+fn receive_into(mut lo: Lowering, mut fx: Fx, record: clif::Value, element: ty::Ty, address: clif::Value) {
     if mut lo.transfers(element) {
-        let none = mut fx.ptr(0)
         let domain = current_domain(mut lo, mut fx)
-        mut lo.transfer(mut fx, ty: element, address, lift: none, owner: domain)
+        let reach = mut fx.load(PTR, addr: record, offset: CHANNEL_REACH)
+        let target = transfer_taking(mut fx, reach, domain)
+        mut lo.transfer(mut fx, ty: element, address, lift: target, owner: domain)
     }
 } receive_into
 
@@ -299,8 +302,7 @@ fn send_pass(mut lo: Lowering, mut fx: Fx, supply: Supply, sending: Sending, wal
 } send_pass
 
 /// What one pass of an offer's loop reads: the channel's record and lock, the value offered and
-/// its type and shape, whether moving it does anything, the offering task's domain and where the
-/// result goes.
+/// its type and shape, whether moving it does anything and where the result goes.
 struct Offering derives Copy {
     record: clif::Value
     lock: clif::Value
@@ -308,13 +310,11 @@ struct Offering derives Copy {
     element: ty::Ty
     shape: Element
     moves: bool
-    domain: clif::Value
     result: clif::Value
 } Offering
 
 /// `sender.offer(v)`: appends `v` when the buffer has room and the receiver is unreleased,
-/// giving `None`, and otherwise gives `v` back at once, its holdings returned to the running
-/// task's domain.
+/// giving `None`, and otherwise gives `v` back at once, returned to the running task's domain.
 fn offer(mut lo: Lowering, mut fx: Fx, supply: Supply, element: ty::Ty) {
     let record = holdings_payload(mut fx, address: supply.param(0).address_value())
     let value = supply.param(1)
@@ -332,7 +332,7 @@ fn offer(mut lo: Lowering, mut fx: Fx, supply: Supply, element: ty::Ty) {
         None => mut fx.slot(laid.contents().size, align: laid.contents().align)
     }
     let lock = mut fx.offset(record, offset: CHANNEL_LOCK)
-    let offering = Offering(record: record, lock: lock, value: value, element: element, shape: shape, moves: moves, domain: domain, result: result)
+    let offering = Offering(record: record, lock: lock, value: value, element: element, shape: shape, moves: moves, result: result)
     discard mut fx.repeat(Array[clif::Value, 1].filled(domain).view(), body: fn[mut lo](mut fx1: Fx, walk_state: Slice[clif::Value]) -> Pass {
         expect walk_state.len() == 1
         return offer_pass(mut lo, fx: mut fx1, supply, offering, walked: walk_state[0])
@@ -378,8 +378,7 @@ fn offer_pass(mut lo: Lowering, mut fx: Fx, supply: Supply, offering: Offering, 
     mut fx.if_true(refused, then: fn[mut lo](mut fx1: Fx) {
         discard mut lo.call_routine(mut fx1, routine: Routine.Unlock, args: Array[clif::Value, 1].filled(lock).view())
         if offering.moves {
-            let none = mut fx1.ptr(0)
-            mut lo.transfer(mut fx1, ty: offering.element, address: offering.value.address_value(), lift: none, owner: offering.domain)
+            receive_into(mut lo, fx: mut fx1, record, element: offering.element, address: offering.value.address_value())
         }
         let given = mut fx1.int(clif::Type.Int8, value: 1)
         mut lo.write_option_with(mut fx1, layout_ty: option, address: offering.result, presence: given, write_payload: fn(mut lo2: Lowering, mut fx2: Fx, at: clif::Value) {
@@ -561,7 +560,7 @@ fn receive_pass(mut lo: Lowering, mut fx: Fx, supply: Supply, element: ty::Ty, r
     mut fx.if_true(buffered, then: fn[mut lo](mut fx1: Fx) {
         mut lo.write_option_with(mut fx1, layout_ty: option, address: result, presence: buffered, write_payload: fn(mut lo2: Lowering, mut fx2: Fx, at: clif::Value) {
             take_oldest(mut lo2, fx: mut fx2, record, element, target: at)
-            receive_into(mut lo2, fx: mut fx2, element, address: at)
+            receive_into(mut lo2, fx: mut fx2, record, element, address: at)
         })
         discard mut lo.call_routine(mut fx1, routine: Routine.Unlock, args: Array[clif::Value, 1].filled(lock).view())
         let held = mut lo.held_at(mut fx1, ty: option, address: result)
@@ -616,7 +615,7 @@ fn drain(mut lo: Lowering, mut fx: Fx, supply: Supply, element: ty::Ty) {
         let again_values = mut fx1.choose_in(mut lo, condition: buffered, results: Array[clif::Type, 1].filled(clif::Type.Int8).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
             take_oldest(mut lo2, fx: mut fx2, record, element, target: value)
             discard mut lo2.call_routine(mut fx2, routine: Routine.Unlock, args: Array[clif::Value, 1].filled(lock).view())
-            receive_into(mut lo2, fx: mut fx2, element, address: value)
+            receive_into(mut lo2, fx: mut fx2, record, element, address: value)
             let held = mut lo2.held_at(mut fx2, ty: element, address: value)
             discard mut lo2.call_value(mut fx2, fn_ty: visit_ty, function: visit, args: Array[Held, 1].filled(held).view())
             var more = mem::List[clif::Value].empty(fx2.alloc)
@@ -676,21 +675,51 @@ fn channels_release(mut lo: Lowering, mut fx: Fx, owner_path: Str, ty: ty::Ty, a
     let record = mut fx.load(PTR, addr: holding, offset: HOLDING_PAYLOAD)
     discard mut lo.call_routine(mut fx, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
     channels_end(mut lo, mut fx, record, sender: owner_path == "task::Sender", buffered: fn(mut lo1: Lowering, mut fx1: Fx) {
-        let zero = mut fx1.ptr(0)
-        if mut lo1.needs_release(element) {
-            let shape = Element.of(mut lo1, ty: element)
-            let len = mut fx1.load(PTR, addr: record, offset: CHANNEL_LEN)
-            mut fx1.each(zero, end: len, body: fn[mut lo1](mut fx2: Fx, position: clif::Value) {
-                let slot = channels_slot_at(mut fx2, record, shape, position)
-                mut lo1.release(mut fx2, ty: element, address: slot)
-            })
-        }
-        mut fx1.store(zero, addr: record, offset: CHANNEL_LEN)
+        release_buffered(mut lo1, fx: mut fx1, record, element)
     })
 } channels_release
 
-/// Counts a sender or the receiver of a channel as released, as settlement does, releasing
-/// none of the values it buffers; the last handle frees the channel.
+/// Releases the values a channel buffers.
+fn release_buffered(mut lo: Lowering, mut fx: Fx, record: clif::Value, element: ty::Ty) {
+    let zero = mut fx.ptr(0)
+    if mut lo.needs_release(element) {
+        let shape = Element.of(mut lo, ty: element)
+        let len = mut fx.load(PTR, addr: record, offset: CHANNEL_LEN)
+        mut fx.each(zero, end: len, body: fn[mut lo](mut fx1: Fx, position: clif::Value) {
+            let slot = channels_slot_at(mut fx1, record, shape, position)
+            mut lo.release(mut fx1, ty: element, address: slot)
+        })
+    }
+    mut fx.store(zero, addr: record, offset: CHANNEL_LEN)
+} release_buffered
+
+/// The kind of the holding of a channel's receiver: a glue ending it as settlement does when
+/// releasing a value it buffers does anything.
+fn channels_receiver_kind(mut lo: Lowering, mut fx: Fx, element: ty::Ty) -> clif::Value {
+    if channels_linear(lo, ty: element) or not mut lo.needs_release(element) {
+        return mut fx.ptr(u64.fit(HOLDINGS_KIND_RECEIVER))
+    }
+    var elements = mem::List[ty::Ty].empty(lo.alloc)
+    mut elements.push(element)
+    let settled = lo.std_ty("task", type_name: "Receiver", args: take elements)
+    let glue = mut lo.glue_function(Glue.Settled(settled), signature: record_signature(lo.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
+        let params = mut fx1.entry()
+        expect params.len() > 0
+        let record = params[0]
+        channels_end(mut lo1, fx: mut fx1, record, sender: false, buffered: fn(mut lo2: Lowering, mut fx2: Fx) {
+            let outlives = shares_outlives(mut lo2, fx: mut fx2, record, reach: CHANNEL_REACH)
+            mut fx2.if_true(outlives, then: fn[mut lo2](mut fx3: Fx) {
+                release_buffered(mut lo2, fx: mut fx3, record, element)
+            })
+        })
+        mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
+    })
+    let reference = mut lo.func_ref(mut fx, id: glue)
+    return mut fx.b.func_addr(PTR, func_ref: reference)
+} channels_receiver_kind
+
+/// Counts a sender, or a receiver whose buffered values release nothing, as released, as
+/// settlement does; the last handle frees the channel.
 fn settle_end(mut lo: Lowering, mut fx: Fx, record: clif::Value, sender: bool) {
     channels_end(mut lo, mut fx, record, sender, buffered: fn(mut lo1: Lowering, mut fx1: Fx) {})
 } settle_end

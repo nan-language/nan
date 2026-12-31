@@ -128,7 +128,7 @@ pub fn transfer(
     owner: Value,
 ) -> bool {
     match path {
-        "task::Cown" => cowns::transfer(lo, fx, ty, address, lift),
+        "task::Cown" => cowns::transfer(lo, fx, ty, address, lift, owner),
         "task::Sender" | "task::Receiver" => {
             channels::transfer(lo, fx, path, ty, address, lift, owner)
         }

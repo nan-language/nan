@@ -167,6 +167,68 @@ fn charge_returns(world: host::World, zero: u32) fails task::Cancelled uses wait
     world.log.info("charge after", value: after)
 } charge_returns
 
+/// What a supervisor hands a domain: values it owns, handles it shares and the end of a channel.
+struct Handed {
+    message: mem::Bytes
+    flag: mem::Shared[core::atomic::AtomicBool]
+    store: task::Cown[mem::List[u64]]
+    queue: task::Receiver[mem::Bytes]
+} Handed
+
+fn handed(alloc: mem::Alloc, world: host::World, zero: u32) -> bool fails task::Cancelled uses wait {
+    let flag = mem::Shared.of(core::atomic::AtomicBool.of(false), alloc: alloc)
+    let store = task::Cown.of(mem::List[u64].empty(alloc), alloc)
+    let channel = task::Channel[mem::Bytes].bounded(4, alloc: alloc)
+    let sender = channel.sender
+    for _ in 0..<3u32 {
+        discard attempt await sender.send(mem::Bytes.zeroed(1_000, alloc: alloc))
+    }
+    let given = Handed(message: mem::Bytes.zeroed(1_000, alloc: alloc), flag: flag.share(), store: store.share(), queue: take channel.receiver)
+    let outcome = try await sys::Domain.run(fn[take given]() fails task::Cancelled uses wait {
+        var held = given
+        held.flag.contents().store(true)
+        let values = held.store.share()
+        await when mut values {
+            mut values.push(1)
+        }
+        let received = try await mut held.queue.receive()
+        let arena = mem::Arena[u32].empty(alloc)
+        discard arena.push(zero)
+        discard ratio(u32.saturate(held.message.len()), items: zero)
+        discard received
+    }, exec: world.exec, alloc: world.alloc)
+    return trapped(outcome) and flag.is_unique() and flag.contents().load()
+} handed
+
+fn handed_returns(world: host::World, zero: u32) fails task::Cancelled uses wait {
+    let budget = world.alloc.split(10_000_000)
+    defer take budget.close()
+    let ended = try await handed(budget.alloc(), world: world, zero: zero)
+    world.log.info("handed trapped", value: ended)
+    world.log.info("handed charge", value: budget.charged())
+} handed_returns
+
+fn handle_returns(world: host::World, zero: u32) fails task::Cancelled uses wait {
+    let alloc = world.alloc
+    let exec = world.exec
+    let channel = task::Channel[u32].bounded(1, alloc: alloc)
+    let sender = channel.sender
+    var receiver = channel.receiver
+    let outcome = try await sys::Domain.run(fn[take sender]() fails task::Cancelled uses wait {
+        let shared = mem::Shared.of(take sender, alloc)
+        let lent = shared.share()
+        let back = try await sys::Domain.run(fn[take lent]() -> mem::Shared[task::Sender[u32]] {
+            return lent
+        }, exec, alloc)
+        discard shared
+        discard ratio(1, items: zero)
+        discard back
+    }, exec, alloc)
+    world.log.info("handle trapped", value: trapped(outcome))
+    let ended = try await mut receiver.receive()
+    world.log.info("handle ended", value: ended.is_none())
+} handle_returns
+
 fn revoked_out(world: host::World, zero: u32) fails task::Cancelled uses wait {
     let channel = task::Channel[sys::Fs].bounded(1, alloc: world.alloc)
     let sender = channel.sender
@@ -326,6 +388,8 @@ fn main(take world: host::World) fails task::Cancelled uses wait {
     try await lists_outlive(world)
     try await cown_grows(world)
     try await charge_returns(world, zero: 0)
+    try await handed_returns(world, zero: 0)
+    try await handle_returns(world, zero: 0)
     try await revoked_out(world, zero: 0)
     try await budget_out(world, zero: 0)
     try await results_outlive(world)

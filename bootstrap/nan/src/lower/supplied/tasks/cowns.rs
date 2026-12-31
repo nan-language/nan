@@ -1,8 +1,8 @@
 //! Cowns and `await when`.
 //!
-//! A cown's record is its count of handles, its rank, whether it is poisoned, its lock, whether
-//! an `await when` holds it, the first and last of the requests waiting for it, its reach, then
-//! its value. A request is a node on the requesting task's stack: the task, the next request,
+//! A cown is a handle of a shared record, which then holds its rank, whether it is poisoned, its
+//! lock, whether an `await when` holds it, the first and last of the requests waiting for it,
+//! then its value. A request is a node on the requesting task's stack: the task, the next request,
 //! whether the cown was granted to it and whether it waits in the cown's queue. The cowns an
 //! `await when` holds are its count, then for each cown its record, the address of its value and
 //! the walk moving its value; its requests follow on its stack, one per cown in the same order,
@@ -16,21 +16,22 @@ use super::super::super::body::{Body, Held};
 use super::super::super::fx::{Fx, PTR};
 use super::super::super::runtime::{Routine, settle, state, tasks};
 use super::super::super::stack::{At, Family, Kind, Site};
-use super::super::super::{Glue, Lowering, transfer, trap};
+use super::super::super::{Glue, Lowering, shares, transfer, trap};
 use super::super::Supply;
 use crate::check::ty::Ty;
 use crate::nir::{Operand, Region, Value as NirValue};
 
 mod cown {
-    pub const COUNT: u64 = 0;
-    pub const RANK: u64 = 8;
-    pub const POISONED: u64 = 16;
-    pub const LOCK: u64 = 24;
-    pub const HOLDER: u64 = 32;
-    pub const HEAD: u64 = 40;
-    pub const TAIL: u64 = 48;
-    pub const REACH: u64 = 56;
-    pub const VALUE: u64 = 64;
+    use super::super::super::super::shares;
+
+    pub const REACH: u64 = shares::REACH;
+    pub const RANK: u64 = shares::HEADER;
+    pub const POISONED: u64 = RANK + 8;
+    pub const LOCK: u64 = POISONED + 8;
+    pub const HOLDER: u64 = LOCK + 8;
+    pub const HEAD: u64 = HOLDER + 8;
+    pub const TAIL: u64 = HEAD + 8;
+    pub const VALUE: u64 = TAIL + 8;
 }
 
 /// The offsets of the words of a cown an `await when` holds, after the count.
@@ -72,12 +73,10 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             let zero = fx.ptr(0);
             let header = fx.ptr(cown::VALUE);
             lo.call_routine(fx, Routine::Fill, &[record, zero, header]);
-            let one = fx.ptr(1);
-            fx.store(one, record, cown::COUNT);
-            let reach = tasks::current_domain(lo, fx);
-            fx.store(reach, record, cown::REACH);
+            shares::begin(lo, fx, record);
             let state_address = lo.state(fx);
             let ranks = fx.offset(state_address, state::RANKS);
+            let one = fx.ptr(1);
             let rank = super::super::super::runtime::fetch_add(fx, ranks, one);
             let rank = fx.b.ins().iadd_imm_s(rank, 1);
             fx.store(rank, record, cown::RANK);
@@ -88,37 +87,35 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             supply.done(lo, fx);
         }
         "share" => {
-            let record = fx.load(PTR, supply.param(0).address(), 0);
-            let count = fx.offset(record, cown::COUNT);
-            let one = fx.ptr(1);
-            super::super::super::runtime::fetch_add(fx, count, one);
+            let handle = fx.load(PTR, supply.param(0).address(), 0);
+            shares::share(fx, handle);
             let sret = supply.sret.expect("a cown handle's address");
-            fx.store(record, sret, 0);
+            fx.store(handle, sret, 0);
             supply.done(lo, fx);
         }
         member => panic!("no lowering of task::Cown.{member}"),
     }
 }
 
-/// Releases a cown handle: the last one releases the value of a cown not poisoned, and frees
-/// the cown.
+/// Releases a cown handle, the last one releasing the cown.
 pub fn release(lo: &mut Lowering, fx: &mut Fx, ty: &Ty, address: Value) {
     let value_ty = ty.type_arg(0).cloned().expect("a cown's value type");
-    let record = fx.load(PTR, address, 0);
-    let count = fx.offset(record, cown::COUNT);
-    let minus = fx.ptr(u64::MAX);
-    let previous = super::super::super::runtime::fetch_add(fx, count, minus);
-    let last = fx.b.ins().icmp_imm_s(IntCC::Equal, previous, 1);
-    fx.when(last, |fx| {
-        let poisoned = fx.load(PTR, record, cown::POISONED);
-        let healthy = fx.b.ins().icmp_imm_s(IntCC::Equal, poisoned, 0);
-        fx.when(healthy, |fx| {
-            let at = value_at(lo, &value_ty);
-            let value = fx.offset(record, at);
-            lo.release(fx, &value_ty, value);
-            lo.call_routine(fx, Routine::Free, &[record]);
-        });
+    let handle = fx.load(PTR, address, 0);
+    let record = shares::release(lo, fx, handle);
+    let last = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+    fx.when(last, |fx| release_record(lo, fx, &value_ty, record));
+}
+
+/// Releases the value of a cown without handles unless it is poisoned, and frees the cown.
+fn release_record(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, record: Value) {
+    let poisoned = fx.load(PTR, record, cown::POISONED);
+    let healthy = fx.b.ins().icmp_imm_s(IntCC::Equal, poisoned, 0);
+    fx.when(healthy, |fx| {
+        let at = value_at(lo, value_ty);
+        let value = fx.offset(record, at);
+        lo.release(fx, value_ty, value);
     });
+    lo.call_routine(fx, Routine::Free, &[record]);
 }
 
 /// The address of the words of the cown at an index of those an `await when` holds.
@@ -196,15 +193,30 @@ pub fn poison(lo: &mut Lowering, fx: &mut Fx, held: Value, domain: Value) {
     });
 }
 
-/// Moves a cown handle into another domain's reach: when the cown's reach widens, its record
-/// follows, and its value, holdings raised to the new reach, when no `await when` holds it and it
-/// is not poisoned; an `await when` holding it moves the value as it releases the cown.
-pub fn transfer(lo: &mut Lowering, fx: &mut Fx, ty: &Ty, address: Value, lift: Value) {
+/// Moves a cown handle into another domain's reach: it passes to `owner`, and when the cown's
+/// reach widens, its record follows, and its value, holdings raised to the new reach, when no
+/// `await when` holds it and it is not poisoned; an `await when` holding it moves the value as
+/// it releases the cown.
+pub fn transfer(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    ty: &Ty,
+    address: Value,
+    lift: Value,
+    owner: Value,
+) {
     let value_ty = ty.type_arg(0).cloned().expect("a cown's value type");
+    let settled_ty = value_ty.clone();
+    let settling = shares::settling(lo, fx, ty, move |lo, fx, record| {
+        release_record(lo, fx, &settled_ty, record);
+    });
+    shares::own(lo, fx, address, owner, settling);
     let lift = transfer::whole(fx, lift);
     let lifting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, lift, 0);
     fx.when(lifting, |fx| {
-        let record = fx.load(PTR, address, 0);
+        let handle = fx.load(PTR, address, 0);
+        shares::widens(lo, fx, handle, lift, settling);
+        let record = shares::record(fx, handle);
         let lock = fx.offset(record, cown::LOCK);
         lo.call_routine(fx, Routine::Lock, &[lock]);
         let reach = fx.load(PTR, record, cown::REACH);
@@ -447,7 +459,8 @@ pub fn when(
     for access in accesses {
         let (held, nty) = body.operand(access);
         let handle = super::address_of(body.lo, body.fx, nty.ty(), held);
-        cowns.push(body.fx.load(PTR, handle, 0));
+        let handle = body.fx.load(PTR, handle, 0);
+        cowns.push(shares::record(body.fx, handle));
         values.push(nty.ty().type_arg(0).cloned().expect("a cown's value type"));
     }
     for (index, first) in cowns.iter().enumerate() {

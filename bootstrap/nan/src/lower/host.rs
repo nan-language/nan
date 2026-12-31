@@ -70,7 +70,7 @@ pub fn run_entry(
     args.extend_from_slice(landing);
     fx.b.ins().call(reference, &args);
     let env_size = fx.ptr(layout.size.max(8));
-    let env = lo.call_routine(fx, Routine::TaskEnv, &[env_size])[0];
+    let env = lo.call_routine(fx, Routine::HeldAlloc, &[env_size])[0];
     lo.copy(fx, env, world, layout.size, layout.align);
     let glue_ref = lo.func_ref(fx, glue);
     let glue_address = fx.b.ins().func_addr(PTR, glue_ref);

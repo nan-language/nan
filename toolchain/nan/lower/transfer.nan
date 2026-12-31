@@ -1,4 +1,4 @@
-//! Transfer: what moving a value into another domain's reach does: its allocations in chunks that domains nested in the target own pass to it, or, when the value moves itself, those only it points to are copied into the target when others share their chunks, its holdings pass to their new owner, and storage several handles reach records its reach, the innermost domain enclosing every domain reaching it, which a walk enters only when it widens, passing its allocations without a copy.
+//! Transfer: what moving a value into another domain's reach does, where a value leaves a domain or a task of a nested domain takes one: its allocations in chunks that domains nested in the target own pass to it, or, when the value moves itself, those only it points to are copied into the target when others share their chunks, also from the chunks of a domain the target is nested in, its holdings pass to their new owner, and storage several handles reach records its reach, the innermost domain enclosing every domain reaching it, which a walk enters only when it widens, passing its allocations without a copy.
 
 /// The owner of holdings that leaves every holding as it is.
 const TRANSFER_KEEP: i64 = -1
@@ -118,13 +118,16 @@ fn call_walker(mut lo: Lowering, mut fx: Fx, walker: clif::Value, args: Slice[cl
     return mut lo.call_code(mut fx, signature: transfer_signature(fx.alloc), code: walker, args, stack: None)
 } call_walker
 
-/// Moves the captures of the task closure a function value at an address holds, through the
-/// walk its environment names; as the walk of the calling function's own `task fn` parameter at
-/// `own` when given, for stack limits.
+/// Moves the environment of the task closure a function value at an address holds, a runtime
+/// record its domain holds, and its captures, through the walk the environment names; as the
+/// walk of the calling function's own `task fn` parameter at `own` when given, for stack
+/// limits.
 fn move_captures(mut lo: Lowering, mut fx: Fx, function: clif::Value, lift: clif::Value, owner: clif::Value, own: Option[usize]) {
     let env = mut fx.load(PTR, addr: function, offset: 8)
     let has_env = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: env, y: 0)
     mut fx.if_true(has_env, then: fn[mut lo](mut then_fx: Fx) {
+        let holding = holdings_of_record(mut then_fx, address: env)
+        rehome_holding(mut lo, fx: mut then_fx, holding, owner)
         let walker = mut then_fx.load(PTR, addr: env, offset: 0)
         let walks = mut then_fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: walker, y: 0)
         mut then_fx.if_true(walks, then: fn[mut lo](mut walk_fx: Fx) {
@@ -162,6 +165,15 @@ fn transfer_relocate(mut lo: Lowering, mut fx: Fx, at: clif::Value, lift: clif::
     })
 } transfer_relocate
 
+/// The target of a value that a task of a domain takes from a channel or storage of a reach: the
+/// domain, which the value moves itself to, or zero when the reach is the domain.
+fn transfer_taking(mut fx: Fx, reach: clif::Value, domain: clif::Value) -> clif::Value {
+    let same = mut fx.b.icmp(clif::IntCC.Equal, x: reach, y: domain)
+    let target = transfer_copying(mut fx, domain)
+    let none = mut fx.ptr(0)
+    return mut fx.b.select(same, x: none, y: target)
+} transfer_taking
+
 /// The target of a value moving itself to a domain.
 fn transfer_copying(mut fx: Fx, domain: clif::Value) -> clif::Value {
     return mut fx.b.bor_imm_s(domain, y: TRANSFER_COPY)
@@ -174,14 +186,19 @@ fn transfer_whole(mut fx: Fx, lift: clif::Value) -> clif::Value {
 
 /// Passes the holding a word at an address names to `owner` unless it is `TRANSFER_KEEP`.
 fn rehome(mut lo: Lowering, mut fx: Fx, address: clif::Value, owner: clif::Value) {
+    let holding = mut fx.load(PTR, addr: address, offset: 0)
+    rehome_holding(mut lo, mut fx, holding, owner)
+} rehome
+
+/// Passes a holding to `owner` unless it is `TRANSFER_KEEP`.
+fn rehome_holding(mut lo: Lowering, mut fx: Fx, holding: clif::Value, owner: clif::Value) {
     let moves = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: owner, y: TRANSFER_KEEP)
     mut fx.if_true(moves, then: fn[mut lo](mut then_fx: Fx) {
-        let holding = mut then_fx.load(PTR, addr: address, offset: 0)
         var rehome_args = Array[clif::Value, 2].filled(holding)
         rehome_args[1] = owner
         discard mut lo.call_routine(mut then_fx, routine: Routine.Rehome, args: rehome_args.view())
     })
-} rehome
+} rehome_holding
 
 /// The owner raising the holdings in storage whose reach is a domain.
 fn transfer_raised(mut fx: Fx, reach: clif::Value) -> clif::Value {

@@ -489,6 +489,19 @@ pub fn within(fx: &mut Fx, inner: Value, outer: Value) -> Value {
     fx.b.ins().icmp(IntCC::Equal, found, outer)
 }
 
+/// Whether a domain, or zero for none, ends by settlement when it is abandoned: whether it is
+/// nested in another.
+pub fn settles(fx: &mut Fx, domain: Value) -> Value {
+    let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, domain, 0);
+    let parent = fx.choose(
+        present,
+        &[PTR],
+        |fx| vec![fx.load(PTR, domain, domain::PARENT)],
+        |fx| vec![fx.ptr(0)],
+    )[0];
+    fx.b.ins().icmp_imm_s(IntCC::NotEqual, parent, 0)
+}
+
 /// Whether a domain is nested in `outer`, `outer` itself excluded.
 pub fn nested_in(fx: &mut Fx, inner: Value, outer: Value) -> Value {
     let differ = fx.b.ins().icmp(IntCC::NotEqual, inner, outer);

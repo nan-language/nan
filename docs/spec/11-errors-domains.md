@@ -511,7 +511,7 @@ pub closed enum TrapKind derives Copy, Eq, Render {
 `sys::Domain.run` runs `body` on `exec` as the first task of a new domain D. The calling task waits until D ends: once its first task and every other task of D have ended, or once D, abandoned, is settled and freed.
 
 - A [task closure](16-concurrency.md#task-closures) passed as `body` captures by `take` and Copy only ([lending](16-concurrency.md#lending)).
-- Before D starts, the calling task draws through `alloc`, which names D's [cell](#domain-memory), the first task's stack, which belongs to D, and the storage of D's trap report, which belongs to the caller's domain; when `alloc` cannot supply them, the call traps (`trap.exhausted`) in the caller's domain. Other tasks of D draw their stacks as [joins](16-concurrency.md#joins) states. When `run` returns `Ok` or fails, it frees that storage before it returns; on `Err` the storage belongs to the returned `sys::Trap` and is freed when that value is released.
+- Before D starts, the calling task draws through `alloc`, which names D's [cell](#domain-memory), the first task's stack, which belongs to D, and the storage of D's trap report, which belongs to the caller's domain. The storage of the report that `alloc` cannot supply is drawn through the cell of the caller's domain, and the call traps in that domain (`trap.exhausted`) when that cell cannot supply it either. When `alloc` cannot supply the stack, `trap.exhausted` abandons D before its first task starts, which then never does, and the trap report locates the call. Other tasks of D draw their stacks as [joins](16-concurrency.md#joins) states. When `run` returns `Ok` or fails, it frees that storage before it returns; on `Err` the storage belongs to the returned `sys::Trap` and is freed when that value is released.
 - When `body` returns t, `run` returns `Ok(t)`. When it fails with e, `run` fails with e.
 - When `exec` is stale, `run` starts no task and fails at once with the cancellation of E ([revocation](14-authority.md#revocation)).
 - When D is abandoned, `run` returns `Err(trap)` after settlement and freeing. `trap.kind()` is the variant of `sys::TrapKind` whose name is the trap kind's condition in PascalCase (`DivisionByZero` for `trap.division-by-zero`), and rendering `trap` writes its trap report.
@@ -554,6 +554,28 @@ test zero_items_is_contained for contained_per_item {
     let share = try await contained_per_item(10, items: 0, exec: world.exec, alloc: world.alloc)
     expect share == None
 } zero_items_is_contained
+```
+
+```nan
+/// The kind of the trap that ends a body run in a domain drawing through a budget of `limit` bytes, if one does.
+pub fn ending(limit: usize, exec: task::Executor, alloc: mem::Alloc) -> Option[sys::TrapKind] fails task::Cancelled uses wait {
+    let budget = alloc.split(limit)
+    defer take budget.close()
+    let outcome = try await sys::Domain.run(fn() {
+    }, exec, alloc: budget.alloc())
+    let Err(trap) = outcome else {
+        return None
+    }
+    return Some(trap.kind())
+} ending
+
+test small_budget_starts_no_body for ending {
+    let world = testing::world()
+    let small = try await ending(0, exec: world.exec, alloc: world.alloc)
+    let enough = try await ending(1_048_576, exec: world.exec, alloc: world.alloc)
+    expect small == Some(sys::TrapKind.Exhausted)
+    expect enough == None
+} small_budget_starts_no_body
 ```
 
 ```nan

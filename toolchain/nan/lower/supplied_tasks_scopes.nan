@@ -68,7 +68,7 @@ fn scopes_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             let child = supply.param(1).address_value()
             var stack: Option[clif::Value] = None
             if supply.path.as_str() == "task::Scope.spawn_sized" {
-                stack = Some(sized_stack(mut lo, mut fx, size: supply.param(2).scalar_value()))
+                stack = Some(supply.param(2).scalar_value())
             }
             let handle = spawn_child(mut lo, mut fx, scope_record, child, child_ty, scope_fails: None, stack)
             let Some(sret) = supply.sret else {
@@ -103,11 +103,10 @@ fn spawn_at(mut body: Body, mut lo: Lowering, mut fx: Fx, operands: Slice[nir::O
     var stack: Option[clif::Value] = None
     if operands.len() == 3 {
         let size = mut body.operand(mut lo, mut fx, operand: operands[2])
-        let given = match size.nty {
+        stack = Some(match size.nty {
             nir::NTy.Owned(_) => size.held.scalar_value()
             else => mut fx.load(PTR, addr: size.held.address_value(), offset: 0)
-        }
-        stack = Some(sized_stack(mut lo, mut fx, size: given))
+        })
     }
     let handle = spawn_child(mut lo, mut fx, scope_record, child: child_address, child_ty, scope_fails, stack)
     let slot = mut fx.slot(8, align: 8)
@@ -485,6 +484,19 @@ fn start_task(
     end: Option[object::FuncId],
     done: Option[object::FuncId],
     ) -> clif::Value {
+    let record = draw_task(mut lo, mut fx, fn_ty, function, cell, domain, region_record, stack)
+    let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: record, y: 0)
+    mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
+        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
+    })
+    prepare_task(mut lo, mut fx, fn_ty, record, exec, owner, end, done)
+    return record
+} start_task
+
+/// The record of a new task for a `task fn` value of a type held at an address, in a region, its
+/// stack drawn through a cell for a domain, of `stack` usable bytes or else of the size its type
+/// gives; zero when they cannot be drawn.
+fn draw_task(mut lo: Lowering, mut fx: Fx, fn_ty: ty::FnTy, function: clif::Value, cell: clif::Value, domain: clif::Value, region_record: clif::Value, stack: Option[clif::Value]) -> clif::Value {
     let storage = scopes_storage(mut lo, fn_ty)
     let entry = scopes_entry_glue(mut lo, fn_ty)
     let entry_ref = mut lo.func_ref(mut fx, id: entry)
@@ -506,11 +518,13 @@ fn start_task(
     spawn_args[7] = region_record
     let record_values = mut lo.call_routine(mut fx, routine: Routine.Spawn, args: spawn_args.view())
     expect record_values.len() == 1
-    let record = record_values[0]
-    let missing = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: record, y: 0)
-    mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
-        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
-    })
+    return record_values[0]
+} draw_task
+
+/// Makes the record of a new task running a `task fn` value of a type ready to run on an
+/// executor, owned by a construct or domain record.
+fn prepare_task(mut lo: Lowering, mut fx: Fx, fn_ty: ty::FnTy, record: clif::Value, exec: clif::Value, owner: clif::Value, end: Option[object::FuncId], done: Option[object::FuncId]) {
+    let storage = scopes_storage(mut lo, fn_ty)
     let failure = mut fx.b.iadd_imm_s(record, y: i64.from_bits(TASK_SIZE + storage.failure_at))
     mut fx.store(failure, addr: record, offset: TASK_FAILURE)
     mut fx.store(owner, addr: record, offset: TASK_OWNER)
@@ -537,8 +551,7 @@ fn start_task(
         let release_address = mut fx.b.func_addr(PTR, func_ref: release_ref)
         mut fx.store(release_address, addr: record, offset: TASK_RESULT_RELEASE)
     }
-    return record
-} start_task
+} prepare_task
 
 /// Records in a task's record the executor it runs on, with that executor's share and serial
 /// executor.

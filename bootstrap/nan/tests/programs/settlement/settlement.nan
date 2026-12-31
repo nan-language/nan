@@ -229,6 +229,35 @@ fn handle_returns(world: host::World, zero: u32) fails task::Cancelled uses wait
     world.log.info("handle ended", value: ended.is_none())
 } handle_returns
 
+/// Hands a message and the end of a channel to domains whose first stack passes their budget, then one no address space holds.
+fn refused_returns(world: host::World) fails task::Cancelled uses wait {
+    let budget = world.alloc.split(1_000_000)
+    defer take budget.close()
+    let alloc = budget.alloc()
+    let channel = task::Channel[u32].bounded(1, alloc: world.alloc)
+    let sender = channel.sender
+    var receiver = channel.receiver
+    var sizes = Array[usize, 2].filled(10_000_000)
+    sizes[1] = 18_446_744_073_709_551_615
+    for size in sizes {
+        let message = mem::Bytes.zeroed(1_000, alloc: alloc)
+        let end = sender.split()
+        let outcome = try await sys::Domain.run_sized(fn[take message, take end]() {
+            discard message
+            discard end
+        }, stack: size, exec: world.exec, alloc: alloc)
+        let exhausted = match outcome {
+            Ok(_) => false
+            Err(trap) => trap.kind() == sys::TrapKind.Exhausted
+        }
+        world.log.info("refused exhausted", value: exhausted)
+        world.log.info("refused charge", value: budget.charged())
+    }
+    discard sender
+    let ended = try await mut receiver.receive()
+    world.log.info("refused ended", value: ended.is_none())
+} refused_returns
+
 fn revoked_out(world: host::World, zero: u32) fails task::Cancelled uses wait {
     let channel = task::Channel[sys::Fs].bounded(1, alloc: world.alloc)
     let sender = channel.sender
@@ -390,6 +419,7 @@ fn main(take world: host::World) fails task::Cancelled uses wait {
     try await charge_returns(world, zero: 0)
     try await handed_returns(world, zero: 0)
     try await handle_returns(world, zero: 0)
+    try await refused_returns(world)
     try await revoked_out(world, zero: 0)
     try await budget_out(world, zero: 0)
     try await results_outlive(world)

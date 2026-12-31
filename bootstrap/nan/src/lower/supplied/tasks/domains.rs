@@ -17,19 +17,8 @@ use super::super::super::runtime::{Routine, holdings, report};
 use super::super::super::{Glue, Lowering, transfer};
 use super::super::Supply;
 use super::super::mem::lists::fn_param;
+use super::scopes;
 use crate::check::ty::Ty;
-
-/// The largest stack the address space of an `x86_64` process holds.
-const MOST_STACK: i64 = 1 << 47;
-
-/// A stack size a call gives, trapping as exhausted when no address space holds it.
-pub fn sized_stack(lo: &mut Lowering, fx: &mut Fx, stack: Value) -> Value {
-    let huge =
-        fx.b.ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThan, stack, MOST_STACK);
-    fx.when(huge, |fx| report::raise_kind(lo, fx, "trap.exhausted"));
-    stack
-}
 
 /// The domain word of an abandoner whose run prepares its domain.
 const PENDING: i64 = 1;
@@ -136,16 +125,8 @@ fn trigger(lo: &mut Lowering, fx: &mut Fx, fields: &Abandoner) {
         fx.b.ins()
             .icmp_imm_s(IntCC::UnsignedGreaterThan, record, PENDING);
     fx.when(running, |fx| {
-        let flag = fx.offset(record, domain::ABANDONED);
-        let live = fx.ptr(0);
-        let seen =
-            fx.b.ins()
-                .atomic_cas(MemFlagsData::trusted(), flag, live, one);
-        let first = fx.b.ins().icmp_imm_s(IntCC::Equal, seen, 0);
-        fx.when(first, |fx| {
-            let trap = fx.load(PTR, record, domain::TRAP);
-            let kind = fx.ptr(super::super::super::trap::kind_number("trap.abandoned") as u64);
-            lo.call_routine(fx, Routine::TrapReport, &[kind, trap]);
+        let begun = abandon(lo, fx, record, "trap.abandoned");
+        fx.when(begun, |fx| {
             let lock = fx.offset(record, domain::LOCK);
             lo.call_routine(fx, Routine::Lock, &[lock]);
             let waiter = fx.load(PTR, record, domain::WAITER);
@@ -156,10 +137,28 @@ fn trigger(lo: &mut Lowering, fx: &mut Fx, fields: &Abandoner) {
     lo.call_routine(fx, Routine::Unlock, &[fields.lock]);
 }
 
+/// Abandons a domain from outside its tasks, unless its first task has ended or it is abandoned
+/// already: its trap report, of `kind`, locates the running call. Whether it abandoned it.
+fn abandon(lo: &mut Lowering, fx: &mut Fx, record: Value, kind: &str) -> Value {
+    let flag = fx.offset(record, domain::ABANDONED);
+    let live = fx.ptr(0);
+    let one = fx.ptr(1);
+    let seen =
+        fx.b.ins()
+            .atomic_cas(MemFlagsData::trusted(), flag, live, one);
+    let begun = fx.b.ins().icmp_imm_s(IntCC::Equal, seen, 0);
+    fx.when(begun, |fx| {
+        let trap = fx.load(PTR, record, domain::TRAP);
+        let kind = fx.ptr(super::super::super::trap::kind_number(kind) as u64);
+        lo.call_routine(fx, Routine::TrapReport, &[kind, trap]);
+    });
+    begun
+}
+
 /// `sys::Domain.run(body, exec, alloc)`: runs `body` as the first task of a new domain nested in
 /// the caller's and waits for it to end, or once a trap abandons it, for its settlement; when
 /// `sized`, as `sys::Domain.run_sized(body, stack, exec, alloc)`, on a stack of `stack` usable
-/// bytes, trapping exhausted when no address space holds one. Through an abandoner, the
+/// bytes. Through an abandoner, the
 /// operation's receiver, as `sys::Abandoner.run` and `run_sized`: a second run at once traps
 /// with `trap.duplicate-access`, and the abandoner's `trigger` abandons the domain.
 fn run(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, sized: bool, through: bool) {
@@ -177,7 +176,7 @@ fn run(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, sized: bool, through: bo
     let exec = fx.load(PTR, supply.param(1 + given).address(), 0);
     let cell = fx.load(PTR, supply.param(2 + given).address(), 0);
     let caller_domain = tasks::current_domain(lo, fx);
-    let stack = sized.then(|| sized_stack(lo, fx, supply.param(body + 1).scalar()));
+    let stack = sized.then(|| supply.param(body + 1).scalar());
     let abandoner = through.then(|| {
         let fields = Abandoner::at(lo, fx, supply, supply.param(0).address());
         claim(lo, fx, &fields);
@@ -274,12 +273,13 @@ pub struct Nested {
 
 /// Runs the `task fn` value of a type held at `function` on an executor as the first task of a
 /// new domain nested in the running task's, its stack, of `stack` usable bytes or else of the
-/// size its type gives, and its trap record drawn through a cell, the domain's cell, and waits until that task
-/// and every other task of the domain have ended or a trap abandons the domain; the spawn is a
-/// scheduling point when `point` holds.
+/// size its type gives, and its trap record drawn through a cell, the domain's cell, the record
+/// through the caller's when that one cannot supply it, and waits until that task and every other
+/// task of the domain have ended or a trap abandons the domain; the spawn is a scheduling point
+/// when `point` holds. A stack that cannot be drawn abandons the domain before its first task
+/// starts, which then never does, its trap report locating the run's call.
 /// Through a claimed abandoner, the domain is the one it runs until the wait ends, and an
-/// abandoner triggered already abandons it before its first task starts, which then never does,
-/// its trap report locating the run's call.
+/// abandoner triggered already abandons it in the same way.
 #[allow(clippy::too_many_arguments)]
 pub fn run_nested(
     lo: &mut Lowering,
@@ -296,6 +296,17 @@ pub fn run_nested(
     let size = fx.ptr(report::TRAP_RECORD);
     let align = fx.ptr(8);
     let trap = lo.call_routine(fx, Routine::AllocIn, &[cell, size, align, caller_domain])[0];
+    let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, trap, 0);
+    let trap = fx.choose_in(
+        lo,
+        drawn,
+        &[PTR],
+        |_, _| vec![trap],
+        |lo, fx| {
+            let own = fx.load(PTR, caller_domain, domain::CELL);
+            lo.call_routine(fx, Routine::AllocIn, &[own, size, align, caller_domain])
+        },
+    )[0];
     let record_size = fx.ptr(domain::SIZE);
     let record = lo.record_alloc(fx, record_size);
     let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
@@ -329,26 +340,27 @@ pub fn run_nested(
     }
     let end = domain_end(lo);
     let start = |lo: &mut Lowering, fx: &mut Fx| {
-        let first = super::scopes::start_task(
+        let first = scopes::draw_task(lo, fx, body_ty, function, cell, record, region, stack);
+        let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, first, 0);
+        fx.choose_in(
             lo,
-            fx,
-            body_ty,
-            function,
-            exec,
-            cell,
-            record,
-            region,
-            record,
-            stack,
-            Some(end),
-            None,
+            drawn,
+            &[],
+            |lo, fx| {
+                scopes::prepare_task(lo, fx, body_ty, first, exec, record, Some(end), None);
+                match point {
+                    true => tasks::spawned(lo, fx, first),
+                    false => {
+                        lo.call_routine(fx, Routine::Wake, &[first]);
+                    }
+                }
+                Vec::new()
+            },
+            |lo, fx| {
+                abandon(lo, fx, record, "trap.exhausted");
+                Vec::new()
+            },
         );
-        match point {
-            true => tasks::spawned(lo, fx, first),
-            false => {
-                lo.call_routine(fx, Routine::Wake, &[first]);
-            }
-        }
         first
     };
     let first = match abandoner {
@@ -364,11 +376,7 @@ pub fn run_nested(
                 latched,
                 &[PTR],
                 |lo, fx| {
-                    let one = fx.ptr(1);
-                    fx.store(one, record, domain::ABANDONED);
-                    let kind =
-                        fx.ptr(super::super::super::trap::kind_number("trap.abandoned") as u64);
-                    lo.call_routine(fx, Routine::TrapReport, &[kind, trap]);
+                    abandon(lo, fx, record, "trap.abandoned");
                     vec![fx.ptr(0)]
                 },
                 |lo, fx| vec![start(lo, fx)],

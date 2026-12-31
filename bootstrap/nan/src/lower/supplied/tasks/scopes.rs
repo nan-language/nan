@@ -70,8 +70,8 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             let child_ty = fn_param(supply, 1);
             let scope_record = fx.load(PTR, supply.param(0).address(), 0);
             let child = supply.param(1).address();
-            let stack = (supply.path == "task::Scope.spawn_sized")
-                .then(|| super::domains::sized_stack(lo, fx, supply.param(2).scalar()));
+            let stack =
+                (supply.path == "task::Scope.spawn_sized").then(|| supply.param(2).scalar());
             let join = spawn_child(lo, fx, scope_record, child, &child_ty, None, stack);
             let sret = supply.sret.expect("a join handle's address");
             fx.store(join, sret, 0);
@@ -96,11 +96,10 @@ pub fn spawn_at(body: &mut Body, operands: &[Operand]) -> Held {
     let child = super::address_of(body.lo, body.fx, child_nty.ty(), child);
     let stack = operands.get(2).map(|operand| {
         let (stack, stack_nty) = body.operand(operand);
-        let stack = match stack_nty {
+        match stack_nty {
             NTy::Owned(_) => stack.scalar(),
             _ => body.fx.load(PTR, stack.address(), 0),
-        };
-        super::domains::sized_stack(body.lo, body.fx, stack)
+        }
     });
     let join = spawn_child(
         body.lo,
@@ -425,7 +424,28 @@ pub fn start_task(
     end: Option<FuncId>,
     done: Option<FuncId>,
 ) -> Value {
-    let (failure_at, extra) = storage(lo, fn_ty);
+    let record = draw_task(lo, fx, fn_ty, function, cell, domain, region_record, stack);
+    let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
+    fx.when(missing, |fx| report::raise_kind(lo, fx, "trap.exhausted"));
+    prepare_task(lo, fx, fn_ty, record, exec, owner, end, done);
+    record
+}
+
+/// The record of a new task for a `task fn` value of a type held at an address, in a region, its
+/// stack drawn through a cell for a domain, of `stack` usable bytes or else of the size its type
+/// gives; zero when they cannot be drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_task(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    fn_ty: &FnTy,
+    function: Value,
+    cell: Value,
+    domain: Value,
+    region_record: Value,
+    stack: Option<Value>,
+) -> Value {
+    let (_, extra) = storage(lo, fn_ty);
     let glue = entry_glue(lo, fn_ty);
     let glue = lo.func_ref(fx, glue);
     let glue = fx.b.ins().func_addr(PTR, glue);
@@ -433,13 +453,27 @@ pub fn start_task(
     let env = fx.load(PTR, function, 8);
     let extra = fx.ptr(extra);
     let stack = stack.unwrap_or_else(|| fx.ptr(super::stack_size(fn_ty)));
-    let record = lo.call_routine(
+    lo.call_routine(
         fx,
         Routine::Spawn,
         &[glue, code, env, extra, stack, cell, domain, region_record],
-    )[0];
-    let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
-    fx.when(missing, |fx| report::raise_kind(lo, fx, "trap.exhausted"));
+    )[0]
+}
+
+/// Makes the record of a new task running a `task fn` value of a type ready to run on an
+/// executor, owned by a construct or domain record.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_task(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    fn_ty: &FnTy,
+    record: Value,
+    exec: Value,
+    owner: Value,
+    end: Option<FuncId>,
+    done: Option<FuncId>,
+) {
+    let (failure_at, _) = storage(lo, fn_ty);
     let failure =
         fx.b.ins()
             .iadd_imm_s(record, (task::SIZE + failure_at) as i64);
@@ -462,7 +496,6 @@ pub fn start_task(
         let release = fx.b.ins().func_addr(PTR, release);
         fx.store(release, record, task::RESULT_RELEASE);
     }
-    record
 }
 
 /// Records in a task's record the executor it runs on, with that executor's share and serial

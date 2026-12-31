@@ -733,7 +733,7 @@ fn lowered(dump: &[u8]) -> Result<Vec<(String, String)>, String> {
 
 /// The support routines the NaN toolchain lowers its own way on a host target, whose programs the
 /// harness compares by what they write instead.
-const OWN_ROUTINES: [&str; 18] = [
+const OWN_ROUTINES: [&str; 19] = [
     "_NScap_table_alloc",
     "_NScap_table_alloc_in",
     "_NScap_table_alloc_large",
@@ -752,6 +752,7 @@ const OWN_ROUTINES: [&str; 18] = [
     "_NStrap_overflow",
     "_NStrap_preempt",
     "_NStrap_raise",
+    "_NStrap_report",
 ];
 
 /// Compares the text of each function the final build of `program` lowers with the bootstrap's,

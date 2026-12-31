@@ -268,6 +268,9 @@ pub mod trap_record {
 pub const STACK: u64 = 65_536;
 pub const ENTRY_STACK: u64 = 67_108_864;
 
+/// The largest stack the address space of an `x86_64` process holds.
+const MOST_STACK: i64 = 1 << 47;
+
 /// The bytes a task's stack holds beyond its usable size for the support routines and C library
 /// functions that its calls of support routines run, whose use past the stub call bound the
 /// usable size does not count: a host target's, and a machine target's where the frames of its
@@ -725,19 +728,25 @@ fn own_stack_in(fx: &mut Fx, table: Value, code: Value, usable: Value) -> Value 
 /// `extra` bytes after it for the entry's result and failure, and a stack of `stack` usable
 /// bytes, or of the larger stack the entry's own `limits stack N` needs, with the routine
 /// reserve and any guard region, drawn through a cell for a domain, or mapped for the zero
-/// cell; zero when the stack cannot be drawn. The task starts with the running task's header
+/// cell; zero when the record or the stack cannot be drawn. The task starts with the running task's header
 /// and joins the list of live tasks.
 fn spawn(lo: &mut Lowering, fx: &mut Fx) {
     let params = fx.entry();
+    let refuse = |fx: &mut Fx| {
+        let zero = fx.ptr(0);
+        fx.b.ins().return_(&[zero]);
+    };
     let (glue, code, env, extra) = (params[0], params[1], params[2], params[3]);
     let (cell, domain, region) = (params[5], params[6], params[7]);
+    let huge =
+        fx.b.ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, params[4], MOST_STACK);
+    fx.when(huge, refuse);
     let usable = own_stack(lo, fx, code, params[4]);
     let size = fx.b.ins().iadd_imm_s(extra, task::SIZE as i64);
     let record = lo.record_alloc(fx, size);
     let failed = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
-    fx.when(failed, |fx| {
-        super::report::raise_kind(lo, fx, "trap.exhausted")
-    });
+    fx.when(failed, refuse);
     let reserve = reserve(lo, fx);
     let length = fx.b.ins().iadd(usable, reserve);
     let length = fx.b.ins().iadd_imm_s(length, (guard(lo) + 15) as i64);
@@ -746,8 +755,7 @@ fn spawn(lo: &mut Lowering, fx: &mut Fx) {
     let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, stack, 0);
     fx.when(missing, |fx| {
         lo.record_free(fx, record);
-        let zero = fx.ptr(0);
-        fx.b.ins().return_(&[zero]);
+        refuse(fx);
     });
     fx.store(stack, record, task::STACK);
     fx.store(length, record, task::STACK_SIZE);

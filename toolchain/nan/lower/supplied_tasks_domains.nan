@@ -1,8 +1,5 @@
 //! Domains: `sys::Domain.run` and `run_sized`, which run a body as the first task of a new domain, the same runs through a `sys::Abandoner`, which abandons the domain it runs on `trigger`, and the trap that abandons one. The body's captures pass to the domain; when the body returns or fails, its result or failure passes to the caller's domain with every holding the domain still owns, and the domain's other chunks are freed. An abandoner is its lock word, whether it was triggered, and the domain it runs: zero when it runs none, `ABANDONER_PENDING` while a run prepares its domain, and the domain's record otherwise.
 
-/// The largest stack the address space of an `x86_64` process holds.
-const MOST_STACK: i64 = 1 << 47
-
 /// The domain word of an abandoner whose run prepares its domain.
 const ABANDONER_PENDING: i64 = 1
 
@@ -81,15 +78,6 @@ fn trap_kind_item(lo: Lowering, ty: ty::Ty) -> ty::ItemId {
     return item
 } trap_kind_item
 
-/// A stack size a call gives, trapping exhausted when no address space holds it.
-fn sized_stack(mut lo: Lowering, mut fx: Fx, size: clif::Value) -> clif::Value {
-    let huge = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: size, y: MOST_STACK)
-    mut fx.if_true(huge, then: fn[mut lo](mut fx1: Fx) {
-        raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
-    })
-    return size
-} sized_stack
-
 /// The addresses of an abandoner's fields.
 struct AbandonerFields derives Copy {
     lock: clif::Value
@@ -122,14 +110,8 @@ fn abandoner_trigger(mut lo: Lowering, mut fx: Fx, fields: AbandonerFields) {
     let record = mut fx.load(PTR, addr: fields.domain, offset: 0)
     let running = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThan, x: record, y: ABANDONER_PENDING)
     mut fx.if_true(running, then: fn[mut lo](mut fx1: Fx) {
-        let flag = mut fx1.offset(record, offset: DOMAIN_ABANDONED)
-        let live = mut fx1.ptr(0)
-        let seen = mut fx1.b.atomic_cas(clif::MemFlags.owned(), p: flag, e: live, x: one)
-        let first_abandoning = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: seen, y: 0)
-        mut fx1.if_true(first_abandoning, then: fn[mut lo](mut fx2: Fx) {
-            let trap = mut fx2.load(PTR, addr: record, offset: DOMAIN_TRAP)
-            let kind = mut fx2.ptr(u64.fit(kind_number("trap.abandoned")))
-            discard mut lo.call_routine(mut fx2, routine: Routine.TrapReport, args: fx2.list2(kind, b: trap).view())
+        let begun = abandon_domain(mut lo, fx: mut fx1, record, kind_name: "trap.abandoned")
+        mut fx1.if_true(begun, then: fn[mut lo](mut fx2: Fx) {
             let lock = mut fx2.offset(record, offset: DOMAIN_LOCK)
             discard mut lo.call_routine(mut fx2, routine: Routine.Lock, args: Array[clif::Value, 1].filled(lock).view())
             let waiter = mut fx2.load(PTR, addr: record, offset: DOMAIN_WAITER)
@@ -139,6 +121,22 @@ fn abandoner_trigger(mut lo: Lowering, mut fx: Fx, fields: AbandonerFields) {
     })
     discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: Array[clif::Value, 1].filled(fields.lock).view())
 } abandoner_trigger
+
+/// Abandons a domain from outside its tasks, unless its first task has ended or it is abandoned
+/// already: its trap report, of `kind_name`, locates the running call. Whether it abandoned it.
+fn abandon_domain(mut lo: Lowering, mut fx: Fx, record: clif::Value, kind_name: Str) -> clif::Value {
+    let flag = mut fx.offset(record, offset: DOMAIN_ABANDONED)
+    let live = mut fx.ptr(0)
+    let one = mut fx.ptr(1)
+    let seen = mut fx.b.atomic_cas(clif::MemFlags.owned(), p: flag, e: live, x: one)
+    let begun = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: seen, y: 0)
+    mut fx.if_true(begun, then: fn[mut lo](mut fx1: Fx) {
+        let trap = mut fx1.load(PTR, addr: record, offset: DOMAIN_TRAP)
+        let kind = mut fx1.ptr(u64.fit(kind_number(kind_name)))
+        discard mut lo.call_routine(mut fx1, routine: Routine.TrapReport, args: fx1.list2(kind, b: trap).view())
+    })
+    return begun
+} abandon_domain
 
 /// Returns `Err` of the trap that abandoned the domain of a record, once it is settled and its
 /// record freed, with that of its first task when the domain closed first, when it is abandoned.
@@ -191,7 +189,7 @@ fn domains_run(mut lo: Lowering, mut fx: Fx, supply: Supply, sized: bool, throug
     let caller_domain = current_domain(mut lo, mut fx)
     var stack: Option[clif::Value] = None
     if sized {
-        stack = Some(sized_stack(mut lo, mut fx, size: supply.param(body + 1).scalar_value()))
+        stack = Some(supply.param(body + 1).scalar_value())
     }
     var abandoner: Option[AbandonerFields] = None
     if through {
@@ -272,15 +270,7 @@ struct Nested derives Copy {
 /// its trap report locating the run's call.
 fn run_nested(mut lo: Lowering, mut fx: Fx, body_ty: ty::FnTy, function: clif::Value, exec: clif::Value, cell: clif::Value, stack: Option[clif::Value], point: bool, abandoner: Option[AbandonerFields]) -> Nested {
     let caller_domain = current_domain(mut lo, mut fx)
-    let size = mut fx.ptr(REPORT_TRAP_RECORD)
-    let align = mut fx.ptr(8)
-    var alloc_args = Array[clif::Value, 4].filled(cell)
-    alloc_args[1] = size
-    alloc_args[2] = align
-    alloc_args[3] = caller_domain
-    let trap_values = mut lo.call_routine(mut fx, routine: Routine.AllocIn, args: alloc_args.view())
-    expect trap_values.len() == 1
-    let trap = trap_values[0]
+    let trap = draw_trap(mut lo, mut fx, cell, caller_domain)
     let record_size = mut fx.ptr(DOMAIN_SIZE)
     let record = mut lo.record_alloc(mut fx, size: record_size)
     let no_record = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: record, y: 0)
@@ -312,7 +302,7 @@ fn run_nested(mut lo: Lowering, mut fx: Fx, body_ty: ty::FnTy, function: clif::V
     }
     let end = domain_end(mut lo)
     let first_task = match abandoner {
-        Some(fields) => domain_first_through(mut lo, mut fx, fields, body_ty, function, exec, cell, record, region, stack, point, end, trap)
+        Some(fields) => domain_first_through(mut lo, mut fx, fields, body_ty, function, exec, cell, record, region, stack, point, end)
         None => domain_first(mut lo, mut fx, body_ty, function, exec, cell, record, region, stack, point, end)
     }
     let lock = mut fx.offset(record, offset: DOMAIN_LOCK)
@@ -347,30 +337,61 @@ fn run_nested(mut lo: Lowering, mut fx: Fx, body_ty: ty::FnTy, function: clif::V
     return Nested(record: record, first_task: first_task, trap: trap)
 } run_nested
 
-/// Starts a domain's first task, the spawn a scheduling point when `point` holds.
+/// The storage of a domain's trap report, of its caller's domain, drawn through the domain's
+/// cell, or through the caller's when that one cannot supply it; zero when neither can.
+fn draw_trap(mut lo: Lowering, mut fx: Fx, cell: clif::Value, caller_domain: clif::Value) -> clif::Value {
+    let size = mut fx.ptr(REPORT_TRAP_RECORD)
+    let align = mut fx.ptr(8)
+    var given = Array[clif::Value, 4].filled(cell)
+    given[1] = size
+    given[2] = align
+    given[3] = caller_domain
+    let trap_values = mut lo.call_routine(mut fx, routine: Routine.AllocIn, args: given.view())
+    expect trap_values.len() == 1
+    let trap = trap_values[0]
+    let drawn = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: trap, y: 0)
+    let chosen = mut fx.choose_in(mut lo, condition: drawn, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return fx1.list1(trap)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        var own = given
+        own[0] = mut fx1.load(PTR, addr: caller_domain, offset: DOMAIN_CELL)
+        let values = mut lo1.call_routine(mut fx1, routine: Routine.AllocIn, args: own.view())
+        expect values.len() == 1
+        return fx1.list1(values[0])
+    })
+    return chosen[0]
+} draw_trap
+
+/// Starts a domain's first task, the spawn a scheduling point when `point` holds, or, when its
+/// stack cannot be drawn, abandons the domain with its trap report written, giving zero.
 fn domain_first(mut lo: Lowering, mut fx: Fx, body_ty: ty::FnTy, function: clif::Value, exec: clif::Value, cell: clif::Value, record: clif::Value, region: clif::Value, stack: Option[clif::Value], point: bool, end: object::FuncId) -> clif::Value {
-    let first_task = start_task(mut lo, mut fx, fn_ty: body_ty, function, exec, cell, domain: record, region_record: region, owner: record, stack, end: Some(end), done: None)
-    if point {
-        spawned(mut lo, mut fx, record: first_task)
-    } else {
-        discard mut lo.call_routine(mut fx, routine: Routine.Wake, args: Array[clif::Value, 1].filled(first_task).view())
-    }
+    let first_task = draw_task(mut lo, mut fx, fn_ty: body_ty, function, cell, domain: record, region_record: region, stack)
+    let drawn = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: first_task, y: 0)
+    discard mut fx.choose_in(mut lo, condition: drawn, results: mem::List[clif::Type].empty(fx.alloc).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        prepare_task(mut lo1, fx: mut fx1, fn_ty: body_ty, record: first_task, exec, owner: record, end: Some(end), done: None)
+        if point {
+            spawned(mut lo1, fx: mut fx1, record: first_task)
+        } else {
+            discard mut lo1.call_routine(mut fx1, routine: Routine.Wake, args: Array[clif::Value, 1].filled(first_task).view())
+        }
+        return mem::List[clif::Value].empty(fx1.alloc)
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        discard abandon_domain(mut lo1, fx: mut fx1, record, kind_name: "trap.exhausted")
+        return mem::List[clif::Value].empty(fx1.alloc)
+    })
     return first_task
 } domain_first
 
 /// Makes a domain the one a claimed abandoner runs, then starts its first task, or, when the
 /// abandoner is triggered already, abandons it with its trap report written instead, giving zero.
-fn domain_first_through(mut lo: Lowering, mut fx: Fx, fields: AbandonerFields, body_ty: ty::FnTy, function: clif::Value, exec: clif::Value, cell: clif::Value, record: clif::Value, region: clif::Value, stack: Option[clif::Value], point: bool, end: object::FuncId, trap: clif::Value) -> clif::Value {
+fn domain_first_through(mut lo: Lowering, mut fx: Fx, fields: AbandonerFields, body_ty: ty::FnTy, function: clif::Value, exec: clif::Value, cell: clif::Value, record: clif::Value, region: clif::Value, stack: Option[clif::Value], point: bool, end: object::FuncId) -> clif::Value {
     discard mut lo.call_routine(mut fx, routine: Routine.Lock, args: Array[clif::Value, 1].filled(fields.lock).view())
     mut fx.store(record, addr: fields.domain, offset: 0)
     let latched_word = mut fx.load(PTR, addr: fields.triggered, offset: 0)
     discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: Array[clif::Value, 1].filled(fields.lock).view())
     let latched = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: latched_word, y: 0)
     let chosen = mut fx.choose_in(mut lo, condition: latched, results: fx.types1(PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let one = mut fx1.ptr(1)
-        mut fx1.store(one, addr: record, offset: DOMAIN_ABANDONED)
-        let kind = mut fx1.ptr(u64.fit(kind_number("trap.abandoned")))
-        discard mut lo1.call_routine(mut fx1, routine: Routine.TrapReport, args: fx1.list2(kind, b: trap).view())
+        discard abandon_domain(mut lo1, fx: mut fx1, record, kind_name: "trap.abandoned")
         let none_task = mut fx1.ptr(0)
         return fx1.list1(none_task)
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {

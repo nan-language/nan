@@ -14,7 +14,7 @@ use super::super::super::runtime::report::decode_utf8;
 use super::super::super::{CALL_CONV, Glue, Lowering};
 use super::super::render::{encode_utf8, rejected};
 use super::json::{element_follows, expect_code, one_char, peek, space};
-use super::{bytes_equal, failure, in_range, nest, reader, unnest, utf8_valid};
+use super::{bytes_equal, failure, in_range, led_width, nest, reader, unnest, utf8_valid};
 
 /// The literals of construction text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -618,20 +618,8 @@ fn literal(
                             fx.ptr(1)
                         }
                         _ => {
-                            let ascii = fx.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, byte, 0x80);
-                            let two = in_range(fx, byte, 0xC2, 0xDF);
-                            let three = in_range(fx, byte, 0xE0, 0xEF);
-                            let four = in_range(fx, byte, 0xF0, 0xF4);
-                            let known = fx.b.ins().bor(ascii, two);
-                            let known = fx.b.ins().bor(known, three);
-                            let known = fx.b.ins().bor(known, four);
-                            let unknown = fx.b.ins().bxor_imm_s(known, 1);
-                            fx.when(unknown, |fx| give_up(fx, failure::INVALID_TEXT));
-                            let mut width = fx.ptr(1);
-                            for flag in [two, three, four] {
-                                let step = fx.b.ins().uextend(types::I64, flag);
-                                width = fx.b.ins().iadd(width, step);
-                            }
+                            let width =
+                                led_width(fx, byte, |fx| give_up(fx, failure::INVALID_TEXT));
                             let stop = fx.b.ins().iadd(pos, width);
                             let past = fx.b.ins().icmp(IntCC::UnsignedGreaterThan, stop, end);
                             fx.when(past, |fx| give_up(fx, failure::TRUNCATED));

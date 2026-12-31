@@ -1569,20 +1569,7 @@ pub fn utf8_valid(lo: &mut Lowering, fx: &mut Fx, start: Value, len: Value) -> V
                 &[types::I64],
                 |fx| {
                     let lead = byte_at(fx, at);
-                    let ascii = fx.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, lead, 0x80);
-                    let two = in_range(fx, lead, 0xC2, 0xDF);
-                    let three = in_range(fx, lead, 0xE0, 0xEF);
-                    let four = in_range(fx, lead, 0xF0, 0xF4);
-                    let known = fx.b.ins().bor(ascii, two);
-                    let known = fx.b.ins().bor(known, three);
-                    let known = fx.b.ins().bor(known, four);
-                    let unknown = fx.b.ins().bxor_imm_s(known, 1);
-                    fx.when(unknown, |fx| invalid(fx));
-                    let mut width = fx.ptr(1);
-                    for flag in [two, three, four] {
-                        let step = fx.b.ins().uextend(types::I64, flag);
-                        width = fx.b.ins().iadd(width, step);
-                    }
+                    let width = led_width(fx, lead, invalid);
                     let end = fx.b.ins().iadd(at, width);
                     let past = fx.b.ins().icmp(IntCC::UnsignedGreaterThan, end, len);
                     fx.when(past, |fx| invalid(fx));
@@ -1631,6 +1618,25 @@ pub fn utf8_valid(lo: &mut Lowering, fx: &mut Fx, start: Value, len: Value) -> V
         fx.b.ins().return_(&[yes]);
     });
     call(lo, fx, function, &[start, len])[0]
+}
+
+/// The length of the char led by a byte, in 64 bits; `invalid` leaves the function when no char
+/// starts with it.
+fn led_width(fx: &mut Fx, lead: Value, invalid: impl FnOnce(&mut Fx)) -> Value {
+    let ascii = fx.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, lead, 0x80);
+    let several = in_range(fx, lead, 0xC2, 0xF4);
+    let known = fx.b.ins().bor(ascii, several);
+    let unknown = fx.b.ins().bxor_imm_s(known, 1);
+    fx.when(unknown, invalid);
+    let mut width = fx.ptr(1);
+    for least in [0xC2, 0xE0, 0xF0] {
+        let longer =
+            fx.b.ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, lead, least);
+        let step = fx.b.ins().uextend(types::I64, longer);
+        width = fx.b.ins().iadd(width, step);
+    }
+    width
 }
 
 fn in_range(fx: &mut Fx, value: Value, low: i64, high: i64) -> Value {

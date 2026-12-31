@@ -1741,22 +1741,9 @@ fn utf8_glue(mut fx: Fx) {
 /// when it is not well-formed: the address past it.
 fn utf8_char(mut fx: Fx, start: clif::Value, len: clif::Value, at: clif::Value) -> clif::Value {
     let lead = utf8_byte_at(mut fx, start, at)
-    let ascii = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedLessThan, x: lead, y: 0x80)
-    let two = codecs_in_range(mut fx, value: lead, low: 0xC2, high: 0xDF)
-    let three = codecs_in_range(mut fx, value: lead, low: 0xE0, high: 0xEF)
-    let four = codecs_in_range(mut fx, value: lead, low: 0xF0, high: 0xF4)
-    let known_two = mut fx.b.bor(ascii, y: two)
-    let known_three = mut fx.b.bor(known_two, y: three)
-    let known = mut fx.b.bor(known_three, y: four)
-    let unknown = mut fx.b.bxor_imm_s(known, y: 1)
-    mut fx.if_true(unknown, then: fn(mut fx1: Fx) {
+    let width = led_width(mut fx, lead, invalid: fn(mut fx1: Fx) {
         utf8_invalid(mut fx1)
     })
-    var width = mut fx.ptr(1)
-    for flag in fx.list3(two, b: three, c: four) {
-        let step = mut fx.b.uextend(clif::Type.Int64, x: flag)
-        width = mut fx.b.iadd(width, y: step)
-    }
     let end = mut fx.b.iadd(at, y: width)
     let past = mut fx.b.icmp(clif::IntCC.UnsignedGreaterThan, x: end, y: len)
     mut fx.if_true(past, then: fn(mut fx1: Fx) {
@@ -1770,6 +1757,26 @@ fn utf8_char(mut fx: Fx, start: clif::Value, len: clif::Value, at: clif::Value) 
     }
     return end
 } utf8_char
+
+/// The length of the char led by a byte, in 64 bits; `invalid` leaves the function when no char
+/// starts with it.
+fn led_width(mut fx: Fx, lead: clif::Value, invalid: fn(mut fx: Fx)) -> clif::Value {
+    let ascii = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedLessThan, x: lead, y: 0x80)
+    let several = codecs_in_range(mut fx, value: lead, low: 0xC2, high: 0xF4)
+    let known = mut fx.b.bor(ascii, y: several)
+    let unknown = mut fx.b.bxor_imm_s(known, y: 1)
+    mut fx.if_true(unknown, then: invalid)
+    var width = mut fx.ptr(1)
+    var leasts = Array[i64, 3].filled(0xC2)
+    leasts[1] = 0xE0
+    leasts[2] = 0xF0
+    for least in leasts {
+        let longer = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedGreaterThanOrEqual, x: lead, y: least)
+        let step = mut fx.b.uextend(clif::Type.Int64, x: longer)
+        width = mut fx.b.iadd(width, y: step)
+    }
+    return width
+} led_width
 
 /// Checks continuation byte `index` of the char at `at` led by `lead`.
 fn utf8_continuation(mut fx: Fx, start: clif::Value, at: clif::Value, lead: clif::Value, index: i64) {

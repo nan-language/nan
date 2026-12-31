@@ -236,9 +236,17 @@ fn stop(text: Str) -> Never {
     }
 } stop
 
-/// The kernel's policy, which keeps every task on CPU 0, a lesser class first, with 1 ms slices.
+/// The kernel's policy, which keeps every task on CPU 0, a lesser class first, with 1 ms slices, and
+/// follows the deadlines the CPUs idle until.
 struct OneCpu {
+    deadlines: mem::Shared[Deadlines]
 } OneCpu
+
+/// The deadline an idling CPU was last given, 0 for none, and how many times it changed.
+struct Deadlines {
+    last: core::atomic::AtomicU64
+    changes: core::atomic::AtomicU64
+} Deadlines
 
 impl OneCpu: hw::Policy
 
@@ -255,6 +263,10 @@ fn OneCpu.slice(self, t: hw::IrqsDisabled, cpu: u32, task: hw::TaskView) -> u64 
 } OneCpu.slice
 
 fn OneCpu.idle(self, t: hw::IrqsDisabled, cpu: u32, until_ns: Option[u64]) -> hw::Idle limits notrap, terminates, noalloc, stack 4_096 {
+    let until = until_ns.value_or(0)
+    if self.deadlines.contents().last.swap(until) != until {
+        discard self.deadlines.contents().changes.fetch_add(1)
+    }
     return hw::Idle.Halt
 } OneCpu.idle
 
@@ -503,13 +515,14 @@ fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
     }
     k.grow_heap(take heap)
     take rest.frames(mut frames)
-    mut k.policy(OneCpu())
-    take k.anchor(0u8, run: fn[take loader, take cpu, take frames](exec: task::Executor) fails task::Cancelled uses wait limits stack 262_144 {
+    let deadlines = mem::Shared.of(Deadlines(last: core::atomic::AtomicU64.of(0), changes: core::atomic::AtomicU64.of(0)), alloc)
+    mut k.policy(OneCpu(deadlines: deadlines.share()))
+    take k.anchor(0u8, run: fn[take loader, take cpu, take frames, take deadlines](exec: task::Executor) fails task::Cancelled uses wait limits stack 262_144 {
         let consoles = sys::Minter[Console, core::atomic::AtomicU64, u64].of(core::atomic::AtomicU64.of(0), alloc)
         let counters = sys::Minter[Counter, core::atomic::AtomicU64, u64].of(core::atomic::AtomicU64.of(0), alloc)
         let grants = Grants(clock: clock, console: consoles.mint(0), noter: consoles.mint(1), own: consoles.mint(2), counter: counters.mint(0), exec: exec, alloc: alloc)
         var pool = frames
-        let served = attempt await serve(cpu, loader, grants, frames: mut pool)
+        let served = attempt await serve(cpu, loader, grants, deadlines: deadlines.contents(), frames: mut pool)
         take consoles.close()
         take counters.close()
         let Some(last) = mut pool.pop() else {
@@ -540,12 +553,12 @@ fn given_up(take frame: hw::PhysFrame[4_096]) {
 /// sharing its space with jobs and other instances, instances in two spaces calling over a bridge,
 /// instances of one space breaching their link with a reply moved to the kernel unread, and two
 /// instances of one space giving back the frames their bundle's image drew.
-fn serve(cpu: hw::Ring0, loader: sys::load::Loader, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
+fn serve(cpu: hw::Ring0, loader: sys::load::Loader, grants: Grants, deadlines: Deadlines, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
     let typed = isolated(loader, bytes: fw_file(name: "opt/nan/typed", alloc: grants.alloc).view(), alloc: grants.alloc)
     let ledger = isolated(loader, bytes: fw_file(name: "opt/nan/ledger", alloc: grants.alloc).view(), alloc: grants.alloc)
     try await booked(cpu, job: ledger, grants, mut frames)
     try await shared(cpu, book: ledger, job: typed, grants, mut frames)
-    try await bridged(cpu, ledger, typed, grants, mut frames)
+    try await bridged(cpu, ledger, typed, grants, deadlines, mut frames)
     try await fills_unread(cpu, ledger, grants, mut frames)
     try await images_lent(cpu, ledger, grants, mut frames)
 } serve
@@ -836,10 +849,10 @@ fn written_as_space(frame: u64, data: Slice[u8]) {
 /// book too, until the line's credit of two calls runs out and once the kernel revokes it; a job of
 /// the typed bundle then dials it through a line of its own over a bridge of its link, in the first
 /// teller's isolation once its clock is revoked; then the kernel writes what no book writes into
-/// the channel of the second, which ends the book as breaching it, and the second teller's call
-/// through its port reaches its runner instead, while one past what its link's first channel
-/// carries fails at once.
-fn bridged(cpu: hw::Ring0, ledger: sys::load::Isolated, typed: sys::load::Isolated, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
+/// the channel of the second, which ends the book as breaching it once the second teller calls it,
+/// and that teller's next call through its port reaches its runner instead, while one past what
+/// its link's first channel carries fails at once.
+fn bridged(cpu: hw::Ring0, ledger: sys::load::Isolated, typed: sys::load::Isolated, grants: Grants, deadlines: Deadlines, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
     let alloc = grants.alloc
     let gauging = gauges::open(grants.clock, alloc)
     defer gauges::close(take gauging)
@@ -868,7 +881,7 @@ fn bridged(cpu: hw::Ring0, ledger: sys::load::Isolated, typed: sys::load::Isolat
     var teller_loan = frames_for_job(mut frames, alloc)
     var teller_state = Some(hw::ExtendedState.of(next_frame(mut frames)))
     let task::Channel(sender: inboxes, receiver: inboxed) = task::Channel[nanos::Inbox].bounded(1, alloc)
-    let task::Channel(sender: ending, receiver: ended) = task::Channel[u8].bounded(1, alloc)
+    let task::Channel(sender: ending, receiver: ended) = task::Channel[nanos::Ended].bounded(1, alloc)
     var waiting = Some(Waits(inbox: take inboxed, end: take ended))
     discard attempt await task::scope(grants.exec, body: fn[mut book_pool, mut book_loan, mut book_state, mut teller_pool, mut teller_loan, mut teller_state, mut teller_link, mut job_link, mut porting, mut waiting](s: task::Scope) fails task::Cancelled uses wait {
         let book = s.spawn(fn[mut book_pool, mut book_loan, mut book_state]() fails task::Cancelled uses wait limits stack 196_608 {
@@ -898,7 +911,7 @@ fn bridged(cpu: hw::Ring0, ledger: sys::load::Isolated, typed: sys::load::Isolat
         var revoking = Some(take revoker)
         discard attempt await nanos::isolate(cpu, tenant: 7, services: revocable, frames: mut teller_pool, extended: mut teller_state, exec: grants.exec, alloc, body: fn[mut teller_loan, mut revoking](space: nanos::Isolation) fails task::Cancelled uses wait {
             discard attempt await nanos::hold_isolated(space, job: ledger, component: "Teller", link: teller_link, services: served, caps: teller_caps, checkpoint: None, runner: sys::Runner.denied(), frames: mut teller_loan, exec: grants.exec, alloc, body: fn(take instance: nanos::Instance) fails nanos::InstanceError uses wait {
-                try await tellered(take instance, grants, lines, line)
+                try await tellered(take instance, grants, deadlines, lines, line)
             })
             say_line(text: "line admitted ", line: gauges::mint_line(lines))
             match mut revoking.extract() {
@@ -1011,12 +1024,12 @@ fn unopened(take port: PortFrames, mut frames: mem::List[hw::PhysFrame[4_096]]) 
 /// What the tellers wait for: the book's inbox, and its end.
 struct Waits {
     inbox: task::Receiver[nanos::Inbox]
-    end: task::Receiver[u8]
+    end: task::Receiver[nanos::Ended]
 } Waits
 
 /// Gives the inbox of the book bridged to the tellers through `inboxes`, steps it while it runs,
-/// then writes how it ended and tells `ending`.
-fn bridged_book(take instance: nanos::Instance, inboxes: task::Sender[nanos::Inbox], ending: task::Sender[u8], grants: Grants) fails nanos::InstanceError uses wait {
+/// then gives `ending` how it ended.
+fn bridged_book(take instance: nanos::Instance, inboxes: task::Sender[nanos::Inbox], ending: task::Sender[nanos::Ended], grants: Grants) fails nanos::InstanceError uses wait {
     var book = instance
     discard attempt await inboxes.send(book.inbox())
     loop {
@@ -1027,21 +1040,18 @@ fn bridged_book(take instance: nanos::Instance, inboxes: task::Sender[nanos::Inb
             break
         }
     }
-    say(text: "bridged book ")
-    say_ended(try await take book.end(), alloc: grants.alloc)
-    discard ending.offer(0)
+    discard ending.offer(try await take book.end())
 } bridged_book
 
-/// Has the first teller relay 5 to the book, have it note through the teller's log, weigh 3 bytes
-/// past 96 KiB there, which stream through the channel, and past 2 MiB, which move through frames of
-/// their own, and dial it 2, 3 and 4 through `line`, whose credit admits two calls, then 1 once
-/// `lines` revoked it, then writes how the teller ended.
-fn tellered(take instance: nanos::Instance, grants: Grants, lines: sys::Minter[gauges::Line, gauges::Lined, u64], line: gauges::Line) fails nanos::InstanceError uses wait {
+/// Has the first teller relay 5 to the book, leaves both spaces alone as `rested` does, then has it
+/// note through the teller's log, weigh 3 bytes past 96 KiB there, which stream through the channel,
+/// and past 2 MiB, which move through frames of their own, and dial it 2, 3 and 4 through `line`,
+/// whose credit admits two calls, then 1 once `lines` revoked it, then writes how the teller ended.
+fn tellered(take instance: nanos::Instance, grants: Grants, deadlines: Deadlines, lines: sys::Minter[gauges::Line, gauges::Lined, u64], line: gauges::Line) fails nanos::InstanceError uses wait {
     var teller = instance
     defer take teller.abandon()
-    var relay = sys::Encoded.empty(grants.alloc)
-    sys::Wire[Till].relay(mut relay, amount: 5)
-    try await till_done(mut teller, request: take relay, grants)
+    try await relayed(mut teller, amount: 5, grants)
+    try await rested(grants, deadlines)
     var note = sys::Encoded.empty(grants.alloc)
     sys::Wire[Till].note(mut note)
     try await till_done(mut teller, request: take note, grants)
@@ -1061,18 +1071,37 @@ fn tellered(take instance: nanos::Instance, grants: Grants, lines: sys::Minter[g
     say_teller(try await take teller.end(), alloc: grants.alloc)
 } tellered
 
+/// Sleeps three seconds, asking nothing of the spaces, and writes whether the CPUs idled until the
+/// end of that sleep alone.
+fn rested(grants: Grants, deadlines: Deadlines) fails task::Cancelled uses wait {
+    let before = deadlines.changes.load()
+    try await grants.clock.sleep(3_000)
+    say(text: "spaces left alone rested ")
+    if deadlines.changes.load() - before <= 2 {
+        say(text: "true\n")
+    } else {
+        say(text: "false\n")
+    }
+} rested
+
 /// Once the second teller runs, its port bridged, writes into the channel of that port what no
-/// book writes, then, once the book has ended, has the teller relay 1 and weigh past what the first
-/// channel of its link carries, and writes how it ended.
-fn breaching(take instance: nanos::Instance, link: nanos::Link, port: usize, mut ended: task::Receiver[u8], grants: Grants) fails nanos::InstanceError uses wait {
+/// book writes, which the teller's space reads as the teller relays 2, then, once the book has
+/// ended, writes how, has the teller relay 1 and weigh past what the first channel of its link
+/// carries, and writes how the teller ended.
+fn breaching(take instance: nanos::Instance, link: nanos::Link, port: usize, mut ended: task::Receiver[nanos::Ended], grants: Grants) fails nanos::InstanceError uses wait {
     var teller = instance
     defer take teller.abandon()
     discard try await mut teller.health()
     discard attempt link.send(port, data: b"\xFF\xFF\xFF\xFF")
-    discard try await mut ended.receive()
-    var relay = sys::Encoded.empty(grants.alloc)
-    sys::Wire[Till].relay(mut relay, amount: 1)
-    try await till_done(mut teller, request: take relay, grants)
+    try await relayed(mut teller, amount: 2, grants)
+    match try await mut ended.receive() {
+        Some(how) => {
+            say(text: "bridged book ")
+            say_ended(take how, alloc: grants.alloc)
+        }
+        None => {}
+    }
+    try await relayed(mut teller, amount: 1, grants)
     var weighed = sys::Encoded.empty(grants.alloc)
     sys::Wire[Till].weigh(mut weighed, kibibytes: 1_100)
     try await till_done(mut teller, request: take weighed, grants)
@@ -1080,6 +1109,13 @@ fn breaching(take instance: nanos::Instance, link: nanos::Link, port: usize, mut
     say(text: "second teller ")
     say_teller(try await take teller.end(), alloc: grants.alloc)
 } breaching
+
+/// Has a teller relay `amount` to the book through its port.
+fn relayed(mut teller: nanos::Instance, amount: u32, grants: Grants) fails nanos::InstanceError uses wait {
+    var relay = sys::Encoded.empty(grants.alloc)
+    sys::Wire[Till].relay(mut relay, amount)
+    try await till_done(mut teller, request: take relay, grants)
+} relayed
 
 /// Has a teller dial `amount` to the book through its line.
 fn dialled(mut teller: nanos::Instance, amount: u32, grants: Grants) fails nanos::InstanceError uses wait {

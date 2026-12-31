@@ -130,14 +130,14 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
     true
 }
 
-/// `nanos::rung(ns)`: waits with a timer due `ns` nanoseconds from now, whose waiter has a ring of
-/// a doorbell expire it, and fails as cancelled when the wait was.
+/// `nanos::rung()`: waits with a timer due at the end of time, whose waiter has a ring of a doorbell
+/// expire it, and fails as cancelled when the wait was.
 fn rung(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
-    let ns = supply.param(0).scalar();
     let cancelled = sims::wait(lo, fx, None, |lo, fx, op| {
         let bell = fx.ptr(1);
         fx.store(bell, op, operation::WAITER);
-        lo.kernel_arm(fx, op, ns);
+        let never = fx.int(PTR, -1);
+        lo.kernel_arm(fx, op, never);
     });
     fx.when(cancelled, |fx| sims::fail_cancelled(lo, fx, supply));
     supply.done(lo, fx);

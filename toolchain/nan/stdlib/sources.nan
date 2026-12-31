@@ -19482,19 +19482,18 @@ const TEXT_NANOS_BRIDGE: Str =
     \\/// What the bridges of a job's or instance's space reach: the ends it calls ports through, by port,
     \\/// and capabilities of crossing kinds through, by their handles, the calls an instance serves over
     \\/// them, the sender of the replies it makes to those it postponed, the remote capability its
-    \\/// handles are minted through, and the runtime's clock and allocator.
+    \\/// handles are minted through, and the runtime's allocator.
     \\struct Bridges {
     \\    ports: task::Cown[mem::Map[u64, Pump]]
     \\    kinds: task::Cown[mem::Map[u64, Ride]]
     \\    routes: task::Cown[Routes]
     \\    late: task::Sender[Late]
     \\    base: Remote
-    \\    clock: sys::Clock
     \\    alloc: mem::Alloc
     \\} Bridges
     \\
     \\fn Bridges.share(self) -> Bridges {
-    \\    return Bridges(ports: self.ports.share(), kinds: self.kinds.share(), routes: self.routes.share(), late: self.late.split(), base: self.base, clock: self.clock, alloc: self.alloc)
+    \\    return Bridges(ports: self.ports.share(), kinds: self.kinds.share(), routes: self.routes.share(), late: self.late.split(), base: self.base, alloc: self.alloc)
     \\} Bridges.share
     \\
     \\/// The end of a bridge carrying the calls of the operation `operation` of a capability of a crossing
@@ -19682,10 +19681,9 @@ const TEXT_NANOS_BRIDGE: Str =
     \\
     \\/// Writes the records queued for the end of a bridge `at` names into the frame it writes as that
     \\/// frame has room, and gives `heard` each record the other end writes into the frame it reads,
-    \\/// ringing the other end when it waits for what this end read or wrote and waiting on `nudged`, at
-    \\/// most `RECHECK_NS` while the runtime's clock is live, while it can do neither; returns once the
-    \\/// end is closed, or once the other end breaches it, by counts or a record no end writes, or a
-    \\/// record `heard` gives the flaw of, which it tells the kernel.
+    \\/// ringing the other end when it waits for what this end read or wrote and waiting on `nudged` while
+    \\/// it can do neither; returns once the end is closed, or once the other end breaches it, by counts
+    \\/// or a record no end writes, or a record `heard` gives the flaw of, which it tells the kernel.
     \\fn pumped(at: EndAt, take nudged: task::Receiver[u8], pump: Pump, bridges: Bridges, heard: fn(record: mem::Bytes) -> Option[Flaw] fails task::Cancelled uses wait) fails task::Cancelled uses wait {
     \\    let alloc = bridges.alloc
     \\    var out = mem::Bytes.empty(alloc)
@@ -19757,12 +19755,7 @@ const TEXT_NANOS_BRIDGE: Str =
     \\        if ring_holds(at.inbound) or (out.len() > 0 and ring_has_room(at.outbound)) {
     \\            continue
     \\        }
-    \\        let nudge = try await task::within_ns(bridges.clock, ns: RECHECK_NS, body: fn[mut waking]() -> Option[u8] fails task::Cancelled uses wait {
-    \\            return try await mut waking.receive()
-    \\        })
-    \\        if nudge.is_none() and (attempt bridges.clock.elapsed_ns()).is_err() {
-    \\            discard try await mut waking.receive()
-    \\        }
+    \\        discard try await mut waking.receive()
     \\    }
     \\} pumped
     \\
@@ -21894,6 +21887,9 @@ const TEXT_NANOS_ISOLATED: Str =
     \\/// an exception, and reading that clock as its runtime names the account of the task it switches
     \\/// to.
     \\const CALL_WAIT: u64 = 1
+    \\
+    \\/// The deadline of a `CALL_WAIT` call of a space whose tasks wait for a doorbell and no timer.
+    \\const RING_ALONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
     \\
     \\const CALL_DRAW: u64 = 2
     \\
@@ -24529,10 +24525,10 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    }
     \\} clock_answer
     \\
-    \\/// Waits until a deadline of the clock, or for good for the deadline 0 or a stale clock, or until
-    \\/// `rang` is posted, giving `WOKE_RUNG` when it was and 0 otherwise.
+    \\/// Waits until a deadline of the clock, or for good for the deadline 0 or `RING_ALONE` or a stale
+    \\/// clock, or until `rang` is posted, giving `WOKE_RUNG` when it was and 0 otherwise.
     \\fn slept_until(clock: sys::Clock, deadline: u64, rang: hw::Signal[u64]) -> u64 fails task::Cancelled uses wait {
-    \\    if deadline != 0 {
+    \\    if deadline != 0 and deadline != RING_ALONE {
     \\        match attempt clock.elapsed_ns() {
     \\            Ok(elapsed) => {
     \\                if deadline <= elapsed {
@@ -25230,7 +25226,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    let remotes = sys::Minter[Remote, Spaced, u64].of(Spaced(alloc: alloc, minted: unminted(alloc), base: hw::SpinLock.of(None), waits: waits.share(), kinds: kinds.share(), runner: record.runner, clock: granted.clock), alloc)
     \\    let base = based(remotes)
     \\    let task::Channel(sender: late, receiver: postponed) = task::Channel[Late].bounded(QUEUED_CALLS, alloc)
-    \\    let bridges = Bridges(ports: task::Cown.of(mem::Map[u64, Pump].empty(alloc), alloc), kinds: take kinds, routes: task::Cown.of(Routes(next: 0, waiting: mem::Map[u64, Route].empty(alloc)), alloc), late: take late, base: base, clock: granted.clock, alloc: alloc)
+    \\    let bridges = Bridges(ports: task::Cown.of(mem::Map[u64, Pump].empty(alloc), alloc), kinds: take kinds, routes: task::Cown.of(Routes(next: 0, waiting: mem::Map[u64, Route].empty(alloc)), alloc), late: take late, base: base, alloc: alloc)
     \\    let ports = sys::Minter[Port, Ports, u64].of(Ports(bell: record.bell, list: take list), alloc)
     \\    let dialers = sys::Minter[Dialer, Dialing, u64].of(Dialing(runner: record.runner, waits: waits.share(), alloc: alloc), alloc)
     \\    var ends = mem::List[EndAt].empty(alloc)
@@ -26337,10 +26333,6 @@ const TEXT_NANOS_LINK: Str =
     \\/// The operation of a channel's handle: telling the kernel the space wrote to or read from it.
     \\const NOTIFY: u64 = 0
     \\
-    \\/// How long a space's reader or writer of a channel waits on the doorbell before looking at the
-    \\/// channel again.
-    \\const RECHECK_NS: u64 = 1_000_000_000
-    \\
     \\pub open linear struct Link derives Send {
     \\    bell: hw::UserFrame
     \\    channels: mem::List[Channel]
@@ -26675,7 +26667,7 @@ const TEXT_NANOS_LINK: Str =
     \\            return 0
     \\        }
     \\        if bell_taken(port.bell) == 0 {
-    \\            try await rung(RECHECK_NS)
+    \\            try await rung()
     \\        }
     \\    }
     \\} Port.read_in
@@ -26694,7 +26686,7 @@ const TEXT_NANOS_LINK: Str =
     \\        if count > 0 {
     \\            notified(port.record.handle)
     \\        } else if bell_taken(port.bell) == 0 {
-    \\            try await rung(RECHECK_NS)
+    \\            try await rung()
     \\        }
     \\    }
     \\} Port.write_out
@@ -26761,8 +26753,9 @@ const TEXT_NANOS_LINK: Str =
     \\    return trusted "the frame at `bell` is the doorbell frame the kernel maps for the space" { hw::Ptr[u64].of_addr(usize.widen(bell + BELL_WORD)).atomic_swap(0, order: hw::Order.AcqRel) }
     \\} bell_taken
     \\
-    \\/// Waits until the kernel rings a doorbell of the space or `ns` nanoseconds pass.
-    \\fn rung(ns: u64) fails task::Cancelled uses wait
+    \\/// Waits until the kernel rings a doorbell of the space, one it rang since the space last waited
+    \\/// included.
+    \\fn rung() fails task::Cancelled uses wait
     \\
 
 const TEXT_NANOS_NANOS: Str =

@@ -562,7 +562,7 @@ impl Elab<'_, '_> {
                 && !self.ck.nir_view(ty)
             {
                 let place =
-                    Place::of(self.slot_holding(Operand::Value(*value), ty, arg.expr.token));
+                    Place::of(self.temporary_slot(Operand::Value(*value), ty, arg.expr.token));
                 self.moved.insert(place.clone());
                 *operand = Operand::Place(Mode::Take, place);
             }

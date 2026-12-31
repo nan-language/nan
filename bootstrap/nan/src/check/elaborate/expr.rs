@@ -132,10 +132,15 @@ impl Elab<'_, '_> {
         {
             return Place::of(*value);
         }
+        Place::of(self.temporary_slot(operand, ty, token))
+    }
+
+    /// A slot initialised with a value, a temporary of the statement being elaborated.
+    pub fn temporary_slot(&mut self, operand: Operand, ty: &Ty, token: Tok) -> Value {
         let slot = self.slot_holding(operand, ty, token);
         self.temps.push(slot);
         self.scopes[self.temp_scope].slots.push(slot);
-        Place::of(slot)
+        slot
     }
 
     /// An unnamed slot initialised with a value.
@@ -888,9 +893,7 @@ impl Elab<'_, '_> {
                 other => Some(other),
             },
             (Out::Operand(operand), Mode::Mut) => {
-                let slot = self.slot_holding(operand, &expr.ty, expr.token);
-                self.temps.push(slot);
-                self.scopes[self.temp_scope].slots.push(slot);
+                let slot = self.temporary_slot(operand, &expr.ty, expr.token);
                 Some(Operand::Place(Mode::Mut, Place::of(slot)))
             }
             (Out::Operand(operand), _) => Some(operand),

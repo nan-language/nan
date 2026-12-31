@@ -19,6 +19,8 @@ struct Hold derives Eq, Ord {
     source: Path
     /// Whether a mut projection holds the source, rather than a read one freezing it.
     held: bool
+    /// Whether the source is a view whose projections give what it refers to, which outlives it.
+    beyond: bool
     /// Where the hold began.
     token: u32
 } Hold
@@ -307,6 +309,24 @@ fn FlowState.move_path(mut self, path: Path, token: u32, alloc: mem::Alloc) {
     discard mut self.moved.insert(path.copy(alloc), value: MovedAt(moved: MovedOn.Every, token: token))
 } FlowState.move_path
 
+/// Whether `path`, or a path it extends, was moved on some path here.
+fn FlowState.has_moved(self, path: Path) -> bool {
+    for entry in self.moved {
+        if path.starts_with(entry.key()) {
+            return true
+        }
+    }
+    return false
+} FlowState.has_moved
+
+/// Ends the holds on the locals of `ended`, whose end of scope makes the conflicts `outlived`.
+fn FlowState.end_sources(mut self, ended: Slice[LocalId], outlived: Slice[Pending], alloc: mem::Alloc) {
+    for held in outlived {
+        discard mut self.pending.insert(held.copy(alloc))
+    }
+    mut self.holds.retain(fn(hold: Hold) => not holds_local(ended, local: hold.source.root))
+} FlowState.end_sources
+
 /// The end at `token` of the scope at `depth` declaring `locals`: their suspensions end, and
 /// each deferred call registered from that depth inward runs, consuming the places it takes.
 fn FlowState.end_scope(mut self, locals: Slice[LocalId], depth: usize, token: u32, alloc: mem::Alloc) {
@@ -328,12 +348,12 @@ fn FlowState.end_scope(mut self, locals: Slice[LocalId], depth: usize, token: u3
 } FlowState.end_scope
 
 fn Hold.copy(self, alloc: mem::Alloc) -> Hold {
-    return Hold(holder: self.holder, source: self.source.copy(alloc), held: self.held, token: self.token)
+    return Hold(holder: self.holder, source: self.source.copy(alloc), held: self.held, beyond: self.beyond, token: self.token)
 } Hold.copy
 
 /// The same hold, kept by another holder.
 fn Hold.held_by(self, holder: LocalId, alloc: mem::Alloc) -> Hold {
-    return Hold(holder: holder, source: self.source.copy(alloc), held: self.held, token: self.token)
+    return Hold(holder: holder, source: self.source.copy(alloc), held: self.held, beyond: self.beyond, token: self.token)
 } Hold.held_by
 
 fn Pending.copy(self, alloc: mem::Alloc) -> Pending {
@@ -649,6 +669,19 @@ fn Flow.is_linear(self, ty: ty::Ty) -> bool {
     return not self.ck.types().has_error(ty) and self.ck.has(ty, property: Property.Linear)
 } Flow.is_linear
 
+/// Whether a value of type `ty` is nothing but a reference to memory, whose parts and views its
+/// projections give.
+fn Flow.refers(self, ty: ty::Ty) -> bool {
+    return match self.ck.types().kind(ty) {
+        ty::TyKind.Dyn(_) => true
+        ty::TyKind.Item(item: item, args: _) => {
+            let db = self.ck.db()
+            return db.core_item("Slice") == Some(item) or db.core_item("SliceMut") == Some(item) or db.core_item("Str") == Some(item)
+        }
+        else => false
+    }
+} Flow.refers
+
 /// Whether a local owns its value, so that it may be moved.
 fn Flow.owns(self, local: LocalId) -> bool {
     if self.views.contains(local) {
@@ -722,20 +755,20 @@ fn Flow.use_holder(mut self, holder: LocalId, token: u32) {
     }
     for held in state.pending {
         if held.hold.holder == holder {
-            self.report_conflict(held, holder, token)
+            self.report_conflict(held, token, used: self.name(holder))
         }
     }
 } Flow.use_holder
 
-/// Reports a pending conflict of a hold whose holder is used at `token`.
-fn Flow.report_conflict(self, held: Pending, holder: LocalId, token: u32) {
+/// Reports an access conflicting with a hold that the use of `used` at `token` keeps.
+fn Flow.report_conflict(self, held: Pending, token: u32, take used: text::String) {
     var role = diagnostic::Role.Frozen
     if held.hold.held {
         role = diagnostic::Role.Held
     }
     var because = mem::List[diagnostic::Reason].empty(self.alloc)
     mut because.push(self.reason(held.hold.token, role, subject: self.written(held.hold.source)))
-    mut because.push(self.reason(token, role: diagnostic::Role.Used, subject: self.name(holder)))
+    mut because.push(self.reason(token, role: diagnostic::Role.Used, subject: take used))
     mut because.push(self.reason(held.access, role: diagnostic::Role.Accessed, subject: text::String.of(held.subject.as_str(), alloc: self.alloc)))
     self.report_because(held.access, code: diagnostic::Code.OwnConflict, take because)
 } Flow.report_conflict
@@ -1094,13 +1127,49 @@ fn is_expr_stmt(stmt: TStmt) -> bool {
     }
 } is_expr_stmt
 
-/// The end of the innermost scope at `token`: its linear values are checked, and the holds
-/// its locals keep end.
+/// The locals the scopes from `depth` inward declare.
+fn Flow.declared(self, depth: usize) -> mem::List[LocalId] {
+    var locals = mem::List[LocalId].empty(self.alloc)
+    for index in depth..<self.scopes.len() {
+        for local in self.scopes[index].locals {
+            mut locals.push(local)
+        }
+    }
+    return locals
+} Flow.declared
+
+/// Whether the end of scope of the owners among `ending` conflicts with a hold.
+fn Flow.outlives(self, hold: Hold, ending: Slice[LocalId]) -> bool {
+    return not hold.beyond and holds_local(ending, local: hold.source.root) and self.owns(hold.source.root)
+} Flow.outlives
+
+/// The end of scope, at `token`, of the owners declared in the scopes from `depth` inward: each
+/// hold on one conflicts with it.
+fn Flow.end_owners(mut self, depth: usize, token: u32) {
+    let alloc = self.alloc
+    let ending = self.declared(depth)
+    var outlived = mem::List[Pending].empty(alloc)
+    match self.state {
+        Some(state) => {
+            for hold in state.holds {
+                if self.outlives(hold, ending: ending.view()) and not state.has_moved(hold.source) {
+                    mut outlived.push(Pending(hold: hold.copy(alloc), access: token, subject: self.name(hold.source.root)))
+                }
+            }
+        }
+        None => {}
+    }
+    mut self.change_state(fn(mut state: FlowState) => mut state.end_sources(ending.view(), outlived: outlived.view(), alloc))
+} Flow.end_owners
+
+/// The end of the innermost scope at `token`: its linear values are checked, the holds on its
+/// owners conflict with their end, and the holds its locals keep end.
 fn Flow.pop_scope(mut self, token: u32) {
     let alloc = self.alloc
     expect self.scopes.len() > 0
     let depth = self.scopes.len() - 1
     self.exit_scopes(depth, token)
+    mut self.end_owners(depth, token)
     let Some(scope) = mut self.scopes.pop() else {
         return
     }
@@ -1316,12 +1385,12 @@ fn Flow.for_loop(
         ast::Mode.Take => mut self.take_value(found, ty: iterated.ty, token: iterated.token)
         ast::Mode.Mut => {
             mut self.write(found, access: AccessKind.Mut, token: iterated.token)
-            mut self.hold(found, holder, held: true, token: iterated.token, result: mut element)
+            mut self.hold(found, ty: iterated.ty, holder, held: true, token: iterated.token, result: mut element)
         }
         ast::Mode.Read if iterated.ty == cursor => mut self.take_value(found, ty: iterated.ty, token: iterated.token)
         ast::Mode.Read => {
             mut self.read(found, token: iterated.token)
-            mut self.hold(found, holder, held: false, token: iterated.token, result: mut element)
+            mut self.hold(found, ty: iterated.ty, holder, held: false, token: iterated.token, result: mut element)
         }
     }
     var linear_cursor: Option[u32] = None
@@ -1345,6 +1414,7 @@ fn Flow.for_loop(
 fn Flow.hold(
     mut self,
     receiver: FlowValue,
+    ty: ty::Ty,
     holder: LocalId,
     held: bool,
     token: u32,
@@ -1357,7 +1427,7 @@ fn Flow.hold(
     let Some(source) = receiver.place else {
         return
     }
-    let hold = Hold(holder: holder, source: source.copy(alloc), held: held, token: token)
+    let hold = Hold(holder: holder, source: source.copy(alloc), held: held, beyond: self.refers(ty), token: token)
     match mut self.state.extract() {
         Some(found) => {
             var state = found
@@ -1526,7 +1596,7 @@ fn Flow.bind_pattern(
     discard mut self.views.insert(local, value: FlowView(writable: part.writable, wrapped: part.form == Some(Form.Wrapped), roots: copied_locals(part.roots.view(), alloc: self.alloc)))
     if part.place.is_some() and part.form.is_none() {
         var held = FlowValue.empty(self.alloc)
-        mut self.hold(part, holder: local, held: false, token: pattern.token, result: mut held)
+        mut self.hold(part, ty: pattern.ty, holder: local, held: false, token: pattern.token, result: mut held)
         return
     }
     mut self.keep_holds(local, value: part)
@@ -1772,7 +1842,7 @@ fn Flow.expr(mut self, expr: TExpr) -> FlowValue {
         }
         TKind.If(condition: condition, then: then, otherwise: otherwise) => return mut self.if_value(expr, condition: condition.contents(), then, otherwise, returning)
         TKind.Block(block) => return mut self.block(block, returning)
-        TKind.Match(scrutinee: scrutinee, arms: arms) => return mut self.match_expr(scrutinee.contents(), arms: arms.view(), ty: expr.ty, returning)
+        TKind.Match(scrutinee: scrutinee, arms: arms) => return mut self.match_expr(expr, scrutinee: scrutinee.contents(), arms: arms.view(), returning)
         TKind.Closure(closure) => return mut self.closure(expr.token, closure: closure.contents())
         TKind.When(attempted: _, accesses: accesses, body: body) => mut self.when_value(expr, accesses: accesses.view(), body: body.contents())
         TKind.Trusted(inner) or TKind.Dbg(inner) => return mut self.expr(inner.contents())
@@ -1938,6 +2008,7 @@ fn Flow.jump(mut self, index: usize, breaks: bool, token: u32) {
         }
     }
     self.exit_scopes(scopes, token)
+    mut self.end_owners(depth: scopes, token)
     let alloc = self.alloc
     let state = mut self.state.extract()
     var target = mut self.loops.at_mut(position)
@@ -1951,12 +2022,13 @@ fn Flow.jump(mut self, index: usize, breaks: bool, token: u32) {
 /// A `match`, `returning` when the value it yields is a projection's returned value.
 fn Flow.match_expr(
     mut self,
+    expr: TExpr,
     scrutinee: TExpr,
     arms: Slice[TArm],
-    ty: ty::Ty,
     returning: bool,
     ) -> FlowValue {
     let alloc = self.alloc
+    let ty = expr.ty
     let found = mut self.expr(scrutinee)
     let owned = self.owned_value(found)
     let entry = copied_state(self.state, alloc)
@@ -1979,10 +2051,14 @@ fn Flow.match_expr(
         let yielded = mut self.expr(arm.body)
         let token = arm.body.value_token()
         let value = mut self.branch_value(take yielded, token, ty, returning)
+        let end = arm.body.end_token()
         if self.state.is_some() {
+            if not returning and not self.is_copy(ty) {
+                self.check_outlived(value, end, token: expr.token)
+            }
             mut branches.push(FlowBranch(value: take value, token: token))
         }
-        mut self.pop_scope(arm.body.token)
+        mut self.pop_scope(end)
         join_into(mut out, from: mut self.state.extract(), alloc)
     }
     if arms.len() == 0 {
@@ -1991,6 +2067,19 @@ fn Flow.match_expr(
     self.state = out
     return mut self.branches_value(take branches, ty, returning)
 } Flow.match_expr
+
+/// Reports the holds of the value an arm yields, which the `match` at `token` uses, on the
+/// owners the arm binds, whose scope ends at `end`.
+fn Flow.check_outlived(self, yielded: FlowValue, end: u32, token: u32) {
+    expect self.scopes.len() > 0
+    let ending = self.declared(self.scopes.len() - 1)
+    for hold in yielded.holds {
+        if self.outlives(hold, ending: ending.view()) {
+            let held = Pending(hold: hold.copy(self.alloc), access: end, subject: self.name(hold.source.root))
+            self.report_conflict(held, token, used: self.written(hold.source))
+        }
+    }
+} Flow.check_outlived
 
 /// A construction: its values move in, except what a wrapped part wraps.
 fn Flow.construct(mut self, expr: TExpr, values: Slice[TLabelled], wrapped: bool) -> FlowValue {
@@ -2100,7 +2189,7 @@ fn Flow.projected(self, call: Call, receiver: FlowValue, token: u32) -> FlowValu
         return result
     }
     if receiver.form.is_none() {
-        mut result.holds.push(Hold(holder: UNBOUND_HOLDER, source: source.copy(alloc), held: held, token: token))
+        mut result.holds.push(Hold(holder: UNBOUND_HOLDER, source: source.copy(alloc), held: held, beyond: self.refers(call.args[0].expr.contents().ty), token: token))
     }
     return result
 } Flow.projected
@@ -2428,6 +2517,14 @@ fn Flow.check_mut_capture(self, capture: TCapture) {
     mut fixes.push(self.ck.fix_capture_deleted(self.item, head: word.token, last: name))
     self.report_fixed(nir::Span(head: word.token, last: name), code: diagnostic::Code.ClosureCaptureMode, take fixes)
 } Flow.check_mut_capture
+
+/// The token closing a `match` arm whose body this is.
+fn TExpr.end_token(self) -> u32 {
+    return match self.kind {
+        TKind.Block(block) => block.end
+        else => self.token
+    }
+} TExpr.end_token
 
 /// The token of the expression yielding an expression's value: a block's last statement's.
 fn TExpr.value_token(self) -> u32 {

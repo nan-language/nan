@@ -677,7 +677,7 @@ A value is derived from a projection result when it derives from it as [projecti
 
 - A hold is active exactly while its projection result is live; block structure does not extend it.
 - A `mut` access, move or assignment of a place path overlapping a frozen source, and any access to a place path overlapping a held source other than through the result, is an error (`own.conflict`).
-- The end of scope of an owner whose place path overlaps the source of an active hold is an error (`own.conflict`).
+- The end of scope of an owner whose place path overlaps the source of an active hold is an error (`own.conflict`), a name a `match` arm binds, whose scope is the arm, included. A source of type `Slice[T]`, `SliceMut[T]`, `Str` or `Dyn[I]` is excepted: what its projections give refers to the memory it refers to, which outlives it.
 - Assigning a value derived from a projection result to a place whose root is a `mut` parameter, `self` received by `mut`, or a `mut` capture, a lent `mut` place of a [task closure](16-concurrency.md#lending) included, is an error (`own.view-escape`).
 - A non-Copy projection result used without a binding is live until the end of its statement.
 
@@ -734,6 +734,31 @@ pub fn add_after_newest(mut inbox: Inbox, take extra: Frame) -> usize {
     mut inbox.frames.push(take extra) // error: own.conflict
     return newest.payload.len()
 } add_after_newest
+```
+
+```nan
+pub fn label(take name: Option[text::String], alloc: mem::Alloc) -> text::String {
+    let shown = match name {
+        Some(given) => given.as_str() // error: own.conflict
+        None => "unnamed"
+    }
+    return text::String.of(shown, alloc)
+} label
+
+pub fn initial(names: mem::List[text::String]) -> Option[u8] {
+    let first_name: Option[Str] = match names.len() == 0 {
+        true => None
+        false => Some(names[0].as_str())
+    }
+    let shown = match first_name {
+        Some(given) => given.as_bytes()
+        None => "unnamed".as_bytes()
+    }
+    if shown.is_empty() {
+        return None
+    }
+    return Some(shown[0])
+} initial
 ```
 
 ```nan

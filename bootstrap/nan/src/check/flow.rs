@@ -44,6 +44,8 @@ struct Hold {
     source: Path,
     /// Whether a mut projection holds the source, rather than a read one freezing it.
     held: bool,
+    /// Whether the source is a view whose projections give what it refers to, which outlives it.
+    beyond: bool,
     /// Where the hold began.
     token: Tok,
 }
@@ -387,6 +389,18 @@ impl<'c, 'a> Flow<'c, 'a> {
         !ty.has_error() && self.ck.has(ty, Property::Linear)
     }
 
+    /// Whether a value of type `ty` is nothing but a reference to memory, whose parts and views
+    /// its projections give.
+    fn refers(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Dyn(_) => true,
+            Ty::Item(item, _) => ["Slice", "SliceMut", "Str"]
+                .iter()
+                .any(|name| self.ck.db.core_item(name) == Some(*item)),
+            _ => false,
+        }
+    }
+
     /// Whether a local owns its value, so that it may be moved.
     fn owns(&self, local: LocalId) -> bool {
         if self.views.contains_key(&local) {
@@ -460,18 +474,23 @@ impl<'c, 'a> Flow<'c, 'a> {
             .cloned()
             .collect();
         for pending in fired {
-            let role = if pending.hold.held {
-                Role::Held
-            } else {
-                Role::Frozen
-            };
-            let because = vec![
-                self.reason(pending.hold.token, role, self.written(&pending.hold.source)),
-                self.reason(token, Role::Used, self.name(holder)),
-                self.reason(pending.access, Role::Accessed, pending.subject.clone()),
-            ];
-            self.report_because(pending.access, Code::OwnConflict, because);
+            self.report_conflict(&pending, token, self.name(holder));
         }
+    }
+
+    /// Reports an access conflicting with a hold that the use of `used` at `token` keeps.
+    fn report_conflict(&mut self, pending: &Pending, token: Tok, used: String) {
+        let role = if pending.hold.held {
+            Role::Held
+        } else {
+            Role::Frozen
+        };
+        let because = vec![
+            self.reason(pending.hold.token, role, self.written(&pending.hold.source)),
+            self.reason(token, Role::Used, used),
+            self.reason(pending.access, Role::Accessed, pending.subject.clone()),
+        ];
+        self.report_because(pending.access, Code::OwnConflict, because);
     }
 
     /// The checks every access to a place makes: the holds its root keeps, a move on a path to
@@ -779,11 +798,55 @@ impl<'c, 'a> Flow<'c, 'a> {
         value
     }
 
-    /// The end of the innermost scope at `token`: its linear values are checked, and the holds
-    /// its locals keep end.
+    /// The conflict of `hold` with the end of scope, at `token`, of an owner declared in the
+    /// scopes from `depth` inward.
+    fn outlived(&self, hold: &Hold, depth: usize, token: Tok) -> Option<Pending> {
+        let root = hold.source.root;
+        let ends = !hold.beyond
+            && self.scopes[depth..]
+                .iter()
+                .any(|scope| scope.locals.contains(&root))
+            && self.owns(root);
+        ends.then(|| Pending {
+            hold: hold.clone(),
+            access: token,
+            subject: self.name(root),
+        })
+    }
+
+    /// The end of scope, at `token`, of the owners declared in the scopes from `depth` inward:
+    /// each hold on one conflicts with it.
+    fn end_owners(&mut self, depth: usize, token: Tok) {
+        let Some(mut state) = self.state.take() else {
+            return;
+        };
+        let outlived = state
+            .holds
+            .iter()
+            .filter(|hold| {
+                !state
+                    .moved
+                    .keys()
+                    .any(|moved| hold.source.starts_with(moved))
+            })
+            .filter_map(|hold| self.outlived(hold, depth, token));
+        state.pending.extend(outlived);
+        let ended: Vec<LocalId> = self.scopes[depth..]
+            .iter()
+            .flat_map(|scope| scope.locals.iter().copied())
+            .collect();
+        state
+            .holds
+            .retain(|hold| !ended.contains(&hold.source.root));
+        self.state = Some(state);
+    }
+
+    /// The end of the innermost scope at `token`: its linear values are checked, the holds on its
+    /// owners conflict with their end, and the holds its locals keep end.
     fn pop_scope(&mut self, token: Tok) {
         let depth = self.scopes.len() - 1;
         self.exit_scopes(depth, token);
+        self.end_owners(depth, token);
         let scope = self.scopes.pop().expect("a scope");
         self.forget(|holder| scope.locals.contains(&holder));
         if let Some(state) = self.state.as_mut() {
@@ -1015,12 +1078,14 @@ impl<'c, 'a> Flow<'c, 'a> {
             Mode::Take => self.take(&found, &iterated.ty, iterated.token),
             Mode::Mut => {
                 self.write(&found, Access::Mut, iterated.token);
-                self.hold(&found, holder, true, iterated.token, &mut element);
+                let iterated_value = (&found, &iterated.ty);
+                self.hold(iterated_value, holder, true, iterated.token, &mut element);
             }
             Mode::Read if iterated.ty == *cursor => self.take(&found, &iterated.ty, iterated.token),
             Mode::Read => {
                 self.read(&found, iterated.token);
-                self.hold(&found, holder, false, iterated.token, &mut element);
+                let iterated_value = (&found, &iterated.ty);
+                self.hold(iterated_value, holder, false, iterated.token, &mut element);
             }
         }
         let linear_cursor = self.is_linear(cursor).then_some(token);
@@ -1040,7 +1105,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     /// Places on a projection's receiver the hold its result carries, kept by `holder`.
     fn hold(
         &mut self,
-        receiver: &Value,
+        (receiver, ty): (&Value, &Ty),
         holder: LocalId,
         held: bool,
         token: Tok,
@@ -1055,6 +1120,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 holder,
                 source: source.clone(),
                 held,
+                beyond: self.refers(ty),
                 token,
             };
             if let Some(state) = self.state.as_mut() {
@@ -1195,6 +1261,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                     let mut held = Value::default();
                     match &part.place {
                         Some(_) if part.form.is_none() => {
+                            let part = (part, &pattern.ty);
                             self.hold(part, local, false, pattern.token, &mut held);
                         }
                         _ => self.keep_holds(local, part),
@@ -1455,9 +1522,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 self.branches_value(branches, &expr.ty, returning)
             }
             TKind::Block(block) => self.block(block, returning),
-            TKind::Match { scrutinee, arms } => {
-                self.match_expr(scrutinee, arms, &expr.ty, returning)
-            }
+            TKind::Match { scrutinee, arms } => self.match_expr(expr, (scrutinee, arms), returning),
             TKind::Closure(closure) => self.closure(expr.token, closure),
             TKind::When { accesses, body, .. } => {
                 self.suspend(expr.token);
@@ -1544,6 +1609,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             self.report(token, Code::OwnLinearDropped);
         }
         self.exit_scopes(scopes, token);
+        self.end_owners(scopes, token);
         let state = self.state.take();
         let target = &mut self.loops[index];
         if breaks {
@@ -1556,11 +1622,11 @@ impl<'c, 'a> Flow<'c, 'a> {
     /// A `match`, `returning` when the value it yields is a projection's returned value.
     fn match_expr(
         &mut self,
-        scrutinee: &TExpr,
-        arms: &[super::tir::TArm],
-        ty: &Ty,
+        expr: &TExpr,
+        (scrutinee, arms): (&TExpr, &[super::tir::TArm]),
         returning: bool,
     ) -> Value {
+        let ty = &expr.ty;
         let found = self.expr(scrutinee);
         let owned = (found.form.is_none() || found.form == Some(Form::View))
             && found.place.as_ref().is_none_or(|path| self.owns(path.root));
@@ -1590,10 +1656,14 @@ impl<'c, 'a> Flow<'c, 'a> {
             let yielded = self.expr(&arm.body);
             let token = value_token(&arm.body);
             let yielded = self.branch_value(yielded, token, ty, returning);
+            let end = end_token(&arm.body);
             if self.state.is_some() {
+                if !returning && !self.is_copy(ty) {
+                    self.check_outlived(&yielded, end, expr.token);
+                }
                 branches.push((yielded, token));
             }
-            self.pop_scope(arm.body.token);
+            self.pop_scope(end);
             merge(&mut out, self.state.take());
         }
         if arms.is_empty() {
@@ -1601,6 +1671,21 @@ impl<'c, 'a> Flow<'c, 'a> {
         }
         self.state = out;
         self.branches_value(branches, ty, returning)
+    }
+
+    /// Reports the holds of the value an arm yields, which the `match` at `token` uses, on the
+    /// owners the arm binds, whose scope ends at `end`.
+    fn check_outlived(&mut self, yielded: &Value, end: Tok, token: Tok) {
+        let depth = self.scopes.len() - 1;
+        let outlived: Vec<Pending> = yielded
+            .holds
+            .iter()
+            .filter_map(|hold| self.outlived(hold, depth, end))
+            .collect();
+        for pending in outlived {
+            let source = self.written(&pending.hold.source);
+            self.report_conflict(&pending, token, source);
+        }
     }
 
     /// A construction: its values move in, except what a wrapped part wraps.
@@ -1733,6 +1818,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 holder: UNBOUND,
                 source: source.clone(),
                 held,
+                beyond: self.refers(&call.args[0].expr.ty),
                 token,
             });
         }
@@ -1913,6 +1999,14 @@ impl<'c, 'a> Flow<'c, 'a> {
             }
         }
         value
+    }
+}
+
+/// The token closing a `match` arm.
+fn end_token(body: &TExpr) -> Tok {
+    match &body.kind {
+        TKind::Block(block) => block.end,
+        _ => body.token,
     }
 }
 

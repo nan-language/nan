@@ -93,8 +93,8 @@ fn jobs_space_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) -> bool {
             discard space_call(mut lo, mut fx, number: SPACE_END, args: call.view())
             supply.done(mut lo, mut fx)
         }
-        "nanos::wait_orders" => jobs_space_wait(mut lo, mut fx, supply, data_name: SPACE_ORDERS, timer: None)
-        "nanos::rung" => jobs_space_wait(mut lo, mut fx, supply, data_name: SPACE_BELL, timer: Some(supply.param(0).scalar_value()))
+        "nanos::wait_orders" => jobs_wait_orders(mut lo, mut fx, supply)
+        "nanos::rung" => jobs_rung(mut lo, mut fx, supply)
         "nanos::trap_number" => {
             let record = trap_record(mut fx, trap: supply.param(0))
             let kind = mut fx.load(PTR, addr: record, offset: TRAP_RECORD_KIND)
@@ -120,16 +120,27 @@ fn jobs_space_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) -> bool {
     return true
 } jobs_space_lower
 
-/// Waits with the operation in the reserved data `data_name` while it waits, arming a timer due
-/// `timer` nanoseconds from now when given one, and fails as cancelled when the wait was.
-fn jobs_space_wait(mut lo: Lowering, mut fx: Fx, supply: Supply, data_name: Str, timer: Option[clif::Value]) {
-    let slot = mut lo.reserved(mut fx, data_name, size: 8, align: 8)
+/// `nanos::rung(ns)`: waits with a timer due `ns` nanoseconds from now, whose waiter has a ring of
+/// a doorbell expire it, and fails as cancelled when the wait was.
+fn jobs_rung(mut lo: Lowering, mut fx: Fx, supply: Supply) {
+    let ns = supply.param(0).scalar_value()
+    let cancelled = sims_wait(mut lo, mut fx, slot: None, enqueue: fn(mut lo1: Lowering, mut fx1: Fx, op: clif::Value) {
+        let bell = mut fx1.ptr(1)
+        mut fx1.store(bell, addr: op, offset: OPERATION_WAITER)
+        mut lo1.kernel_arm(mut fx1, op, ns)
+    })
+    mut fx.if_true(cancelled, then: fn[mut lo](mut fx1: Fx) {
+        sims_fail_cancelled(mut lo, fx: mut fx1, supply)
+    })
+    supply.done(mut lo, mut fx)
+} jobs_rung
+
+/// `nanos::wait_orders()`: waits with the operation in the data `SPACE_ORDERS` while it waits, and
+/// fails as cancelled when the wait was.
+fn jobs_wait_orders(mut lo: Lowering, mut fx: Fx, supply: Supply) {
+    let slot = mut lo.reserved(mut fx, data_name: SPACE_ORDERS, size: 8, align: 8)
     let cancelled = sims_wait(mut lo, mut fx, slot: None, enqueue: fn(mut lo1: Lowering, mut fx1: Fx, op: clif::Value) {
         mut fx1.store(op, addr: slot, offset: 0)
-        match timer {
-            Some(ns) => mut lo1.kernel_arm(mut fx1, op, ns)
-            None => {}
-        }
     })
     let zero = mut fx.ptr(0)
     mut fx.store(zero, addr: slot, offset: 0)
@@ -137,7 +148,7 @@ fn jobs_space_wait(mut lo: Lowering, mut fx: Fx, supply: Supply, data_name: Str,
         sims_fail_cancelled(mut lo, fx: mut fx1, supply)
     })
     supply.done(mut lo, mut fx)
-} jobs_space_wait
+} jobs_wait_orders
 
 /// The index in an `hw::UserState`'s registers of each argument of a system call, of its number,
 /// of its result and of the fourth argument of a call: on x86_64 `rdi`, `rsi`, `rdx`, `r10`, `r8`,

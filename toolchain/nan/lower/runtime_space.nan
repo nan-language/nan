@@ -35,9 +35,6 @@ const SPACE_FAULT_ROUTINE: Str = "_NSuser_fault"
 /// routine's frame.
 const SPACE_FAULT_GAP: u64 = 32
 
-/// The data holding the operation of the task waiting on the doorbell, zero when none waits.
-pkg const SPACE_BELL: Str = "_NSspace_bell"
-
 /// The data holding the operation of the task waiting for its kernel's orders, zero when none
 /// waits.
 pkg const SPACE_ORDERS: Str = "_NSspace_orders"
@@ -217,8 +214,8 @@ fn space_settle(mut lo: Lowering, mut fx: Fx) {
     })
 } space_settle
 
-/// Waits until the first timer is due, or for good without one, or until the kernel rings the
-/// doorbell, which wakes the task waiting on it, or has orders, which wakes the task waiting for
+/// Waits until the first timer is due, or for good without one, or until the kernel rings a
+/// doorbell, which wakes every task waiting on one, or has orders, which wakes the task waiting for
 /// them; then expires the timers due.
 fn space_idle(mut lo: Lowering, mut fx: Fx) {
     let state_address = mut lo.state(mut fx)
@@ -253,21 +250,38 @@ fn space_idle(mut lo: Lowering, mut fx: Fx) {
     let rung_bit = mut fx.b.band_imm_s(woke, y: SPACE_RUNG)
     let woken = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: rung_bit, y: 0)
     mut fx.if_true(woken, then: fn[mut lo](mut fx1: Fx) {
-        let slot = mut lo.reserved(mut fx1, data_name: SPACE_BELL, size: 8, align: 8)
-        let op = mut fx1.load(PTR, addr: slot, offset: 0)
-        let waiting = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: op, y: 0)
-        mut fx1.if_true(waiting, then: fn[mut lo](mut fx2: Fx) {
-            let zero = mut fx2.ptr(0)
-            mut fx2.store(zero, addr: slot, offset: 0)
-            let claimed = claim_armed(mut lo, fx: mut fx2, op)
-            mut fx2.if_true(claimed, then: fn[mut lo](mut fx3: Fx) {
-                let expired = mut fx3.int(clif::Type.Int32, value: TASKS_EXPIRED)
-                deliver(mut lo, fx: mut fx3, op, result: expired)
-            })
-        })
+        wake_rung(mut lo, fx: mut fx1)
     })
     mut lo.expire_timers(mut fx)
 } space_idle
+
+/// Wakes each task waiting on a doorbell, whose operation is a timer a wait armed with a waiter.
+fn wake_rung(mut lo: Lowering, mut fx: Fx) {
+    let state_address = mut lo.state(mut fx)
+    let head = mut fx.load(PTR, addr: state_address, offset: STATE_TIMERS)
+    let armed = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: head, y: 0)
+    mut fx.if_true(armed, then: fn[mut lo](mut fx1: Fx) {
+        discard mut fx1.repeat(fx1.list1(head).view(), body: fn[mut lo](mut fx2: Fx, state: Slice[clif::Value]) -> Pass {
+            expect state.len() > 0
+            let op = state[0]
+            let next = mut fx2.load(PTR, addr: op, offset: OPERATION_NEXT)
+            let op_kind = mut fx2.load(PTR, addr: op, offset: OPERATION_KIND)
+            let wait = mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: op_kind, y: TASKS_KIND_WAIT)
+            let waiter = mut fx2.load(PTR, addr: op, offset: OPERATION_WAITER)
+            let bell = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: waiter, y: 0)
+            let ringing = mut fx2.b.band(wait, y: bell)
+            mut fx2.if_true(ringing, then: fn[mut lo](mut fx3: Fx) {
+                let claimed = claim_armed(mut lo, fx: mut fx3, op)
+                mut fx3.if_true(claimed, then: fn[mut lo](mut fx4: Fx) {
+                    let expired = mut fx4.int(clif::Type.Int32, value: TASKS_EXPIRED)
+                    deliver(mut lo, fx: mut fx4, op, result: expired)
+                })
+            })
+            let more = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: next, y: 0)
+            return Pass(again: more, next: fx2.list1(next))
+        })
+    })
+} wake_rung
 
 /// Expires the timers due, when any is armed.
 fn space_reap(mut lo: Lowering, mut fx: Fx) {

@@ -19,7 +19,7 @@ use super::super::stack::{At, Demand, Judged, Report};
 use super::super::trap::{OPERAND_RECORD, kind_number};
 use super::super::{CALL_CONV, Instance, Lowering, lines};
 use super::system::unavailable_unless;
-use super::tasks::{self, EXPIRED, thread};
+use super::tasks::{self, EXPIRED, kind, operation, thread};
 use super::{Routine, state, tables};
 use crate::check::ty::no_args;
 use crate::nir::{Role, Span};
@@ -49,13 +49,6 @@ const FAULT_ROUTINE: &str = "_NSuser_fault";
 /// The most stack below a faulting thread's stack pointer that its kernel leaves above the fault
 /// routine's frame.
 pub const FAULT_GAP: u64 = 32;
-
-/// The operation of the task waiting on the doorbell, zero when none waits.
-pub const BELL: Reserved = Reserved {
-    name: "_NSspace_bell",
-    size: 8,
-    align: 8,
-};
 
 /// The operation of the task waiting for its kernel's orders, zero when none waits.
 pub const ORDERS: Reserved = Reserved {
@@ -234,9 +227,9 @@ pub fn settle(lo: &mut Lowering, fx: &mut Fx) {
     });
 }
 
-/// Waits until the first timer is due, or for good without one, or until the kernel rings the
-/// doorbell, which wakes the task waiting on it, or has orders, which wakes the task waiting for
-/// them; then expires the timers due.
+/// Waits until the first timer is due, or for good without one, or until the kernel rings a
+/// doorbell, which wakes every task waiting on one, or has orders, which wakes the task waiting
+/// for them; then expires the timers due.
 pub fn idle(lo: &mut Lowering, fx: &mut Fx) {
     let state_address = lo.state(fx);
     let lock = fx.offset(state_address, state::TIMER_LOCK);
@@ -247,7 +240,7 @@ pub fn idle(lo: &mut Lowering, fx: &mut Fx) {
         armed,
         &[PTR],
         |fx| {
-            let due = fx.load(PTR, first, super::tasks::operation::DUE);
+            let due = fx.load(PTR, first, operation::DUE);
             let one = fx.ptr(1);
             vec![fx.b.ins().umax(due, one)]
         },
@@ -270,21 +263,35 @@ pub fn idle(lo: &mut Lowering, fx: &mut Fx) {
     });
     let rung = fx.b.ins().band_imm_s(woke, RUNG);
     let rung = fx.b.ins().icmp_imm_s(IntCC::NotEqual, rung, 0);
-    fx.when(rung, |fx| {
-        let slot = lo.reserved(fx, BELL);
-        let op = fx.load(PTR, slot, 0);
-        let waiting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, op, 0);
-        fx.when(waiting, |fx| {
-            let zero = fx.ptr(0);
-            fx.store(zero, slot, 0);
-            let claimed = super::timers::claim_armed(lo, fx, op);
-            fx.when(claimed, |fx| {
-                let expired = fx.int(types::I32, EXPIRED);
-                tasks::deliver(lo, fx, op, expired);
+    fx.when(rung, |fx| wake_rung(lo, fx));
+    lo.expire_timers(fx);
+}
+
+/// Wakes each task waiting on a doorbell, whose operation is a timer a wait armed with a waiter.
+fn wake_rung(lo: &mut Lowering, fx: &mut Fx) {
+    let state_address = lo.state(fx);
+    let first = fx.load(PTR, state_address, state::TIMERS);
+    let armed = fx.b.ins().icmp_imm_s(IntCC::NotEqual, first, 0);
+    fx.when(armed, |fx| {
+        fx.repeat(&[first], |fx, state| {
+            let op = state[0];
+            let next = fx.load(PTR, op, operation::NEXT);
+            let op_kind = fx.load(PTR, op, operation::KIND);
+            let wait = fx.b.ins().icmp_imm_s(IntCC::Equal, op_kind, kind::WAIT);
+            let waiter = fx.load(PTR, op, operation::WAITER);
+            let bell = fx.b.ins().icmp_imm_s(IntCC::NotEqual, waiter, 0);
+            let ringing = fx.b.ins().band(wait, bell);
+            fx.when(ringing, |fx| {
+                let claimed = super::timers::claim_armed(lo, fx, op);
+                fx.when(claimed, |fx| {
+                    let expired = fx.int(types::I32, EXPIRED);
+                    tasks::deliver(lo, fx, op, expired);
+                });
             });
+            let more = fx.b.ins().icmp_imm_s(IntCC::NotEqual, next, 0);
+            (more, vec![next])
         });
     });
-    lo.expire_timers(fx);
 }
 
 /// Expires the timers due, when any is armed.

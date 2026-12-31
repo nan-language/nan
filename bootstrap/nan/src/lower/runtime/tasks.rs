@@ -217,7 +217,8 @@ pub mod operation {
     pub const NEXT: u64 = 48;
     pub const PREVIOUS: u64 = 56;
     /// For a deadline, the task to wake once it completes, and the next deadline its task
-    /// armed; for a wait in a sim, the sim's record; for a Windows request, its handle and the
+    /// armed; for a wait in a sim, the sim's record; for a wait on a doorbell of an isolated
+    /// space, one; for a Windows request, its handle and the
     /// thread running it, zero for one through the completion port; for a wait on a macOS
     /// target's descriptor, its kqueue filter and the descriptor.
     pub const WAITER: u64 = 64;

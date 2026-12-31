@@ -9,10 +9,9 @@ use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, Value, condcodes::
 
 use super::super::Lowering;
 use super::super::body::Held;
-use super::super::data::Reserved;
 use super::super::fx::{Fx, PTR};
 use super::super::runtime::tables::mint_base;
-use super::super::runtime::tasks::trap_record;
+use super::super::runtime::tasks::{operation, trap_record};
 use super::super::runtime::{Routine, report, space};
 use super::super::trap::{KINDS, kind_number};
 use super::sys::view;
@@ -94,11 +93,8 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
             space::call(lo, fx, space::END, &call);
             supply.done(lo, fx);
         }
-        "nanos::wait_orders" => space_wait(lo, fx, supply, space::ORDERS, None),
-        "nanos::rung" => {
-            let ns = supply.param(0).scalar();
-            space_wait(lo, fx, supply, space::BELL, Some(ns));
-        }
+        "nanos::wait_orders" => wait_orders(lo, fx, supply),
+        "nanos::rung" => rung(lo, fx, supply),
         "nanos::trap_number" => {
             let record = word_of(fx, supply.param(0));
             let kind = fx.load(PTR, record, trap_record::KIND);
@@ -134,21 +130,25 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
     true
 }
 
-/// Waits with the operation in the reserved data `slot` while it waits, arming a timer due `timer`
-/// nanoseconds from now when given one, and fails as cancelled when the wait was.
-fn space_wait(
-    lo: &mut Lowering,
-    fx: &mut Fx,
-    supply: &Supply,
-    slot: Reserved,
-    timer: Option<Value>,
-) {
-    let slot = lo.reserved(fx, slot);
+/// `nanos::rung(ns)`: waits with a timer due `ns` nanoseconds from now, whose waiter has a ring of
+/// a doorbell expire it, and fails as cancelled when the wait was.
+fn rung(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
+    let ns = supply.param(0).scalar();
     let cancelled = sims::wait(lo, fx, None, |lo, fx, op| {
+        let bell = fx.ptr(1);
+        fx.store(bell, op, operation::WAITER);
+        lo.kernel_arm(fx, op, ns);
+    });
+    fx.when(cancelled, |fx| sims::fail_cancelled(lo, fx, supply));
+    supply.done(lo, fx);
+}
+
+/// `nanos::wait_orders()`: waits with the operation in the data `ORDERS` while it waits, and fails
+/// as cancelled when the wait was.
+fn wait_orders(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
+    let slot = lo.reserved(fx, space::ORDERS);
+    let cancelled = sims::wait(lo, fx, None, |_, fx, op| {
         fx.store(op, slot, 0);
-        if let Some(ns) = timer {
-            lo.kernel_arm(fx, op, ns);
-        }
     });
     let zero = fx.ptr(0);
     fx.store(zero, slot, 0);

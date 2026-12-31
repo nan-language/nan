@@ -631,9 +631,9 @@ fn booked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frames: 
 
 /// Holds the ledger's book and runs the typed job in one space: the job traps dividing by zero while
 /// the book is held, then divides again, then adds and settles through a gauge twice, logging the
-/// second time through a log of its own and denied a random source, another book held there adds and is abandoned, a third
-/// ends breaching its link, and the first book adds before and after, fills past what its link
-/// carries in between, and ends with its total.
+/// second time through a log of its own and denied a random source, another book held there adds,
+/// answers in turn with the first and is abandoned, a third ends breaching its link, and the first
+/// book adds before and after, fills past what its link carries in between, and ends with its total.
 fn shared(cpu: hw::Ring0, book: sys::load::Isolated, job: sys::load::Isolated, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
     let gauging = gauges::open(grants.clock, alloc: grants.alloc)
     defer gauges::close(take gauging)
@@ -665,13 +665,14 @@ fn shared(cpu: hw::Ring0, book: sys::load::Isolated, job: sys::load::Isolated, g
             say_answer(text: "neighbour settled ", bytes: take settled, alloc: grants.alloc)
             let own = report("neighbour", outcome: attempt await nanos::run_isolated(space, job, link: neighbour, services: own_services(grants), caps, input: encoded(Ask.Gauge(7), alloc: grants.alloc), frames: mut loan, exec: grants.exec, alloc: grants.alloc), alloc: grants.alloc)
             say_answer(text: "neighbour settled ", bytes: take own, alloc: grants.alloc)
-            try await task::scope(grants.exec, body: fn[mut loan](s: task::Scope) fails task::Cancelled uses wait {
-                let second = s.spawn(fn[mut loan]() fails task::Cancelled uses wait limits stack 196_608 {
-                    discard attempt await nanos::hold_isolated(space, job: book, component: "Book", link: other, services: services(grants), caps, checkpoint: None, runner: sys::Runner.denied(), frames: mut loan, exec: grants.exec, alloc: grants.alloc, body: fn(take another: nanos::Instance) fails nanos::InstanceError uses wait {
+            try await task::scope(grants.exec, body: fn[mut loan, mut held](s: task::Scope) fails task::Cancelled uses wait {
+                let second = s.spawn(fn[mut loan, mut held]() fails task::Cancelled uses wait limits stack 196_608 {
+                    discard attempt await nanos::hold_isolated(space, job: book, component: "Book", link: other, services: services(grants), caps, checkpoint: None, runner: sys::Runner.denied(), frames: mut loan, exec: grants.exec, alloc: grants.alloc, body: fn[mut held](take another: nanos::Instance) fails nanos::InstanceError uses wait {
                         var abandoning = another
                         defer take abandoning.abandon()
                         say(text: "other ")
                         try await added(mut abandoning, amount: 3, grants)
+                        try await alternated(mut held, other: mut abandoning, grants)
                         abandoning.domain().contents().trigger()
                         undefer abandoning
                         say(text: "other book ")
@@ -782,6 +783,30 @@ fn images_lent(cpu: hw::Ring0, ledger: sys::load::Isolated, grants: Grants, mut 
     take first_link.release(mut frames)
     take second_link.release(mut frames)
 } images_lent
+
+/// How many times each of two books of a space is asked its health in turn with the other, and the
+/// time that takes at most when no answer waits for the space to look at its rings again by itself.
+const ALTERNATIONS: u32 = 10
+
+const ALTERNATED_NS: u64 = 5_000_000_000
+
+/// Asks two books of a space their health in turn, and writes whether they answered in time.
+fn alternated(mut one: nanos::Instance, mut other: nanos::Instance, grants: Grants) fails nanos::InstanceError uses wait {
+    let from = elapsed(grants)
+    for _ in 0..<ALTERNATIONS {
+        discard try await mut one.health()
+        discard try await mut other.health()
+    }
+    say(text: "books answering in turn in time ")
+    say_flag(elapsed(grants) - from < ALTERNATED_NS)
+} alternated
+
+fn elapsed(grants: Grants) -> u64 {
+    return match attempt grants.clock.elapsed_ns() {
+        Ok(ns) => ns
+        Err(_) => 0
+    }
+} elapsed
 
 /// The receivers through which the books of `images_lent` hear that the first runs, that the second
 /// runs and that the first has ended.
@@ -1674,11 +1699,7 @@ fn reposted(mut book: nanos::Instance, take message: sys::Encoded, grants: Grant
         })
         try await book.incoming()
         say(text: "book reposted ")
-        let from_ns = match attempt grants.clock.elapsed_ns() {
-            Ok(elapsed) => elapsed
-            Err(_) => 0
-        }
-        let stepped = try await task::paced(grants.clock, at_ns: from_ns + 3_600_000_000_000, body: fn[mut book]() -> Option[sys::Handled] fails nanos::InstanceError uses wait {
+        let stepped = try await task::paced(grants.clock, at_ns: elapsed(grants) + 3_600_000_000_000, body: fn[mut book]() -> Option[sys::Handled] fails nanos::InstanceError uses wait {
             return try await mut book.step()
         })
         match stepped {

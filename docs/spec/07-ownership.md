@@ -392,7 +392,7 @@ At a call of a projection:
 - A view value is owned and moved like any value, and every value it moves into derives from it.
 - A part is **writable** when it is the result of a mut projection, a payload of a wrapped part that a mut projection returns, or a field of a writable part, except a part that the `next` of a [read cursor](#iteration) yields or that `core::Cursor.next` yields through a bound or `Dyn[I]`. Every other part is **read-only**. Assigning a read-only part or a field of one, or accessing either by `mut`, is an error (`own.read-only-view`).
 - A view value that the `next` of a read cursor yields, or that `core::Cursor.next` yields through a bound or `Dyn[I]`, is read-only, and so is every value derived from it: accessing one by `mut` is an error (`own.read-only-view`).
-- A non-Copy result of a projection whose receiver is a temporary, and every value derived from it, is used only before that temporary's end of scope; binding one to a name whose scope extends past it, or yielding one as the value of the branch that creates the temporary, is an error (`own.temporary-source`).
+- A non-Copy result of a projection whose receiver is a temporary, and every value derived from it, is used only before that temporary's end of scope; binding one to a name whose scope extends past it, assigning one, passing one by `take` to a call that receives by `mut` a view that [may keep](#holds) it, or yielding one as the value of the branch that creates the temporary, is an error (`own.temporary-source`).
 
 A function without `proj` may implement a `proj` interface method when its result type is droppable; otherwise the implementing function is an error (`interface.head-mismatch`, [conformance](08-generics-interfaces.md#conformance)). Called through its own type, its result is owned. Called through the interface, a bound or `Dyn[I]`, its result has the form the interface method's head fixes, and the caller releases it when it is no longer live.
 
@@ -673,12 +673,14 @@ pub fn append_reading(mut readings: mem::Map[u32, mem::List[u16]], sensor: u32, 
 
 A **hold** is the restriction a live projection result places on its **source**, the place path of the projection's receiver. When the receiver is a projection result or derives from one, that result's hold stays active as well. After a read projection the source is **frozen**: it is only read. After a mut projection it is **held**: it is reached only through the result.
 
-A value is derived from a projection result when it derives from it as [projection results](#projection-results) define with the result as receiver, is a name a pattern binds to a value it holds, is a value it moves or is built into, is a call result that [view positions](05-properties.md#view-positions) derives from it, or is a closure capturing it; a copy of a Copy part is not derived. A projection result is **live** at a point of its item's control-flow graph when a path from that point reaches a use of it or of a value derived from it. The graph includes loop back edges, the span of each call that a closure capturing it is passed to, and each scope exit whose deferred calls use it. Releasing a value is not a use.
+A value is derived from a projection result when it derives from it as [projection results](#projection-results) define with the result as receiver, is a name a pattern binds to a value it holds, is a value it moves or is built into, is a place holding a value it is assigned to, is a view that may keep it and that the call taking it by `take` receives by `mut`, is a call result that [view positions](05-properties.md#view-positions) derives from it, or is a closure capturing it; a copy of a Copy part is not derived. A projection result is **live** at a point of its item's control-flow graph when a path from that point reaches a use of it or of a value derived from it. The graph includes loop back edges, the span of each call that a closure capturing it is passed to, and each scope exit whose deferred calls use it. Releasing a value is not a use.
 
 - A hold is active exactly while its projection result is live; block structure does not extend it.
 - A `mut` access, move or assignment of a place path overlapping a frozen source, and any access to a place path overlapping a held source other than through the result, is an error (`own.conflict`).
-- The end of scope of an owner whose place path overlaps the source of an active hold is an error (`own.conflict`), a name a `match` arm binds, whose scope is the arm, included. A source of type `Slice[T]`, `SliceMut[T]`, `Str` or `Dyn[I]` is excepted: what its projections give refers to the memory it refers to, which outlives it.
-- Assigning a value derived from a projection result to a place whose root is a `mut` parameter, `self` received by `mut`, or a `mut` capture, a lent `mut` place of a [task closure](16-concurrency.md#lending) included, is an error (`own.view-escape`).
+- The end of scope of an owner whose place path overlaps the source of an active hold is an error (`own.conflict`), a name a `match` arm binds, whose scope is the arm, included. A source of type `Slice[T]`, `SliceMut[T]`, `Str` or `Dyn[I]` is excepted: what its projections give refers to the memory it refers to, which outlives it. For the same reason, such a source may be assigned a value derived from it.
+- Assigning the whole of a binding that owns its value is not a use of it, and ends the holds of the value it held.
+- Assigning a value derived from a projection result, or from a view a closure receives, to a place whose root is a `mut` parameter, `self` received by `mut`, or a `mut` capture, a lent `mut` place of a [task closure](16-concurrency.md#lending) included, is an error (`own.view-escape`), and so is a call taking the value by `take` that receives by `mut` such a place that may keep it.
+- A view a call receives by `mut` **may keep** each view the call takes by `take`. One whose type is a base type without a view as type argument keeps only a view whose type is or contains that base type.
 - A non-Copy projection result used without a binding is live until the end of its statement.
 
 ```nan
@@ -759,6 +761,80 @@ pub fn initial(names: mem::List[text::String]) -> Option[u8] {
     }
     return Some(shown[0])
 } initial
+```
+
+```nan
+pub fn last_label(names: u32, alloc: mem::Alloc) -> text::String {
+    var shown: Str = "unnamed"
+    for _ in 0..<names {
+        let name = text::String.of("label", alloc)
+        shown = name.as_str()
+    } // error: own.conflict
+    return text::String.of(shown, alloc)
+} last_label
+
+pub fn halved(take bytes: Slice[u8]) -> usize {
+    var rest = bytes
+    while rest.len() > 1 {
+        let Some(shorter) = rest.prefix(rest.len() / 2) else {
+            break
+        }
+        rest = shorter
+    }
+    return rest.len()
+} halved
+```
+
+```nan
+pub closed view struct Pair {
+    pub left: Str
+    pub right: Str
+} Pair
+
+pub fn Pair.set_left(mut self, take left: Str) {
+    self.left = left
+} Pair.set_left
+
+pub fn relabelled(alloc: mem::Alloc) -> text::String {
+    var name = text::String.of("label", alloc)
+    var pair = Pair(left: "", right: "")
+    mut pair.set_left(name.as_str())
+    name = text::String.of(pair.right, alloc) // error: own.conflict
+    return text::String.of(pair.left, alloc)
+} relabelled
+```
+
+```nan
+pub fn extracted(alloc: mem::Alloc) -> bool {
+    var name = text::String.of("label", alloc)
+    var held: Option[Str] = Some(name.as_str())
+    let shown = mut held.extract()
+    name = text::String.empty(alloc) // error: own.conflict
+    return shown == Some("label")
+} extracted
+```
+
+```nan
+pub fn fresh_label(alloc: mem::Alloc) -> text::String {
+    var shown: Str = "unnamed"
+    shown = text::String.of("label", alloc).as_str() // error: own.temporary-source
+    return text::String.of(shown, alloc)
+} fresh_label
+```
+
+```nan
+pub fn give(keep: fn(take given: Str), alloc: mem::Alloc) {
+    let name = text::String.of("label", alloc)
+    keep(name.as_str())
+} give
+
+pub fn kept_label(alloc: mem::Alloc) -> text::String {
+    var shown: Str = "unnamed"
+    give(fn[mut shown](take given: Str) {
+        shown = given // error: own.view-escape
+    }, alloc)
+    return text::String.of(shown, alloc)
+} kept_label
 ```
 
 ```nan

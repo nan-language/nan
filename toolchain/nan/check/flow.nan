@@ -6,6 +6,9 @@ const CURSOR_HOLDERS: u32 = 0x7FFF_FFFF
 /// The holder of a projection result no local binds yet.
 const UNBOUND_HOLDER: LocalId = LocalId(index: 0xFFFF_FFFF)
 
+/// The root of what a view a closure receives refers to, which its caller holds.
+const LENT_ROOT: LocalId = LocalId(index: 0xFFFF_FFFE)
+
 /// Whether a place was moved on every path reaching a point, or on some.
 enum MovedOn derives Copy, Eq {
     Some
@@ -303,6 +306,19 @@ fn FlowState.add_pending(mut self, holds: Slice[Hold], access: u32, subject: Str
         discard mut self.pending.insert(Pending(hold: hold.copy(alloc), access: access, subject: text::String.of(subject, alloc)))
     }
 } FlowState.add_pending
+
+/// Keeps in `keeper` the holds of a value stored in it by the access at `access` to `subject`,
+/// which conflicts with a hold on `keeper` itself unless the hold refers beyond it.
+fn FlowState.store(mut self, keeper: LocalId, holds: Slice[Hold], access: u32, subject: Str, alloc: mem::Alloc) {
+    for held in holds {
+        let hold = held.held_by(keeper, alloc)
+        if hold.source.root != keeper {
+            discard mut self.holds.insert(take hold)
+        } else if not hold.beyond {
+            discard mut self.pending.insert(Pending(hold: take hold, access: access, subject: text::String.of(subject, alloc)))
+        }
+    }
+} FlowState.store
 
 /// A path moved on every path here, at `token`.
 fn FlowState.move_path(mut self, path: Path, token: u32, alloc: mem::Alloc) {
@@ -773,14 +789,25 @@ fn Flow.report_conflict(self, held: Pending, token: u32, take used: text::String
     self.report_because(held.access, code: diagnostic::Code.OwnConflict, take because)
 } Flow.report_conflict
 
-/// The checks every access to a place makes: the holds its root keeps, a move on a path to
-/// it, and the holds it conflicts with.
+/// Whether a path is a local holding its value, rather than a view binding or a field.
+fn Flow.is_owned_root(self, path: Path) -> bool {
+    return path.fields.len() == 0 and not self.views.contains(path.root)
+} Flow.is_owned_root
+
+/// The checks every access to a place makes: the holds its root keeps, which overwriting the root
+/// ends, a move on a path to it, and the holds it conflicts with.
 fn Flow.access(mut self, path: Path, access: AccessKind, token: u32) {
     let alloc = self.alloc
     if self.local_kind(path.root) == LocalKind.Capture(ast::Mode.Read) {
         mut self.capture_reads.push(path.copy(alloc))
     }
-    mut self.use_holder(path.root, token)
+    if access == AccessKind.Assign and self.is_owned_root(path) {
+        if not self.first_use.contains(path.root) {
+            discard mut self.first_use.insert(path.root, value: token)
+        }
+    } else {
+        mut self.use_holder(path.root, token)
+    }
     let Some(state) = self.state else {
         return
     }
@@ -1632,6 +1659,19 @@ fn Flow.match_fields(
     mut self.change_state(fn(mut state: FlowState) => mut state.move_path(path, token: pattern.token, alloc))
 } Flow.match_fields
 
+/// Places on a view a closure receives the hold of its caller.
+fn Flow.lend(mut self, param: LocalId) {
+    if not self.ck.has(self.local_ty(param), property: Property.View) {
+        return
+    }
+    let alloc = self.alloc
+    let token = self.body.contents().local(param).token
+    let hold = Hold(holder: param, source: Path.of(LENT_ROOT, alloc), held: false, beyond: true, token: token)
+    mut self.change_state(fn(mut state: FlowState) {
+        discard mut state.holds.insert(hold.copy(alloc))
+    })
+} Flow.lend
+
 /// Keeps, while a local is live, the holds of the value it binds.
 fn Flow.keep_holds(mut self, local: LocalId, value: FlowValue) {
     let alloc = self.alloc
@@ -1706,13 +1746,15 @@ fn Flow.assign_place(
     found: FlowValue,
     place: FlowValue,
     ) {
-    let Some(path) = place.place else {
-        return
+    let stored = not self.is_copy(value.ty)
+    if stored and found.temporary {
+        self.report(token, code: diagnostic::Code.OwnTemporarySource)
     }
-    let kind = self.local_kind(path.root)
-    let escaping = kind == LocalKind.Param(ast::Mode.Mut) or kind == LocalKind.Capture(ast::Mode.Mut)
-    if escaping and found.holds.len() > 0 and not self.is_copy(value.ty) {
-        self.report(token, code: diagnostic::Code.OwnViewEscape)
+    let Some(path) = place.place else {
+        if stored {
+            mut self.store(place, through: true, stored: found, token)
+        }
+        return
     }
     if compound {
         mut self.read(place, token)
@@ -1723,7 +1765,45 @@ fn Flow.assign_place(
     }
     mut self.write(place, access: AccessKind.Assign, token)
     mut self.change_state(fn(mut state: FlowState) => mut state.moved.retain(fn(moved: Path, at: MovedAt) => not moved.starts_with(path)))
+    if self.is_owned_root(path) and place.form.is_none() {
+        mut self.forget(fn(holder: LocalId) => holder == path.root)
+    }
+    if stored {
+        mut self.store(place, through: place.form.is_some(), stored: found, token)
+    }
 } Flow.assign_place
+
+/// Keeps, while a place a view may be stored in is live, the holds of a value stored in `target`
+/// at `token`: in the place itself and, when `through`, in what it refers to.
+fn Flow.store(mut self, target: FlowValue, through: bool, stored: FlowValue, token: u32) {
+    let alloc = self.alloc
+    var keepers = mem::Set[LocalId].empty(alloc)
+    match target.place {
+        Some(path) => {
+            discard mut keepers.insert(path.root)
+        }
+        None => {}
+    }
+    for hold in target.holds {
+        if through and hold.held {
+            discard mut keepers.insert(hold.source.root)
+        }
+    }
+    for keeper in keepers {
+        if not self.ck.has(self.local_ty(keeper), property: Property.View) {
+            continue
+        }
+        let kind = self.local_kind(keeper)
+        let escaping = kind == LocalKind.Param(ast::Mode.Mut) or kind == LocalKind.Capture(ast::Mode.Mut)
+        if escaping and stored.holds.len() > 0 {
+            self.report(token, code: diagnostic::Code.OwnViewEscape)
+            continue
+        }
+        var subject = text::String.of(AccessKind.Assign.word(), alloc)
+        mut subject.append(self.name(keeper).as_str())
+        mut self.change_state(fn(mut state: FlowState) => mut state.store(keeper, holds: stored.holds.view(), access: token, subject: subject.as_str(), alloc))
+    }
+} Flow.store
 
 /// The value a function or closure body returns: moved out, or in a projection derived from
 /// its receiver.
@@ -1828,7 +1908,7 @@ fn Flow.expr(mut self, expr: TExpr) -> FlowValue {
             return take value.into_field(name.as_str(), alloc)
         }
         TKind.Index(call) or TKind.Call(call) => {
-            let value = mut self.call(call.contents(), token: expr.token)
+            let value = mut self.call(call.contents(), ty: expr.ty, token: expr.token)
             if expr.ty.is_never() {
                 self.state = None
             }
@@ -2092,6 +2172,10 @@ fn Flow.construct(mut self, expr: TExpr, values: Slice[TLabelled], wrapped: bool
         for root in found.roots {
             mut result.roots.push(root)
         }
+        let viewing = wrapped or self.ck.has(expr.ty, property: Property.View)
+        if viewing and found.temporary and not self.is_copy(value.ty) {
+            result.temporary = true
+        }
         if wrapped {
             mut self.read(found, token: value.token)
             result.form = Some(Form.Wrapped)
@@ -2101,7 +2185,7 @@ fn Flow.construct(mut self, expr: TExpr, values: Slice[TLabelled], wrapped: bool
             }
             continue
         }
-        if self.ck.has(expr.ty, property: Property.View) {
+        if viewing {
             for hold in found.holds {
                 mut result.holds.push(hold.copy(alloc))
             }
@@ -2113,7 +2197,7 @@ fn Flow.construct(mut self, expr: TExpr, values: Slice[TLabelled], wrapped: bool
 
 /// A call: its receiver and arguments evaluate in order, then their accesses become active
 /// together, then the call's result derives from its receiver when it is a projection.
-fn Flow.call(mut self, call: Call, token: u32) -> FlowValue {
+fn Flow.call(mut self, call: Call, ty: ty::Ty, token: u32) -> FlowValue {
     let alloc = self.alloc
     var values = mem::List[FlowValue].empty(alloc)
     for arg in call.args {
@@ -2133,6 +2217,7 @@ fn Flow.call(mut self, call: Call, token: u32) -> FlowValue {
             ast::Mode.Take => mut self.take_value(values[index], ty: arg.expr.contents().ty, token: arg.expr.contents().token)
         }
     }
+    mut self.store_taken(call, values: values.view())
     if call.head.wait {
         mut self.suspend(token)
     }
@@ -2140,15 +2225,63 @@ fn Flow.call(mut self, call: Call, token: u32) -> FlowValue {
         self.exit_body(token)
     }
     if not call.projection {
-        var fresh = FlowValue.empty(alloc)
-        fresh.fresh = true
-        return fresh
+        return self.returned_views(call, values: values.view(), ty)
     }
     if values.len() == 0 {
         return FlowValue.empty(alloc)
     }
     return self.projected(call, receiver: values[0], token)
 } Flow.call
+
+/// Whether an argument is a view.
+fn Flow.is_view_arg(self, arg: TArg) -> bool {
+    return self.ck.has(arg.expr.contents().ty, property: Property.View)
+} Flow.is_view_arg
+
+/// Stores each view a call takes in each value it receives by `mut` that may keep it.
+fn Flow.store_taken(mut self, call: Call, values: Slice[FlowValue]) {
+    for into in 0..<call.args.len() {
+        if call.args[into].mode != ast::Mode.Mut or not self.is_view_arg(call.args[into]) {
+            continue
+        }
+        for from in 0..<call.args.len() {
+            let arg = call.args[from]
+            if arg.mode != ast::Mode.Take or not self.is_view_arg(arg) {
+                continue
+            }
+            if not self.ck.may_keep(call.args[into].expr.contents().ty, taken: arg.expr.contents().ty) {
+                continue
+            }
+            let token = arg.expr.contents().token
+            if values[from].temporary {
+                self.report(token, code: diagnostic::Code.OwnTemporarySource)
+            }
+            mut self.store(values[into], through: true, stored: values[from], token)
+        }
+    }
+} Flow.store_taken
+
+/// The result of a call that is not a projection, of type `ty`: a view derives from each view
+/// the call receives.
+fn Flow.returned_views(self, call: Call, values: Slice[FlowValue], ty: ty::Ty) -> FlowValue {
+    var result = FlowValue.empty(self.alloc)
+    result.fresh = true
+    if not self.ck.has(ty, property: Property.View) {
+        return result
+    }
+    for index in 0..<call.args.len() {
+        if not self.is_view_arg(call.args[index]) {
+            continue
+        }
+        if values[index].temporary {
+            result.temporary = true
+        }
+        for hold in values[index].holds {
+            mut result.holds.push(hold.copy(self.alloc))
+        }
+    }
+    return result
+} Flow.returned_views
 
 /// Whether a call passes a failure out of the body: it is marked `try` and its callee may fail.
 fn propagates(call: Call) -> bool {
@@ -2474,6 +2607,7 @@ fn Flow.walk_closure(mut self, token: u32, closure: TClosure) {
     let held = body.contents()
     for param in closure.params {
         mut inner.declare(param, token: held.local(param).token)
+        mut inner.lend(param)
     }
     for capture in closure.captures {
         mut inner.declare(capture.local, token)

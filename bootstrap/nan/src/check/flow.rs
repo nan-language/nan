@@ -14,8 +14,8 @@ use super::Checker;
 use super::db::ItemId;
 use super::props::Property;
 use super::tir::{
-    Call, Form, LocalId, LocalKind, TBlock, TBody, TCapture, TClosure, TExpr, TKind, TPattern,
-    TPatternKind, TStmt, TStmtKind,
+    Call, Form, LocalId, LocalKind, TArg, TBlock, TBody, TCapture, TClosure, TExpr, TKind,
+    TPattern, TPatternKind, TStmt, TStmtKind,
 };
 use super::ty::Ty;
 use crate::diagnostic::{Code, Fix, Offer, Reason, Role};
@@ -28,6 +28,9 @@ const CURSORS: u32 = u32::MAX / 2;
 
 /// The holder of a projection result no local binds yet.
 const UNBOUND: LocalId = LocalId(u32::MAX);
+
+/// The root of what a view a closure receives refers to, which its caller holds.
+const LENT: LocalId = LocalId(u32::MAX - 1);
 
 /// Whether a place was moved on every path reaching a point, or on some.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,13 +496,20 @@ impl<'c, 'a> Flow<'c, 'a> {
         self.report_because(pending.access, Code::OwnConflict, because);
     }
 
-    /// The checks every access to a place makes: the holds its root keeps, a move on a path to
-    /// it, and the holds it conflicts with.
+    /// The checks every access to a place makes: the holds its root keeps, which overwriting the
+    /// root ends, a move on a path to it, and the holds it conflicts with.
     fn access(&mut self, path: &Path, access: Access, token: Tok) {
         if self.body.local(path.root).kind == LocalKind::Capture(Mode::Read) {
             self.capture_reads.push(path.clone());
         }
-        self.use_holder(path.root, token);
+        let overwritten = access == Access::Assign
+            && path.fields.is_empty()
+            && !self.views.contains_key(&path.root);
+        if overwritten {
+            self.first_use.entry(path.root).or_insert(token);
+        } else {
+            self.use_holder(path.root, token);
+        }
         let Some(state) = self.state.as_ref() else {
             return;
         };
@@ -1294,6 +1304,22 @@ impl<'c, 'a> Flow<'c, 'a> {
         }
     }
 
+    /// Places on a view a closure receives the hold of its caller.
+    fn lend(&mut self, param: LocalId) {
+        let data = self.body.local(param);
+        if self.ck.has(&data.ty, Property::View)
+            && let Some(state) = self.state.as_mut()
+        {
+            state.holds.insert(Hold {
+                holder: param,
+                source: Path::of(LENT),
+                held: false,
+                beyond: true,
+                token: data.token,
+            });
+        }
+    }
+
     /// Keeps, while a local is live, the holds of the value it binds.
     fn keep_holds(&mut self, local: LocalId, value: &Value) {
         let Some(state) = self.state.as_mut() else {
@@ -1342,17 +1368,16 @@ impl<'c, 'a> Flow<'c, 'a> {
             self.take(&found, &value.ty, value.token);
         }
         let place = self.expr(target);
+        let stored = !self.is_copy(&value.ty);
+        if stored && found.temporary {
+            self.report(token, Code::OwnTemporarySource);
+        }
         let Some(path) = place.place.clone() else {
+            if stored {
+                self.store(&place, true, &found, token);
+            }
             return;
         };
-        let local = self.body.local(path.root);
-        let escaping = matches!(
-            local.kind,
-            LocalKind::Param(Mode::Mut) | LocalKind::Capture(Mode::Mut)
-        );
-        if escaping && !found.holds.is_empty() && !self.is_copy(&value.ty) {
-            self.report(token, Code::OwnViewEscape);
-        }
         if compound {
             self.read(&place, token);
         }
@@ -1367,6 +1392,55 @@ impl<'c, 'a> Flow<'c, 'a> {
         self.write(&place, Access::Assign, token);
         if let Some(state) = self.state.as_mut() {
             state.moved.retain(|moved, _| !moved.starts_with(&path));
+        }
+        let owned = place.form.is_none();
+        if owned && path.fields.is_empty() {
+            self.forget(|holder| holder == path.root);
+        }
+        if stored {
+            self.store(&place, !owned, &found, token);
+        }
+    }
+
+    /// Keeps, while a place a view may be stored in is live, the holds of a value stored in
+    /// `target` at `token`: in the place itself and, when `through`, in what it refers to.
+    fn store(&mut self, target: &Value, through: bool, stored: &Value, token: Tok) {
+        let referred = target.holds.iter().filter(|hold| through && hold.held);
+        let keepers: BTreeSet<LocalId> = target
+            .place
+            .iter()
+            .chain(referred.map(|hold| &hold.source))
+            .map(|path| path.root)
+            .filter(|root| self.ck.has(&self.body.local(*root).ty, Property::View))
+            .collect();
+        for keeper in keepers {
+            let escaping = matches!(
+                self.body.local(keeper).kind,
+                LocalKind::Param(Mode::Mut) | LocalKind::Capture(Mode::Mut)
+            );
+            if escaping && !stored.holds.is_empty() {
+                self.report(token, Code::OwnViewEscape);
+                continue;
+            }
+            let subject = format!("{}{}", Access::Assign.word(), self.name(keeper));
+            let Some(state) = self.state.as_mut() else {
+                return;
+            };
+            for hold in &stored.holds {
+                let hold = Hold {
+                    holder: keeper,
+                    ..hold.clone()
+                };
+                if hold.source.root != keeper {
+                    state.holds.insert(hold);
+                } else if !hold.beyond {
+                    state.pending.insert(Pending {
+                        hold,
+                        access: token,
+                        subject: subject.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -1471,7 +1545,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 }
             }
             TKind::Index(call) | TKind::Call(call) => {
-                let value = self.call(call, expr.token);
+                let value = self.call(call, &expr.ty, expr.token);
                 if expr.ty.is_never() {
                     self.state = None;
                 }
@@ -1697,6 +1771,8 @@ impl<'c, 'a> Flow<'c, 'a> {
         for (_, value) in values {
             let found = self.expr(value);
             result.roots.extend(found.roots.iter().copied());
+            let viewing = wrapped || self.ck.has(&expr.ty, Property::View);
+            result.temporary |= viewing && found.temporary && !self.is_copy(&value.ty);
             if wrapped {
                 self.read(&found, value.token);
                 result.form = Some(Form::Wrapped);
@@ -1704,7 +1780,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 result.holds.extend(found.holds);
                 continue;
             }
-            if self.ck.has(&expr.ty, Property::View) {
+            if viewing {
                 result.holds.extend(found.holds.iter().cloned());
             }
             self.take(&found, &value.ty, value.token);
@@ -1714,7 +1790,7 @@ impl<'c, 'a> Flow<'c, 'a> {
 
     /// A call: its receiver and arguments evaluate in order, then their accesses become active
     /// together, then the call's result derives from its receiver when it is a projection.
-    fn call(&mut self, call: &Call, token: Tok) -> Value {
+    fn call(&mut self, call: &Call, ty: &Ty, token: Tok) -> Value {
         let mut values = Vec::new();
         for arg in &call.args {
             let value = self.expr(&arg.expr);
@@ -1774,6 +1850,26 @@ impl<'c, 'a> Flow<'c, 'a> {
                 Mode::Take => self.take(value, &arg.expr.ty, arg.expr.token),
             }
         }
+        let viewing = |arg: &TArg| self.ck.has(&arg.expr.ty, Property::View);
+        let views: Vec<(&TArg, &Value)> = call
+            .args
+            .iter()
+            .zip(&values)
+            .filter(|(arg, _)| viewing(arg))
+            .collect();
+        for (into, target) in &views {
+            for (arg, view) in &views {
+                if into.mode == Mode::Mut
+                    && arg.mode == Mode::Take
+                    && self.ck.may_keep(&into.expr.ty, &arg.expr.ty)
+                {
+                    if view.temporary {
+                        self.report(arg.expr.token, Code::OwnTemporarySource);
+                    }
+                    self.store(target, true, view, arg.expr.token);
+                }
+            }
+        }
         if call.head.wait {
             self.suspend(token);
         }
@@ -1791,10 +1887,17 @@ impl<'c, 'a> Flow<'c, 'a> {
             self.state = saved;
         }
         if !call.proj {
-            return Value {
+            let mut result = Value {
                 fresh: true,
                 ..Value::default()
             };
+            if self.ck.has(ty, Property::View) {
+                for (_, view) in views {
+                    result.temporary |= view.temporary;
+                    result.holds.extend(view.holds.iter().cloned());
+                }
+            }
+            return result;
         }
         let Some(receiver) = values.first() else {
             return Value::default();
@@ -1928,6 +2031,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             inner.views = self.views.clone();
             for &param in &closure.params {
                 inner.declare(param, inner.body.local(param).token);
+                inner.lend(param);
             }
             for capture in &closure.captures {
                 inner.declare(capture.local, token);

@@ -779,6 +779,21 @@ impl Checker<'_> {
             .any(|constituent| self.contains_from(constituent, test, seen))
     }
 
+    /// Whether a call may leave a view of type `taken` in a view of type `kept` it receives by
+    /// `mut`: any, unless `kept` is a base type without a view argument, which only a value of
+    /// its own replaces.
+    pub fn may_keep(&self, kept: &Ty, taken: &Ty) -> bool {
+        let Ty::Item(base, args) = kept else {
+            return true;
+        };
+        !self.is_base_type(*base)
+            || args
+                .iter()
+                .filter_map(Arg::ty)
+                .any(|arg| self.has(arg, Property::View))
+            || self.contains(taken, &|_, item| item == *base)
+    }
+
     /// Whether a type is a state token: a struct declared `view` without fields.
     pub fn is_state_token(&self, ty: &Ty) -> bool {
         let Ty::Item(item, _) = ty else {

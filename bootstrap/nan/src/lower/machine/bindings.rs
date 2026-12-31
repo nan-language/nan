@@ -30,7 +30,7 @@ pub mod binding {
 const VECTORS: u64 = 256;
 const ROWS: u64 = MAX_CPUS + 1;
 
-/// The offsets of a device record's fields: the lock word, the vector or, for an AArch64
+/// The offsets of a device record's fields: the words of its guard, the vector or, for an AArch64
 /// message-signalled interrupt, the LPI's identifier, the glue the dispatcher calls with the
 /// record, the interrupt fn as a function value, the next device of its binding, the binding,
 /// the address and data of its message, zero without one, the ITS device id and CPU of an
@@ -40,22 +40,22 @@ const ROWS: u64 = MAX_CPUS + 1;
 /// in that window, whether it is masked, and the device from `VALUE` on, at its alignment.
 pub mod device {
     pub const LOCK: u64 = 0;
-    pub const VECTOR: u64 = 8;
-    pub const GLUE: u64 = 16;
-    pub const HANDLER: u64 = 24;
-    pub const NEXT: u64 = 40;
-    pub const BINDING: u64 = 48;
-    pub const MESSAGE: u64 = 56;
-    pub const DATA: u64 = 64;
-    pub const SOURCE: u64 = 72;
-    pub const CPU: u64 = 80;
-    pub const HOLDING: u64 = 88;
-    pub const LINE: u64 = 96;
-    pub const LIMIT: u64 = 104;
-    pub const WINDOW: u64 = 112;
-    pub const RUNS: u64 = 120;
-    pub const MASKED: u64 = 128;
-    pub const VALUE: u64 = 136;
+    pub const VECTOR: u64 = 24;
+    pub const GLUE: u64 = 32;
+    pub const HANDLER: u64 = 40;
+    pub const NEXT: u64 = 56;
+    pub const BINDING: u64 = 64;
+    pub const MESSAGE: u64 = 72;
+    pub const DATA: u64 = 80;
+    pub const SOURCE: u64 = 88;
+    pub const CPU: u64 = 96;
+    pub const HOLDING: u64 = 104;
+    pub const LINE: u64 = 112;
+    pub const LIMIT: u64 = 120;
+    pub const WINDOW: u64 = 128;
+    pub const RUNS: u64 = 136;
+    pub const MASKED: u64 = 144;
+    pub const VALUE: u64 = 152;
 }
 
 /// The nanoseconds of a device's window.

@@ -1,23 +1,21 @@
 //! The synchronisation primitives of `hw`: `hw::without_irqs`, spin locks, devices behind an
-//! IRQ-safe lock, per-CPU values, one-slot signals and the anchor. A lock word holds the number of
-//! the CPU holding it plus one, each executor thread being a CPU on `x86_64-linux`, so a CPU
-//! acquiring a lock it holds halts. Only a machine target has interrupts to install a device on,
-//! and maskable interrupts to disable outside the user-mode runtime of its isolated spaces.
+//! IRQ-safe lock, per-CPU values, one-slot signals and the anchor. Only a machine target has
+//! interrupts to install a device on, and maskable interrupts to disable outside the user-mode
+//! runtime of its isolated spaces.
 
-use cranelift_codegen::ir::{
-    AbiParam, InstBuilder, MemFlagsData, Signature, Value, condcodes::IntCC, types,
-};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, Value, condcodes::IntCC, types};
 use cranelift_module::FuncId;
 
 use super::super::super::body::Held;
 use super::super::super::fx::{Fx, PTR};
-use super::super::super::machine::{Stub, device, msi};
+use super::super::super::machine::{device, msi};
 use super::super::super::runtime::regions::WAITING;
-use super::super::super::runtime::tasks::{self, thread};
+use super::super::super::runtime::tasks;
 use super::super::super::runtime::{Routine, holdings, report, seeded, settle, state};
 use super::super::super::{Glue, Lowering};
 use super::super::{Supply, tasks as task_ops};
 use super::forward;
+use super::guard::{self, Guard, irq_restore, irq_save, running_index};
 use crate::check::ty::{FnTy, Ty};
 
 /// `hw::without_irqs(body)`: calls `body` with a token, maskable interrupts disabled around it
@@ -32,97 +30,60 @@ pub fn without_irqs(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     forward(lo, fx, supply, called);
 }
 
-/// Disables maskable interrupts on a machine target outside the runtime of its isolated spaces,
-/// which runs in user mode, giving the flags to restore.
-fn irq_save(lo: &mut Lowering, fx: &mut Fx) -> Option<Value> {
-    (lo.machine() && !lo.user()).then(|| lo.call_stub(fx, Stub::IrqSave, &[])[0])
+/// The guard of a spin lock of a type at an address.
+pub fn lock_guard(lo: &mut Lowering, fx: &mut Fx, ty: &Ty, address: Value) -> Guard {
+    let value_ty = ty.type_arg(0).cloned().expect("a wrapped type");
+    let word = lo.layouts.field(lo.ck, ty, None, "lock").offset;
+    let word = fx.offset(address, word);
+    let value = lo.layouts.field(lo.ck, ty, None, "value").offset;
+    let value = fx.offset(address, value);
+    Guard::new(lo, &value_ty, word, value, None)
 }
 
-fn irq_restore(lo: &mut Lowering, fx: &mut Fx, flags: Option<Value>) {
-    if let Some(flags) = flags {
-        lo.call_stub(fx, Stub::IrqRestore, &[flags]);
-    }
-}
-
-/// Acquires a lock word for the running CPU, spinning while another CPU holds it; when the
-/// running CPU holds it already the kernel halts, located at the operation's call when `located`
-/// holds.
-fn acquire(lo: &mut Lowering, fx: &mut Fx, word: Value, located: bool) {
-    let index = running_index(lo, fx);
-    let holder = fx.b.ins().iadd_imm_s(index, 1);
-    fx.repeat(&[], |fx, _| {
-        let free = fx.ptr(0);
-        let seen =
-            fx.b.ins()
-                .atomic_cas(MemFlagsData::trusted(), word, free, holder);
-        let held = fx.b.ins().icmp_imm_s(IntCC::NotEqual, seen, 0);
-        fx.when(held, |fx| {
-            let again = fx.b.ins().icmp(IntCC::Equal, seen, holder);
-            fx.when(again, |fx| {
-                let location = match located {
-                    true => report::caller_location(lo, fx),
-                    false => fx.ptr(0),
-                };
-                lo.call_routine(fx, Routine::Reacquired, &[location]);
-            });
-            lo.relax(fx);
-        });
-        (held, Vec::new())
-    });
-}
-
-fn release_word(fx: &mut Fx, word: Value) {
-    let free = fx.ptr(0);
-    fx.release_store(free, word);
-}
-
-/// The number of the CPU, or executor thread, running the caller.
-fn running_index(lo: &mut Lowering, fx: &mut Fx) -> Value {
-    let record = lo.thread(fx);
-    fx.load(PTR, record, thread::INDEX)
-}
-
-/// The offset of a field of the operation's owner type.
-fn owner_field(lo: &mut Lowering, supply: &Supply, name: &str) -> u64 {
-    let ty = supply.owner.clone().expect("an owner type");
-    lo.layouts.field(lo.ck, &ty, None, name).offset
-}
-
-/// The spin lock: its lock word, then its value.
+/// The spin lock: its guard's words, then its value.
 pub fn spin_lock(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
-    let value_ty = supply.type_arg(0);
-    let word = owner_field(lo, supply, "lock");
-    let value_at = owner_field(lo, supply, "value");
+    let ty = supply.owner.clone().expect("a lock type");
     match supply.member() {
         "of" => {
             let sret = supply.sret.expect("a lock's address");
-            let free = fx.ptr(0);
-            fx.store(free, sret, word);
-            let value = fx.offset(sret, value_at);
-            lo.store_held(fx, value, supply.param(0), &value_ty);
+            let guard = lock_guard(lo, fx, &ty, sret);
+            guard.begin(lo, fx);
+            lo.store_held(fx, guard.value, supply.param(0), &supply.type_arg(0));
             supply.done(lo, fx);
         }
         "with" => {
-            let lock = supply.param(0).address();
-            let word = fx.offset(lock, word);
-            let value = fx.offset(lock, value_at);
-            acquire(lo, fx, word, true);
-            let body_ty = super::super::mem::lists::fn_param(supply, 2);
-            let called = lo.call_value(
-                fx,
-                &body_ty,
-                supply.param(2).address(),
-                &[Held::Address(value)],
-            );
-            release_word(fx, word);
-            forward(lo, fx, supply, called);
+            let guard = lock_guard(lo, fx, &ty, supply.param(0).address());
+            with_guard(lo, fx, supply, &guard);
         }
         member => panic!("no lowering of hw::SpinLock.{member}"),
     }
 }
 
+/// Calls the body of a `with`, its parameter 2, with a guard's value, its lock held around it.
+fn with_guard(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, guard: &Guard) {
+    guard.acquire(lo, fx, true);
+    let body_ty = super::super::mem::lists::fn_param(supply, 2);
+    let called = lo.call_value(
+        fx,
+        &body_ty,
+        supply.param(2).address(),
+        &[Held::Address(guard.value)],
+    );
+    guard.keep(lo, fx);
+    guard.release(lo, fx);
+    forward(lo, fx, supply, called);
+}
+
+/// The guard of the device in a record.
+pub fn device_guard(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, record: Value) -> Guard {
+    let word = fx.offset(record, device::LOCK);
+    let value = device_value(lo, value_ty);
+    let value = fx.offset(record, value);
+    Guard::new(lo, value_ty, word, value, None)
+}
+
 /// The offset of a device's value in its record, past the record's fields at its alignment.
-pub fn device_value(lo: &mut Lowering, value_ty: &Ty) -> u64 {
+fn device_value(lo: &mut Lowering, value_ty: &Ty) -> u64 {
     let align = lo.layout(value_ty).align;
     device::VALUE.next_multiple_of(align.max(1))
 }
@@ -139,7 +100,6 @@ pub fn device_value(lo: &mut Lowering, value_ty: &Ty) -> u64 {
 /// traps.
 pub fn irq_shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let value_ty = supply.type_arg(0);
-    let value_at = device_value(lo, &value_ty);
     match supply.member() {
         "install" => {
             let record = device_record(lo, fx, supply, &value_ty, 2);
@@ -185,28 +145,18 @@ pub fn irq_shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
         }
         "with" => {
             let record = fx.load(PTR, supply.param(0).address(), 0);
-            let word = fx.offset(record, device::LOCK);
-            let value = fx.offset(record, value_at);
-            acquire(lo, fx, word, true);
-            let body_ty = super::super::mem::lists::fn_param(supply, 2);
-            let called = lo.call_value(
-                fx,
-                &body_ty,
-                supply.param(2).address(),
-                &[Held::Address(value)],
-            );
-            release_word(fx, word);
-            forward(lo, fx, supply, called);
+            let guard = device_guard(lo, fx, &value_ty, record);
+            with_guard(lo, fx, supply, &guard);
         }
         "limit" => {
             if lo.machine() {
                 let record = fx.load(PTR, supply.param(0).address(), 0);
                 let limit = supply.param(1).scalar();
                 let limit = fx.b.ins().uextend(PTR, limit);
-                let word = fx.offset(record, device::LOCK);
-                acquire(lo, fx, word, true);
+                let guard = device_guard(lo, fx, &value_ty, record);
+                guard.acquire(lo, fx, true);
                 fx.store(limit, record, device::LIMIT);
-                release_word(fx, word);
+                guard.release(lo, fx);
             }
             supply.done(lo, fx);
         }
@@ -224,12 +174,12 @@ pub fn irq_shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
         "unmask" => {
             if lo.machine() {
                 let record = fx.load(PTR, supply.param(0).address(), 0);
-                let word = fx.offset(record, device::LOCK);
-                acquire(lo, fx, word, true);
+                let guard = device_guard(lo, fx, &value_ty, record);
+                guard.acquire(lo, fx, true);
                 let zero = fx.ptr(0);
                 fx.store(zero, record, device::MASKED);
                 fx.store(zero, record, device::RUNS);
-                release_word(fx, word);
+                guard.release(lo, fx);
                 lo.unmask_device(fx, record);
             }
             supply.done(lo, fx);
@@ -276,8 +226,9 @@ fn device_record(
     let record = lo.record_alloc(fx, size);
     let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, record, 0);
     fx.when(missing, |fx| report::raise_kind(lo, fx, "trap.exhausted"));
-    let value = fx.offset(record, value_at);
-    lo.store_held(fx, value, supply.param(0), value_ty);
+    let guard = device_guard(lo, fx, value_ty, record);
+    guard.begin(lo, fx);
+    lo.store_held(fx, guard.value, supply.param(0), value_ty);
     let Ty::Fn(handler_ty) = supply.abi.params[handler].0.ty() else {
         panic!("an interrupt fn handling the device");
     };
@@ -421,17 +372,15 @@ fn device_glue(lo: &mut Lowering, value_ty: &Ty, handler_ty: &FnTy) -> FuncId {
     let handler_ty = handler_ty.clone();
     lo.glue_function(glue, signature, |lo, fx| {
         let record = fx.entry()[0];
-        let value_at = device_value(lo, &value_ty);
-        let word = fx.offset(record, device::LOCK);
-        acquire(lo, fx, word, false);
+        let guard = device_guard(lo, fx, &value_ty, record);
+        guard.acquire(lo, fx, false);
         let run = |lo: &mut Lowering, fx: &mut Fx| {
             let handler = fx.offset(record, device::HANDLER);
-            let value = fx.offset(record, value_at);
             let called = lo.call_value(
                 fx,
                 &handler_ty,
                 handler,
-                &[Held::Address(value), Held::Empty],
+                &[Held::Address(guard.value), Held::Empty],
             );
             lo.reschedules(fx, &handler_ty.result, called.result)
         };
@@ -448,41 +397,69 @@ fn device_glue(lo: &mut Lowering, value_ty: &Ty, handler_ty: &FnTy) -> FuncId {
             }
             false => run(lo, fx),
         };
-        release_word(fx, word);
+        guard.release(lo, fx);
         fx.b.ins().return_(&[reschedule]);
     })
 }
 
-/// The bytes each CPU's slot of a per-CPU value takes, and the offset of its value in the slot,
-/// after a word set while its CPU is inside its `with`.
-fn per_cpu_slot(lo: &mut Lowering, value_ty: &Ty) -> (u64, u64) {
+/// The slots of a per-CPU value: the bytes each takes, their alignment, and the offset of the
+/// value in one, after its guard's words, or, for a value that does not move between domains,
+/// after a word set while its CPU is inside its `with`, which no other CPU reads.
+struct Slots {
+    stride: u64,
+    align: u64,
+    value: u64,
+}
+
+fn per_cpu_slots(lo: &mut Lowering, value_ty: &Ty) -> Slots {
     let layout = lo.layout(value_ty);
-    let value_at = layout.align.max(8);
-    let stride = (value_at + layout.size).next_multiple_of(value_at);
-    (stride, value_at)
+    let align = layout.align.max(8);
+    let before = match lo.transfers(value_ty) {
+        true => guard::SIZE,
+        false => 8,
+    };
+    let value = before.next_multiple_of(align);
+    Slots {
+        stride: (value + layout.size).next_multiple_of(align),
+        align,
+        value,
+    }
+}
+
+/// The guard of the slot of a CPU's number in a per-CPU value's storage.
+fn slot_guard(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    value_ty: &Ty,
+    storage: Value,
+    index: Value,
+) -> Guard {
+    let slots = per_cpu_slots(lo, value_ty);
+    let slot = fx.b.ins().imul_imm_s(index, slots.stride as i64);
+    let slot = fx.b.ins().iadd(storage, slot);
+    let value = fx.offset(slot, slots.value);
+    Guard::new(lo, value_ty, slot, value, None)
 }
 
 /// A per-CPU value: a slot for each CPU, drawn through the allocator, holding its value.
 pub fn per_cpu(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let value_ty = supply.type_arg(0);
-    let (stride, value_at) = per_cpu_slot(lo, &value_ty);
     match supply.member() {
         "of" => {
             let state_address = lo.state(fx);
             let count = fx.load(PTR, state_address, state::THREAD_COUNT);
             let cell = fx.load(PTR, supply.param(1).address(), 0);
-            let size = fx.b.ins().imul_imm_s(count, stride as i64);
-            let align = fx.ptr(value_at);
+            let slots = per_cpu_slots(lo, &value_ty);
+            let size = fx.b.ins().imul_imm_s(count, slots.stride as i64);
+            let align = fx.ptr(slots.align);
             let storage = lo.call_routine(fx, Routine::Alloc, &[cell, size, align])[0];
             let missing = fx.b.ins().icmp_imm_s(IntCC::Equal, storage, 0);
             fx.when(missing, |fx| report::raise_kind(lo, fx, "trap.exhausted"));
             let init_ty = super::super::mem::lists::fn_param(supply, 0);
             let zero = fx.ptr(0);
             fx.each(zero, count, |fx, index| {
-                let slot = fx.b.ins().imul_imm_s(index, stride as i64);
-                let slot = fx.b.ins().iadd(storage, slot);
-                let outside = fx.ptr(0);
-                fx.store(outside, slot, 0);
+                let guard = slot_guard(lo, fx, &value_ty, storage, index);
+                guard.begin(lo, fx);
                 let cpu = fx.b.ins().ireduce(types::I32, index);
                 let called = lo.call_value(
                     fx,
@@ -490,8 +467,7 @@ pub fn per_cpu(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
                     supply.param(0).address(),
                     &[Held::Scalar(cpu)],
                 );
-                let value = fx.offset(slot, value_at);
-                lo.store_held(fx, value, called.result, &value_ty);
+                lo.store_held(fx, guard.value, called.result, &value_ty);
             });
             let sret = supply.sret.expect("a per-CPU value's slot");
             fx.store(storage, sret, 0);
@@ -500,59 +476,58 @@ pub fn per_cpu(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
         "with" => {
             let storage = fx.load(PTR, supply.param(0).address(), 0);
             let index = running_index(lo, fx);
-            let slot = fx.b.ins().imul_imm_s(index, stride as i64);
-            let slot = fx.b.ins().iadd(storage, slot);
-            let inside = fx.load(PTR, slot, 0);
+            let guard = slot_guard(lo, fx, &value_ty, storage, index);
+            if lo.transfers(&value_ty) {
+                with_guard(lo, fx, supply, &guard);
+                return;
+            }
+            let inside = fx.load(PTR, guard.word, 0);
             let again = fx.b.ins().icmp_imm_s(IntCC::NotEqual, inside, 0);
             fx.when(again, |fx| {
                 let location = report::caller_location(lo, fx);
                 lo.call_routine(fx, Routine::Reacquired, &[location]);
             });
             let one = fx.ptr(1);
-            fx.store(one, slot, 0);
-            let value = fx.offset(slot, value_at);
+            fx.store(one, guard.word, 0);
             let body_ty = super::super::mem::lists::fn_param(supply, 2);
             let called = lo.call_value(
                 fx,
                 &body_ty,
                 supply.param(2).address(),
-                &[Held::Address(value)],
+                &[Held::Address(guard.value)],
             );
             let outside = fx.ptr(0);
-            fx.store(outside, slot, 0);
+            fx.store(outside, guard.word, 0);
             forward(lo, fx, supply, called);
         }
         member => panic!("no lowering of hw::PerCpu.{member}"),
     }
 }
 
-/// Calls `each` with the address of every CPU's value of the per-CPU value at `address`, and
-/// gives its storage.
+/// Calls `each` with the guard of every CPU's slot of the per-CPU value at `address`, and gives
+/// its storage.
 fn each_per_cpu(
     lo: &mut Lowering,
     fx: &mut Fx,
     value_ty: &Ty,
     address: Value,
-    mut each: impl FnMut(&mut Lowering, &mut Fx, Value),
+    mut each: impl FnMut(&mut Lowering, &mut Fx, Guard),
 ) -> Value {
-    let (stride, value_at) = per_cpu_slot(lo, value_ty);
     let storage = fx.load(PTR, address, 0);
     let state_address = lo.state(fx);
     let count = fx.load(PTR, state_address, state::THREAD_COUNT);
     let zero = fx.ptr(0);
     fx.each(zero, count, |fx, index| {
-        let slot = fx.b.ins().imul_imm_s(index, stride as i64);
-        let slot = fx.b.ins().iadd(storage, slot);
-        let value = fx.offset(slot, value_at);
-        each(lo, fx, value);
+        let guard = slot_guard(lo, fx, value_ty, storage, index);
+        each(lo, fx, guard);
     });
     storage
 }
 
 /// Releases a per-CPU value at an address: each CPU's value, then its storage.
 pub fn release_per_cpu(lo: &mut Lowering, fx: &mut Fx, value_ty: &Ty, address: Value) {
-    let storage = each_per_cpu(lo, fx, value_ty, address, |lo, fx, value| {
-        lo.release(fx, value_ty, value);
+    let storage = each_per_cpu(lo, fx, value_ty, address, |lo, fx, guard| {
+        lo.release(fx, value_ty, guard.value);
     });
     lo.call_routine(fx, Routine::Free, &[storage]);
 }
@@ -567,11 +542,10 @@ pub fn transfer_per_cpu(
     lift: Value,
     owner: Value,
 ) {
-    let lift = super::super::super::transfer::whole(fx, lift);
     let storage = fx.load(PTR, address, 0);
     super::super::super::transfer::lift(lo, fx, storage, lift);
-    each_per_cpu(lo, fx, value_ty, address, |lo, fx, value| {
-        lo.transfer(fx, value_ty, value, lift, owner);
+    each_per_cpu(lo, fx, value_ty, address, |lo, fx, guard| {
+        guard.transfer(lo, fx, lift, owner, false);
     });
 }
 
@@ -601,22 +575,30 @@ pub fn anchor_with(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     supply.ret(lo, fx, none);
 }
 
-/// The field offsets of a `hw::Signal[T]`: its lock word, whether it holds a value, its waiting
-/// task and its value.
-struct SignalFields {
-    lock: u64,
-    stored: u64,
-    waiter: u64,
-    value: u64,
+/// An `hw::Signal` at an address: the guard of its value, with whether it holds one, and the
+/// address of its waiting task.
+struct Slot {
+    guard: Guard,
+    stored: Value,
+    waiter: Value,
 }
 
-fn signal_fields(lo: &mut Lowering, ty: &Ty) -> SignalFields {
-    let mut field = |name: &str| lo.layouts.field(lo.ck, ty, None, name).offset;
-    SignalFields {
-        lock: field("lock"),
-        stored: field("stored"),
-        waiter: field("waiter"),
-        value: field("value"),
+fn signal_slot(lo: &mut Lowering, fx: &mut Fx, ty: &Ty, address: Value) -> Slot {
+    let value_ty = ty.type_arg(0).cloned().expect("a signalled type");
+    let mut field = |name: &str| {
+        let offset = lo.layouts.field(lo.ck, ty, None, name).offset;
+        fx.offset(address, offset)
+    };
+    let (word, stored, waiter, value) = (
+        field("lock"),
+        field("stored"),
+        field("waiter"),
+        field("value"),
+    );
+    Slot {
+        guard: Guard::new(lo, &value_ty, word, value, Some(stored)),
+        stored,
+        waiter,
     }
 }
 
@@ -627,52 +609,51 @@ fn signal_fields(lo: &mut Lowering, ty: &Ty) -> SignalFields {
 pub fn signal(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let value_ty = supply.type_arg(0);
     let signal_ty = supply.owner.clone().expect("a signal type");
-    let fields = signal_fields(lo, &signal_ty);
     match supply.member() {
         "empty" => {
             let sret = supply.sret.expect("a signal's address");
+            let slot = signal_slot(lo, fx, &signal_ty, sret);
+            slot.guard.begin(lo, fx);
             let zero = fx.ptr(0);
-            fx.store(zero, sret, fields.lock);
-            fx.store(zero, sret, fields.waiter);
+            fx.store(zero, slot.waiter, 0);
             let absent = fx.int(types::I8, 0);
-            fx.store(absent, sret, fields.stored);
+            fx.store(absent, slot.stored, 0);
             supply.ret(lo, fx, Held::Address(sret));
         }
         "post" => {
-            let address = supply.param(0).address();
-            let word = fx.offset(address, fields.lock);
+            let slot = signal_slot(lo, fx, &signal_ty, supply.param(0).address());
             let flags = irq_save(lo, fx);
-            acquire(lo, fx, word, true);
-            let value_at = fx.offset(address, fields.value);
+            slot.guard.acquire(lo, fx, true);
             if lo.needs_release(&value_ty) {
-                let stored = fx.load(types::I8, address, fields.stored);
+                let stored = fx.load(types::I8, slot.stored, 0);
                 let replaced = fx.b.ins().icmp_imm_s(IntCC::NotEqual, stored, 0);
-                fx.when(replaced, |fx| lo.release(fx, &value_ty, value_at));
+                fx.when(replaced, |fx| lo.release(fx, &value_ty, slot.guard.value));
             }
-            lo.store_held(fx, value_at, supply.param(2), &value_ty);
+            lo.store_held(fx, slot.guard.value, supply.param(2), &value_ty);
             let present = fx.int(types::I8, 1);
-            fx.store(present, address, fields.stored);
-            let waiter = fx.load(PTR, address, fields.waiter);
+            fx.store(present, slot.stored, 0);
+            slot.guard.keep(lo, fx);
+            let waiter = fx.load(PTR, slot.waiter, 0);
             let none = fx.ptr(0);
-            fx.store(none, address, fields.waiter);
+            fx.store(none, slot.waiter, 0);
             let waiting = fx.b.ins().icmp_imm_s(IntCC::NotEqual, waiter, 0);
             fx.when(waiting, |fx| {
                 lo.call_routine(fx, Routine::Wake, &[waiter]);
             });
-            release_word(fx, word);
+            slot.guard.release(lo, fx);
             irq_restore(lo, fx, flags);
             supply.done(lo, fx);
         }
-        "wait" => wait(lo, fx, supply, &signal_ty, &fields),
+        "wait" => wait(lo, fx, supply, &signal_ty),
         member => panic!("no lowering of hw::Signal.{member}"),
     }
 }
 
 /// `signal.wait()`, as `signal` describes it.
-fn wait(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, signal_ty: &Ty, fields: &SignalFields) {
+fn wait(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, signal_ty: &Ty) {
     let value_ty = supply.type_arg(0);
     let address = supply.param(0).address();
-    let word = fx.offset(address, fields.lock);
+    let slot = signal_slot(lo, fx, signal_ty, address);
     let early = task_ops::origin(lo, fx);
     let cancelled = fx.b.ins().icmp_imm_s(IntCC::NotEqual, early, 0);
     fx.when(cancelled, |fx| {
@@ -684,31 +665,30 @@ fn wait(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, signal_ty: &Ty, fields:
     let withdraw = withdraw_waiter(lo, signal_ty);
     fx.repeat(&[], |fx, _| {
         let flags = irq_save(lo, fx);
-        acquire(lo, fx, word, true);
-        let stored = fx.load(types::I8, address, fields.stored);
+        slot.guard.acquire(lo, fx, true);
+        let stored = fx.load(types::I8, slot.stored, 0);
         let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, stored, 0);
         fx.when(present, |fx| {
-            let value_at = fx.offset(address, fields.value);
-            lo.copy(fx, taken, value_at, layout.size, layout.align);
+            lo.copy(fx, taken, slot.guard.value, layout.size, layout.align);
             let absent = fx.int(types::I8, 0);
-            fx.store(absent, address, fields.stored);
-            release_word(fx, word);
+            fx.store(absent, slot.stored, 0);
+            slot.guard.release(lo, fx);
             irq_restore(lo, fx, flags);
             let held = lo.held_at(fx, &value_ty, taken);
             supply.ret(lo, fx, held);
         });
-        let waiter = fx.load(PTR, address, fields.waiter);
+        let waiter = fx.load(PTR, slot.waiter, 0);
         let waits = fx.b.ins().icmp_imm_s(IntCC::NotEqual, waiter, 0);
         let elsewhere = fx.b.ins().icmp(IntCC::NotEqual, waiter, current);
         let other = fx.b.ins().band(waits, elsewhere);
         fx.when(other, |fx| {
-            release_word(fx, word);
+            slot.guard.release(lo, fx);
             irq_restore(lo, fx, flags);
             report::raise_kind(lo, fx, "trap.duplicate-access");
         });
-        fx.store(current, address, fields.waiter);
+        fx.store(current, slot.waiter, 0);
         tasks::waiting_on(lo, fx, WAITING);
-        release_word(fx, word);
+        slot.guard.release(lo, fx);
         irq_restore(lo, fx, flags);
         settle::enter_wait(lo, fx, withdraw, address, current);
         task_ops::park_waiting(lo, fx);
@@ -718,14 +698,14 @@ fn wait(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, signal_ty: &Ty, fields:
         let cancelled = fx.b.ins().icmp_imm_s(IntCC::NotEqual, origin, 0);
         fx.when(cancelled, |fx| {
             let flags = irq_save(lo, fx);
-            acquire(lo, fx, word, true);
-            let waiter = fx.load(PTR, address, fields.waiter);
+            slot.guard.acquire(lo, fx, true);
+            let waiter = fx.load(PTR, slot.waiter, 0);
             let ours = fx.b.ins().icmp(IntCC::Equal, waiter, current);
             fx.when(ours, |fx| {
                 let none = fx.ptr(0);
-                fx.store(none, address, fields.waiter);
+                fx.store(none, slot.waiter, 0);
             });
-            release_word(fx, word);
+            slot.guard.release(lo, fx);
             irq_restore(lo, fx, flags);
             task_ops::fail_cancelled(lo, fx, supply, origin);
         });
@@ -744,18 +724,17 @@ fn withdraw_waiter(lo: &mut Lowering, signal_ty: &Ty) -> FuncId {
         settle::withdraw_signature(),
         move |lo, fx| {
             let params = fx.entry();
-            let fields = signal_fields(lo, &signal_ty);
             let address = fx.load(PTR, params[0], settle::wait::OBJECT);
-            let word = fx.offset(address, fields.lock);
+            let slot = signal_slot(lo, fx, &signal_ty, address);
             let flags = irq_save(lo, fx);
-            acquire(lo, fx, word, false);
-            let waiter = fx.load(PTR, address, fields.waiter);
+            slot.guard.acquire(lo, fx, false);
+            let waiter = fx.load(PTR, slot.waiter, 0);
             let stopped = fx.b.ins().icmp(IntCC::Equal, waiter, params[1]);
             fx.when(stopped, |fx| {
                 let none = fx.ptr(0);
-                fx.store(none, address, fields.waiter);
+                fx.store(none, slot.waiter, 0);
             });
-            release_word(fx, word);
+            slot.guard.release(lo, fx);
             irq_restore(lo, fx, flags);
             fx.b.ins().return_(&[]);
         },
@@ -765,12 +744,11 @@ fn withdraw_waiter(lo: &mut Lowering, signal_ty: &Ty) -> FuncId {
 /// Releases a signal at an address: its value, when it holds one.
 pub fn release_signal(lo: &mut Lowering, fx: &mut Fx, ty: &Ty, address: Value) {
     let value_ty = ty.type_arg(0).cloned().expect("a signalled type");
-    let fields = signal_fields(lo, ty);
-    let stored = fx.load(types::I8, address, fields.stored);
+    let slot = signal_slot(lo, fx, ty, address);
+    let stored = fx.load(types::I8, slot.stored, 0);
     let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, stored, 0);
     fx.when(present, |fx| {
-        let value = fx.offset(address, fields.value);
-        lo.release(fx, &value_ty, value);
+        lo.release(fx, &value_ty, slot.guard.value);
     });
 }
 
@@ -783,12 +761,6 @@ pub fn transfer_signal(
     lift: Value,
     owner: Value,
 ) {
-    let value_ty = ty.type_arg(0).cloned().expect("a signalled type");
-    let fields = signal_fields(lo, ty);
-    let stored = fx.load(types::I8, address, fields.stored);
-    let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, stored, 0);
-    fx.when(present, |fx| {
-        let value = fx.offset(address, fields.value);
-        lo.transfer(fx, &value_ty, value, lift, owner);
-    });
+    let slot = signal_slot(lo, fx, ty, address);
+    slot.guard.transfer(lo, fx, lift, owner, true);
 }

@@ -1,4 +1,4 @@
-//! The synchronisation primitives of `hw`: `hw::without_irqs`, spin locks, devices behind an IRQ-safe lock, per-CPU values, one-slot signals and the anchor. A lock word holds the number of the CPU holding it plus one, each executor thread being a CPU on `x86_64-linux`, so a CPU acquiring a lock it holds halts. Only a machine target has interrupts to install a device on, and maskable interrupts to disable outside the user-mode runtime of its isolated spaces.
+//! The synchronisation primitives of `hw`: `hw::without_irqs`, spin locks, devices behind an IRQ-safe lock, per-CPU values, one-slot signals and the anchor. Only a machine target has interrupts to install a device on, and maskable interrupts to disable outside the user-mode runtime of its isolated spaces.
 
 /// `hw::without_irqs(body)`: calls `body` with a token, maskable interrupts disabled around it
 /// where they can be and their state restored after.
@@ -12,102 +12,59 @@ fn without_irqs(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     hw_forward(mut lo, mut fx, supply, called)
 } without_irqs
 
-/// Disables maskable interrupts on a machine target outside the runtime of its isolated spaces,
-/// which runs in user mode, giving the flags to restore.
-fn irq_save(mut lo: Lowering, mut fx: Fx) -> Option[clif::Value] {
-    if not lo.machine() or lo.user() {
-        return None
-    }
-    let saved = mut lo.call_stub(mut fx, stub: Stub.IrqSave, args: mem::List[clif::Value].empty(fx.alloc).view())
-    expect saved.len() > 0
-    return Some(saved[0])
-} irq_save
+/// The guard of a spin lock of a type at an address.
+fn lock_guard(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value) -> Guard {
+    let lock_field = mut lo.layouts.field(lo.ck, ty, variant: None, label: "lock")
+    let lock_word = mut fx.offset(address, offset: lock_field.offset)
+    let value_field = mut lo.layouts.field(lo.ck, ty, variant: None, label: "value")
+    let value = mut fx.offset(address, offset: value_field.offset)
+    return Guard.new(mut lo, ty: hw_wrapped(lo, ty), lock_word, value, stored: None)
+} lock_guard
 
-fn irq_restore(mut lo: Lowering, mut fx: Fx, flags: Option[clif::Value]) {
-    let Some(saved) = flags else {
+/// The spin lock: its guard's words, then its value.
+fn spin_lock(mut lo: Lowering, mut fx: Fx, supply: Supply) {
+    let Some(lock_ty) = supply.owner else {
+        expect false
         return
     }
-    discard mut lo.call_stub(mut fx, stub: Stub.IrqRestore, args: Array[clif::Value, 1].filled(saved).view())
-} irq_restore
-
-/// Acquires a lock word for the running CPU, spinning while another CPU holds it; when the
-/// running CPU holds it already the kernel halts, located at the operation's call when `located`
-/// holds.
-fn sync_acquire(mut lo: Lowering, mut fx: Fx, lock_word: clif::Value, located: bool) {
-    let index = running_index(mut lo, mut fx)
-    let holder = mut fx.b.iadd_imm_s(index, y: 1)
-    discard mut fx.repeat(mem::List[clif::Value].empty(fx.alloc).view(), body: fn[mut lo](mut fx1: Fx, current: Slice[clif::Value]) -> Pass {
-        let free = mut fx1.ptr(0)
-        let seen = mut fx1.b.atomic_cas(clif::MemFlags.owned(), p: lock_word, e: free, x: holder)
-        let held = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: seen, y: 0)
-        mut fx1.if_true(held, then: fn[mut lo](mut fx2: Fx) {
-            let again = mut fx2.b.icmp(clif::IntCC.Equal, x: seen, y: holder)
-            mut fx2.if_true(again, then: fn[mut lo](mut fx3: Fx) {
-                let location = match located {
-                    true => caller_location(mut lo, fx: mut fx3)
-                    false => mut fx3.ptr(0)
-                }
-                discard mut lo.call_routine(mut fx3, routine: Routine.Reacquired, args: Array[clif::Value, 1].filled(location).view())
-            })
-            mut lo.relax(mut fx2)
-        })
-        return Pass(again: held, next: mem::List[clif::Value].empty(fx1.alloc))
-    })
-} sync_acquire
-
-fn release_word(mut fx: Fx, lock_word: clif::Value) {
-    let free = mut fx.ptr(0)
-    mut fx.release_store(free, addr: lock_word)
-} release_word
-
-/// The number of the CPU, or executor thread, running the caller.
-fn running_index(mut lo: Lowering, mut fx: Fx) -> clif::Value {
-    let record = mut lo.thread(mut fx)
-    return mut fx.load(PTR, addr: record, offset: THREAD_INDEX)
-} running_index
-
-/// The offset of a field of the operation's owner type.
-fn owner_field(mut lo: Lowering, supply: Supply, field_name: Str) -> u64 {
-    let Some(owner) = supply.owner else {
-        expect false
-        return 0
-    }
-    let named = mut lo.layouts.field(lo.ck, ty: owner, variant: None, label: field_name)
-    return named.offset
-} owner_field
-
-/// The spin lock: its lock word, then its value.
-fn spin_lock(mut lo: Lowering, mut fx: Fx, supply: Supply) {
-    let value_ty = supply.type_arg(lo, index: 0)
-    let lock_at = owner_field(mut lo, supply, field_name: "lock")
-    let value_at = owner_field(mut lo, supply, field_name: "value")
     match supply.member() {
         "of" => {
             let Some(sret) = supply.sret else {
                 expect false
                 return
             }
-            let free = mut fx.ptr(0)
-            mut fx.store(free, addr: sret, offset: lock_at)
-            let value = mut fx.offset(sret, offset: value_at)
-            mut lo.store_held(mut fx, address: value, held: supply.param(0), ty: value_ty)
+            let guard = lock_guard(mut lo, mut fx, ty: lock_ty, address: sret)
+            guard.begin(mut lo, mut fx)
+            mut lo.store_held(mut fx, address: guard.value, held: supply.param(0), ty: supply.type_arg(lo, index: 0))
             supply.done(mut lo, mut fx)
         }
         "with" => {
-            let lock = supply.param(0).address_value()
-            let lock_word = mut fx.offset(lock, offset: lock_at)
-            let value = mut fx.offset(lock, offset: value_at)
-            sync_acquire(mut lo, mut fx, lock_word, located: true)
-            let body_ty = fn_param(lo, supply, index: 2)
-            let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(2).address_value(), args: Array[Held, 1].filled(Held.Address(value)).view())
-            release_word(mut fx, lock_word)
-            hw_forward(mut lo, mut fx, supply, called)
+            let guard = lock_guard(mut lo, mut fx, ty: lock_ty, address: supply.param(0).address_value())
+            call_guarded(mut lo, mut fx, supply, guard)
         }
         else => {
             expect false
         }
     }
 } spin_lock
+
+/// Calls the body of a `with`, its parameter 2, with a guard's value, its lock held around it.
+fn call_guarded(mut lo: Lowering, mut fx: Fx, supply: Supply, guard: Guard) {
+    guard.acquire(mut lo, mut fx, located: true)
+    let body_ty = fn_param(lo, supply, index: 2)
+    let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(2).address_value(), args: Array[Held, 1].filled(Held.Address(guard.value)).view())
+    guard.keep(mut lo, mut fx)
+    guard.release(mut lo, mut fx)
+    hw_forward(mut lo, mut fx, supply, called)
+} call_guarded
+
+/// The guard of the device in a record.
+fn device_guard(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, record: clif::Value) -> Guard {
+    let lock_word = mut fx.offset(record, offset: DEVICE_RECORD_LOCK)
+    let value_at = device_value(mut lo, value_ty)
+    let value = mut fx.offset(record, offset: value_at)
+    return Guard.new(mut lo, ty: value_ty, lock_word, value, stored: None)
+} device_guard
 
 /// The offset of a device's value in its record, past the record's fields at its alignment.
 fn device_value(mut lo: Lowering, value_ty: ty::Ty) -> u64 {
@@ -127,7 +84,6 @@ fn device_value(mut lo: Lowering, value_ty: ty::Ty) -> u64 {
 /// traps.
 fn irq_shared(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let value_ty = supply.type_arg(lo, index: 0)
-    let value_at = device_value(mut lo, value_ty)
     match supply.member() {
         "install" => {
             let record = device_record(mut lo, mut fx, supply, value_ty, handler: 2)
@@ -176,13 +132,8 @@ fn irq_shared(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         }
         "with" => {
             let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
-            let lock_word = mut fx.offset(record, offset: DEVICE_RECORD_LOCK)
-            let value = mut fx.offset(record, offset: value_at)
-            sync_acquire(mut lo, mut fx, lock_word, located: true)
-            let body_ty = fn_param(lo, supply, index: 2)
-            let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(2).address_value(), args: Array[Held, 1].filled(Held.Address(value)).view())
-            release_word(mut fx, lock_word)
-            hw_forward(mut lo, mut fx, supply, called)
+            let guard = device_guard(mut lo, mut fx, value_ty, record)
+            call_guarded(mut lo, mut fx, supply, guard)
         }
         "limit" => shared_limit(mut lo, mut fx, supply)
         "storming" => shared_storming(mut lo, mut fx, supply)
@@ -210,10 +161,10 @@ fn shared_limit(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
         let per_second = supply.param(1).scalar_value()
         let limit = mut fx.b.uextend(PTR, x: per_second)
-        let lock_word = mut fx.offset(record, offset: DEVICE_RECORD_LOCK)
-        sync_acquire(mut lo, mut fx, lock_word, located: true)
+        let guard = device_guard(mut lo, mut fx, value_ty: supply.type_arg(lo, index: 0), record)
+        guard.acquire(mut lo, mut fx, located: true)
         mut fx.store(limit, addr: record, offset: DEVICE_RECORD_LIMIT)
-        release_word(mut fx, lock_word)
+        guard.release(mut lo, mut fx)
     }
     supply.done(mut lo, mut fx)
 } shared_limit
@@ -236,12 +187,12 @@ fn shared_storming(mut lo: Lowering, mut fx: Fx, supply: Supply) {
 fn shared_unmask(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     if lo.machine() {
         let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
-        let lock_word = mut fx.offset(record, offset: DEVICE_RECORD_LOCK)
-        sync_acquire(mut lo, mut fx, lock_word, located: true)
+        let guard = device_guard(mut lo, mut fx, value_ty: supply.type_arg(lo, index: 0), record)
+        guard.acquire(mut lo, mut fx, located: true)
         let zero = mut fx.ptr(0)
         mut fx.store(zero, addr: record, offset: DEVICE_RECORD_MASKED)
         mut fx.store(zero, addr: record, offset: DEVICE_RECORD_RUNS)
-        release_word(mut fx, lock_word)
+        guard.release(mut lo, mut fx)
         mut lo.unmask_device(mut fx, record)
     }
     supply.done(mut lo, mut fx)
@@ -271,8 +222,9 @@ fn device_record(mut lo: Lowering, mut fx: Fx, supply: Supply, value_ty: ty::Ty,
     mut fx.if_true(missing, then: fn[mut lo](mut fx1: Fx) {
         raise_kind(mut lo, fx: mut fx1, kind: "trap.exhausted")
     })
-    let value = mut fx.offset(record, offset: value_at)
-    mut lo.store_held(mut fx, address: value, held: supply.param(0), ty: value_ty)
+    let guard = device_guard(mut lo, mut fx, value_ty, record)
+    guard.begin(mut lo, mut fx)
+    mut lo.store_held(mut fx, address: guard.value, held: supply.param(0), ty: value_ty)
     expect supply.abi.params.len() > handler
     let handler_fn_ty = supply.abi.params[handler].nty.ty()
     let ty::TyKind.Fn(handler_ty) = lo.ck.types().kind(handler_fn_ty) else {
@@ -430,14 +382,13 @@ fn device_glue(mut lo: Lowering, value_ty: ty::Ty, handler_ty: ty::FnTyId) -> ob
         let entry_params = mut fx1.entry()
         expect entry_params.len() > 0
         let record = entry_params[0]
-        let value_at = device_value(mut lo1, value_ty)
-        let lock_word = mut fx1.offset(record, offset: DEVICE_RECORD_LOCK)
-        sync_acquire(mut lo1, fx: mut fx1, lock_word, located: false)
+        let guard = device_guard(mut lo1, fx: mut fx1, value_ty, record)
+        guard.acquire(mut lo1, fx: mut fx1, located: false)
         var reschedule = clif::Value(index: 0)
         if lo1.machine() {
             let admitted = mut lo1.admitted(mut fx1, record)
             let ran = mut fx1.choose_in(mut lo1, condition: admitted, results: fx1.types1(clif::Type.Int8).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-                let rescheduled = glue_handler(mut lo2, fx: mut fx2, record, value_at, handler_ty)
+                let rescheduled = glue_handler(mut lo2, fx: mut fx2, record, device: guard.value, handler_ty)
                 return fx2.list1(rescheduled)
             }, otherwise: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
                 return fx2.list1(mut fx2.int(clif::Type.Int8, value: 0))
@@ -445,55 +396,68 @@ fn device_glue(mut lo: Lowering, value_ty: ty::Ty, handler_ty: ty::FnTyId) -> ob
             expect ran.len() > 0
             reschedule = ran[0]
         } else {
-            reschedule = glue_handler(mut lo1, fx: mut fx1, record, value_at, handler_ty)
+            reschedule = glue_handler(mut lo1, fx: mut fx1, record, device: guard.value, handler_ty)
         }
-        release_word(mut fx1, lock_word)
+        guard.release(mut lo1, fx: mut fx1)
         mut fx1.b.ret(Array[clif::Value, 1].filled(reschedule).view())
     })
 } device_glue
 
-/// Where each CPU's value of a per-CPU value lies: the bytes each CPU's slot takes, and the
-/// offset of its value in the slot.
-struct PerCpuSlot derives Copy {
+/// The slots of a per-CPU value: the bytes each takes, their alignment, and the offset of the
+/// value in one, after its guard's words, or, for a value that does not move between domains,
+/// after a word set while its CPU is inside its `with`, which no other CPU reads.
+struct PerCpuSlots derives Copy {
     stride: u64
+    align: u64
     value_at: u64
-} PerCpuSlot
+} PerCpuSlots
 
 /// Calls a device's interrupt fn with the device and a new `hw::IrqContext`, giving whether its
 /// `hw::IrqExit` is `Reschedule`.
-fn glue_handler(mut lo: Lowering, mut fx: Fx, record: clif::Value, value_at: u64, handler_ty: ty::FnTyId) -> clif::Value {
+fn glue_handler(mut lo: Lowering, mut fx: Fx, record: clif::Value, device: clif::Value, handler_ty: ty::FnTyId) -> clif::Value {
     let handler = mut fx.offset(record, offset: DEVICE_RECORD_HANDLER)
-    let value = mut fx.offset(record, offset: value_at)
     let handler_fn = ty::copy_fn_ty(lo.ck.types().fn_of(handler_ty), alloc: lo.alloc)
-    var args = Array[Held, 2].filled(Held.Address(value))
+    var args = Array[Held, 2].filled(Held.Address(device))
     args[1] = Held.Empty
     let called = mut lo.call_value(mut fx, fn_ty: handler_fn, function: handler, args: args.view())
     return mut lo.reschedules(mut fx, exit_ty: handler_fn.result, exit: called.result)
 } glue_handler
 
-/// The bytes each CPU's slot of a per-CPU value takes, and the offset of its value in the slot,
-/// after a word set while its CPU is inside its `with`.
-fn per_cpu_slot(mut lo: Lowering, value_ty: ty::Ty) -> PerCpuSlot {
+fn per_cpu_slots(mut lo: Lowering, value_ty: ty::Ty) -> PerCpuSlots {
     let laid = mut lo.layout_of(value_ty)
-    var value_at = laid.contents().align
-    if value_at < 8 {
-        value_at = 8
+    var align = laid.contents().align
+    if align < 8 {
+        align = 8
     }
-    let stride = next_multiple_of(value_at + laid.contents().size, multiple: value_at)
-    return PerCpuSlot(stride: stride, value_at: value_at)
-} per_cpu_slot
+    var before: u64 = 8
+    if mut lo.transfers(value_ty) {
+        before = GUARD_SPAN
+    }
+    let value_at = next_multiple_of(before, multiple: align)
+    let stride = next_multiple_of(value_at + laid.contents().size, multiple: align)
+    return PerCpuSlots(stride: stride, align: align, value_at: value_at)
+} per_cpu_slots
+
+/// The guard of the slot of a CPU's number in a per-CPU value's storage.
+fn slot_guard(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, storage: clif::Value, index: clif::Value) -> Guard {
+    let placed = per_cpu_slots(mut lo, value_ty)
+    let slot_offset = mut fx.b.imul_imm_s(index, y: i64.fit(placed.stride))
+    let slot = mut fx.b.iadd(storage, y: slot_offset)
+    let value = mut fx.offset(slot, offset: placed.value_at)
+    return Guard.new(mut lo, ty: value_ty, lock_word: slot, value, stored: None)
+} slot_guard
 
 /// A per-CPU value: a slot for each CPU, drawn through the allocator, holding its value.
 fn per_cpu(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let value_ty = supply.type_arg(lo, index: 0)
-    let placed = per_cpu_slot(mut lo, value_ty)
     match supply.member() {
         "of" => {
             let state_address = mut lo.state(mut fx)
             let count = mut fx.load(PTR, addr: state_address, offset: STATE_THREAD_COUNT)
             let cell = mut fx.load(PTR, addr: supply.param(1).address_value(), offset: 0)
+            let placed = per_cpu_slots(mut lo, value_ty)
             let size = mut fx.b.imul_imm_s(count, y: i64.fit(placed.stride))
-            let align = mut fx.ptr(placed.value_at)
+            let align = mut fx.ptr(placed.align)
             var alloc_args = Array[clif::Value, 3].filled(cell)
             alloc_args[1] = size
             alloc_args[2] = align
@@ -507,14 +471,11 @@ fn per_cpu(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             let init_ty = fn_param(lo, supply, index: 0)
             let zero_value = mut fx.ptr(0)
             mut fx.each(zero_value, end: count, body: fn[mut lo](mut fx1: Fx, index: clif::Value) {
-                let slot_offset = mut fx1.b.imul_imm_s(index, y: i64.fit(placed.stride))
-                let slot = mut fx1.b.iadd(storage, y: slot_offset)
-                let outside = mut fx1.ptr(0)
-                mut fx1.store(outside, addr: slot, offset: 0)
+                let guard = slot_guard(mut lo, fx: mut fx1, value_ty, storage, index)
+                guard.begin(mut lo, fx: mut fx1)
                 let cpu = mut fx1.b.ireduce(clif::Type.Int32, x: index)
                 let called = mut lo.call_value(mut fx1, fn_ty: init_ty, function: supply.param(0).address_value(), args: Array[Held, 1].filled(Held.Scalar(cpu)).view())
-                let value = mut fx1.offset(slot, offset: placed.value_at)
-                mut lo.store_held(mut fx1, address: value, held: called.result, ty: value_ty)
+                mut lo.store_held(mut fx1, address: guard.value, held: called.result, ty: value_ty)
             })
             let Some(sret) = supply.sret else {
                 expect false
@@ -526,21 +487,23 @@ fn per_cpu(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         "with" => {
             let storage = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
             let index = running_index(mut lo, mut fx)
-            let slot_offset = mut fx.b.imul_imm_s(index, y: i64.fit(placed.stride))
-            let slot = mut fx.b.iadd(storage, y: slot_offset)
-            let inside = mut fx.load(PTR, addr: slot, offset: 0)
+            let guard = slot_guard(mut lo, mut fx, value_ty, storage, index)
+            if guard.moves {
+                call_guarded(mut lo, mut fx, supply, guard)
+                return
+            }
+            let inside = mut fx.load(PTR, addr: guard.lock_word, offset: 0)
             let again = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: inside, y: 0)
             mut fx.if_true(again, then: fn[mut lo](mut fx1: Fx) {
                 let location = caller_location(mut lo, fx: mut fx1)
                 discard mut lo.call_routine(mut fx1, routine: Routine.Reacquired, args: Array[clif::Value, 1].filled(location).view())
             })
             let one = mut fx.ptr(1)
-            mut fx.store(one, addr: slot, offset: 0)
-            let value = mut fx.offset(slot, offset: placed.value_at)
+            mut fx.store(one, addr: guard.lock_word, offset: 0)
             let body_ty = fn_param(lo, supply, index: 2)
-            let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(2).address_value(), args: Array[Held, 1].filled(Held.Address(value)).view())
+            let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(2).address_value(), args: Array[Held, 1].filled(Held.Address(guard.value)).view())
             let outside = mut fx.ptr(0)
-            mut fx.store(outside, addr: slot, offset: 0)
+            mut fx.store(outside, addr: guard.lock_word, offset: 0)
             hw_forward(mut lo, mut fx, supply, called)
         }
         else => {
@@ -549,39 +512,35 @@ fn per_cpu(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     }
 } per_cpu
 
-/// Calls `visit` with the address of every CPU's value of the per-CPU value at `address`, and
-/// gives its storage.
-fn each_per_cpu(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value, visit: fn(mut lo: Lowering, mut fx: Fx, value: clif::Value)) -> clif::Value {
-    let placed = per_cpu_slot(mut lo, value_ty)
+/// Calls `visit` with the guard of every CPU's slot of the per-CPU value at `address`, and gives
+/// its storage.
+fn each_per_cpu(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value, visit: fn(mut lo: Lowering, mut fx: Fx, guard: Guard)) -> clif::Value {
     let storage = mut fx.load(PTR, addr: address, offset: 0)
     let state_address = mut lo.state(mut fx)
     let count = mut fx.load(PTR, addr: state_address, offset: STATE_THREAD_COUNT)
     let zero_value = mut fx.ptr(0)
     mut fx.each(zero_value, end: count, body: fn[mut lo](mut fx1: Fx, index: clif::Value) {
-        let slot_offset = mut fx1.b.imul_imm_s(index, y: i64.fit(placed.stride))
-        let slot = mut fx1.b.iadd(storage, y: slot_offset)
-        let value = mut fx1.offset(slot, offset: placed.value_at)
-        visit(mut lo, fx: mut fx1, value)
+        let guard = slot_guard(mut lo, fx: mut fx1, value_ty, storage, index)
+        visit(mut lo, fx: mut fx1, guard)
     })
     return storage
 } each_per_cpu
 
 /// Releases a per-CPU value at an address: holdings_each CPU's value, then its storage.
 fn release_per_cpu(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value) {
-    let storage = each_per_cpu(mut lo, mut fx, value_ty, address, visit: fn(mut lo1: Lowering, mut fx1: Fx, value: clif::Value) {
-        mut lo1.release(mut fx1, ty: value_ty, address: value)
+    let storage = each_per_cpu(mut lo, mut fx, value_ty, address, visit: fn(mut lo1: Lowering, mut fx1: Fx, guard: Guard) {
+        mut lo1.release(mut fx1, ty: value_ty, address: guard.value)
     })
     discard mut lo.call_routine(mut fx, routine: Routine.Free, args: Array[clif::Value, 1].filled(storage).view())
 } release_per_cpu
 
 /// Moves a per-CPU value at an address into another domain's reach: its storage, then each
 /// CPU's value.
-fn transfer_per_cpu(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value, target: clif::Value, owner: clif::Value) {
-    let lift = transfer_whole(mut fx, lift: target)
+fn transfer_per_cpu(mut lo: Lowering, mut fx: Fx, value_ty: ty::Ty, address: clif::Value, lift: clif::Value, owner: clif::Value) {
     let storage = mut fx.load(PTR, addr: address, offset: 0)
     transfer_lift(mut lo, mut fx, address: storage, lift)
-    discard each_per_cpu(mut lo, mut fx, value_ty, address, visit: fn(mut lo1: Lowering, mut fx1: Fx, value: clif::Value) {
-        mut lo1.transfer(mut fx1, ty: value_ty, address: value, lift, owner)
+    discard each_per_cpu(mut lo, mut fx, value_ty, address, visit: fn(mut lo1: Lowering, mut fx1: Fx, guard: Guard) {
+        guard.transfer(mut lo1, fx: mut fx1, lift, owner, copies: false)
     })
 } transfer_per_cpu
 
@@ -606,22 +565,26 @@ fn anchor_with(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     supply.ret(mut lo, mut fx, held: none)
 } anchor_with
 
-/// The field offsets of a `hw::Signal[T]`: its lock word, whether it holds a value, its waiting
-/// task and its value.
-struct SignalFields derives Copy {
-    lock: u64
-    stored: u64
-    waiter: u64
-    value: u64
-} SignalFields
+/// An `hw::Signal` at an address: the guard of its value, with the address of whether it holds
+/// one, and that of its waiting task.
+struct SignalSlot derives Copy {
+    guard: Guard
+    stored: clif::Value
+    waiter: clif::Value
+} SignalSlot
 
-fn sync_signal_fields(mut lo: Lowering, ty: ty::Ty) -> SignalFields {
+fn signal_slot(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value) -> SignalSlot {
     let lock_field = mut lo.layouts.field(lo.ck, ty, variant: None, label: "lock")
+    let lock_word = mut fx.offset(address, offset: lock_field.offset)
     let stored_field = mut lo.layouts.field(lo.ck, ty, variant: None, label: "stored")
+    let stored = mut fx.offset(address, offset: stored_field.offset)
     let waiter_field = mut lo.layouts.field(lo.ck, ty, variant: None, label: "waiter")
+    let waiter = mut fx.offset(address, offset: waiter_field.offset)
     let value_field = mut lo.layouts.field(lo.ck, ty, variant: None, label: "value")
-    return SignalFields(lock: lock_field.offset, stored: stored_field.offset, waiter: waiter_field.offset, value: value_field.offset)
-} sync_signal_fields
+    let value = mut fx.offset(address, offset: value_field.offset)
+    let guard = Guard.new(mut lo, ty: hw_wrapped(lo, ty), lock_word, value, stored: Some(stored))
+    return SignalSlot(guard: guard, stored: stored, waiter: waiter)
+} signal_slot
 
 /// A one-slot signal: `post` stores a value, replacing one it holds, and wakes the task waiting
 /// on it; `wait` takes the value, or else becomes the signal's waiter, reachable by
@@ -633,48 +596,47 @@ fn sync_signal(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         expect false
         return
     }
-    let fields = sync_signal_fields(mut lo, ty: signal_ty)
     match supply.member() {
         "empty" => {
             let Some(sret) = supply.sret else {
                 expect false
                 return
             }
+            let slot = signal_slot(mut lo, mut fx, ty: signal_ty, address: sret)
+            slot.guard.begin(mut lo, mut fx)
             let zero_value = mut fx.ptr(0)
-            mut fx.store(zero_value, addr: sret, offset: fields.lock)
-            mut fx.store(zero_value, addr: sret, offset: fields.waiter)
+            mut fx.store(zero_value, addr: slot.waiter, offset: 0)
             let absent = mut fx.int(clif::Type.Int8, value: 0)
-            mut fx.store(absent, addr: sret, offset: fields.stored)
+            mut fx.store(absent, addr: slot.stored, offset: 0)
             supply.ret(mut lo, mut fx, held: Held.Address(sret))
         }
         "post" => {
-            let address = supply.param(0).address_value()
-            let lock_word = mut fx.offset(address, offset: fields.lock)
+            let slot = signal_slot(mut lo, mut fx, ty: signal_ty, address: supply.param(0).address_value())
             let flags = irq_save(mut lo, mut fx)
-            sync_acquire(mut lo, mut fx, lock_word, located: true)
-            let value_at = mut fx.offset(address, offset: fields.value)
+            slot.guard.acquire(mut lo, mut fx, located: true)
             if mut lo.needs_release(value_ty) {
-                let stored = mut fx.load(clif::Type.Int8, addr: address, offset: fields.stored)
+                let stored = mut fx.load(clif::Type.Int8, addr: slot.stored, offset: 0)
                 let replaced = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: stored, y: 0)
                 mut fx.if_true(replaced, then: fn[mut lo](mut fx1: Fx) {
-                    mut lo.release(mut fx1, ty: value_ty, address: value_at)
+                    mut lo.release(mut fx1, ty: value_ty, address: slot.guard.value)
                 })
             }
-            mut lo.store_held(mut fx, address: value_at, held: supply.param(2), ty: value_ty)
+            mut lo.store_held(mut fx, address: slot.guard.value, held: supply.param(2), ty: value_ty)
             let present = mut fx.int(clif::Type.Int8, value: 1)
-            mut fx.store(present, addr: address, offset: fields.stored)
-            let waiter = mut fx.load(PTR, addr: address, offset: fields.waiter)
+            mut fx.store(present, addr: slot.stored, offset: 0)
+            slot.guard.keep(mut lo, mut fx)
+            let waiter = mut fx.load(PTR, addr: slot.waiter, offset: 0)
             let none = mut fx.ptr(0)
-            mut fx.store(none, addr: address, offset: fields.waiter)
+            mut fx.store(none, addr: slot.waiter, offset: 0)
             let waiting = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: waiter, y: 0)
             mut fx.if_true(waiting, then: fn[mut lo](mut fx1: Fx) {
                 discard mut lo.call_routine(mut fx1, routine: Routine.Wake, args: Array[clif::Value, 1].filled(waiter).view())
             })
-            release_word(mut fx, lock_word)
+            slot.guard.release(mut lo, mut fx)
             irq_restore(mut lo, mut fx, flags)
             supply.done(mut lo, mut fx)
         }
-        "wait" => sync_wait(mut lo, mut fx, supply, signal_ty, fields)
+        "wait" => sync_wait(mut lo, mut fx, supply, signal_ty)
         else => {
             expect false
         }
@@ -682,10 +644,10 @@ fn sync_signal(mut lo: Lowering, mut fx: Fx, supply: Supply) {
 } sync_signal
 
 /// `signal.wait()`, as `signal` describes it.
-fn sync_wait(mut lo: Lowering, mut fx: Fx, supply: Supply, signal_ty: ty::Ty, fields: SignalFields) {
+fn sync_wait(mut lo: Lowering, mut fx: Fx, supply: Supply, signal_ty: ty::Ty) {
     let value_ty = supply.type_arg(lo, index: 0)
     let address = supply.param(0).address_value()
-    let lock_word = mut fx.offset(address, offset: fields.lock)
+    let slot = signal_slot(mut lo, mut fx, ty: signal_ty, address)
     let early = tasks_origin(mut lo, mut fx)
     let cancelled = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: early, y: 0)
     mut fx.if_true(cancelled, then: fn[mut lo](mut fx1: Fx) {
@@ -697,31 +659,30 @@ fn sync_wait(mut lo: Lowering, mut fx: Fx, supply: Supply, signal_ty: ty::Ty, fi
     let withdraw = withdraw_waiter(mut lo, signal_ty)
     discard mut fx.repeat(mem::List[clif::Value].empty(fx.alloc).view(), body: fn[mut lo](mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
         let flags = irq_save(mut lo, fx: mut fx1)
-        sync_acquire(mut lo, fx: mut fx1, lock_word, located: true)
-        let stored = mut fx1.load(clif::Type.Int8, addr: address, offset: fields.stored)
+        slot.guard.acquire(mut lo, fx: mut fx1, located: true)
+        let stored = mut fx1.load(clif::Type.Int8, addr: slot.stored, offset: 0)
         let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: stored, y: 0)
         mut fx1.if_true(present, then: fn[mut lo](mut fx2: Fx) {
-            let value_at = mut fx2.offset(address, offset: fields.value)
-            mut lo.copy(mut fx2, dst: taken, src: value_at, size: laid.contents().size, align: laid.contents().align)
+            mut lo.copy(mut fx2, dst: taken, src: slot.guard.value, size: laid.contents().size, align: laid.contents().align)
             let absent = mut fx2.int(clif::Type.Int8, value: 0)
-            mut fx2.store(absent, addr: address, offset: fields.stored)
-            release_word(mut fx2, lock_word)
+            mut fx2.store(absent, addr: slot.stored, offset: 0)
+            slot.guard.release(mut lo, fx: mut fx2)
             irq_restore(mut lo, fx: mut fx2, flags)
             let held = mut lo.held_at(mut fx2, ty: value_ty, address: taken)
             supply.ret(mut lo, fx: mut fx2, held)
         })
-        let waiter = mut fx1.load(PTR, addr: address, offset: fields.waiter)
+        let waiter = mut fx1.load(PTR, addr: slot.waiter, offset: 0)
         let waits = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: waiter, y: 0)
         let elsewhere = mut fx1.b.icmp(clif::IntCC.NotEqual, x: waiter, y: current)
         let other = mut fx1.b.band(waits, y: elsewhere)
         mut fx1.if_true(other, then: fn[mut lo](mut fx2: Fx) {
-            release_word(mut fx2, lock_word)
+            slot.guard.release(mut lo, fx: mut fx2)
             irq_restore(mut lo, fx: mut fx2, flags)
             raise_kind(mut lo, fx: mut fx2, kind: "trap.duplicate-access")
         })
-        mut fx1.store(current, addr: address, offset: fields.waiter)
+        mut fx1.store(current, addr: slot.waiter, offset: 0)
         waiting_on(mut lo, fx: mut fx1, what: REGIONS_WAITING)
-        release_word(mut fx1, lock_word)
+        slot.guard.release(mut lo, fx: mut fx1)
         irq_restore(mut lo, fx: mut fx1, flags)
         enter_wait(mut lo, fx: mut fx1, glue: withdraw, object: address, node: current)
         park_waiting(mut lo, fx: mut fx1)
@@ -731,14 +692,14 @@ fn sync_wait(mut lo: Lowering, mut fx: Fx, supply: Supply, signal_ty: ty::Ty, fi
         let stopped = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: origin, y: 0)
         mut fx1.if_true(stopped, then: fn[mut lo](mut fx2: Fx) {
             let cancel_flags = irq_save(mut lo, fx: mut fx2)
-            sync_acquire(mut lo, fx: mut fx2, lock_word, located: true)
-            let current_waiter = mut fx2.load(PTR, addr: address, offset: fields.waiter)
+            slot.guard.acquire(mut lo, fx: mut fx2, located: true)
+            let current_waiter = mut fx2.load(PTR, addr: slot.waiter, offset: 0)
             let ours = mut fx2.b.icmp(clif::IntCC.Equal, x: current_waiter, y: current)
             mut fx2.if_true(ours, then: fn(mut fx3: Fx) {
                 let none = mut fx3.ptr(0)
-                mut fx3.store(none, addr: address, offset: fields.waiter)
+                mut fx3.store(none, addr: slot.waiter, offset: 0)
             })
-            release_word(mut fx2, lock_word)
+            slot.guard.release(mut lo, fx: mut fx2)
             irq_restore(mut lo, fx: mut fx2, flags: cancel_flags)
             tasks_fail_cancelled(mut lo, fx: mut fx2, supply, origin)
         })
@@ -753,18 +714,17 @@ fn withdraw_waiter(mut lo: Lowering, signal_ty: ty::Ty) -> object::FuncId {
     return mut lo.glue_function(Glue.WithdrawSignal(signal_ty), signature: withdraw_signature(lo.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
         let param_values = mut fx1.entry()
         expect param_values.len() > 1
-        let fields = sync_signal_fields(mut lo1, ty: signal_ty)
         let address = mut fx1.load(PTR, addr: param_values[0], offset: WAIT_OBJECT)
-        let lock_word = mut fx1.offset(address, offset: fields.lock)
+        let slot = signal_slot(mut lo1, fx: mut fx1, ty: signal_ty, address)
         let flags = irq_save(mut lo1, fx: mut fx1)
-        sync_acquire(mut lo1, fx: mut fx1, lock_word, located: false)
-        let waiter = mut fx1.load(PTR, addr: address, offset: fields.waiter)
+        slot.guard.acquire(mut lo1, fx: mut fx1, located: false)
+        let waiter = mut fx1.load(PTR, addr: slot.waiter, offset: 0)
         let stopped = mut fx1.b.icmp(clif::IntCC.Equal, x: waiter, y: param_values[1])
         mut fx1.if_true(stopped, then: fn(mut fx2: Fx) {
             let none = mut fx2.ptr(0)
-            mut fx2.store(none, addr: address, offset: fields.waiter)
+            mut fx2.store(none, addr: slot.waiter, offset: 0)
         })
-        release_word(mut fx1, lock_word)
+        slot.guard.release(mut lo1, fx: mut fx1)
         irq_restore(mut lo1, fx: mut fx1, flags)
         mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
     })
@@ -773,23 +733,16 @@ fn withdraw_waiter(mut lo: Lowering, signal_ty: ty::Ty) -> object::FuncId {
 /// Releases a signal at an address: its value, when it holds one.
 fn release_signal(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value) {
     let value_ty = hw_wrapped(lo, ty)
-    let fields = sync_signal_fields(mut lo, ty)
-    let stored = mut fx.load(clif::Type.Int8, addr: address, offset: fields.stored)
+    let slot = signal_slot(mut lo, mut fx, ty, address)
+    let stored = mut fx.load(clif::Type.Int8, addr: slot.stored, offset: 0)
     let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: stored, y: 0)
     mut fx.if_true(present, then: fn[mut lo](mut fx1: Fx) {
-        let value = mut fx1.offset(address, offset: fields.value)
-        mut lo.release(mut fx1, ty: value_ty, address: value)
+        mut lo.release(mut fx1, ty: value_ty, address: slot.guard.value)
     })
 } release_signal
 
 /// Moves a signal at an address into another domain's reach: its value, when it holds one.
 fn transfer_signal(mut lo: Lowering, mut fx: Fx, ty: ty::Ty, address: clif::Value, lift: clif::Value, owner: clif::Value) {
-    let value_ty = hw_wrapped(lo, ty)
-    let fields = sync_signal_fields(mut lo, ty)
-    let stored = mut fx.load(clif::Type.Int8, addr: address, offset: fields.stored)
-    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: stored, y: 0)
-    mut fx.if_true(present, then: fn[mut lo](mut fx1: Fx) {
-        let value = mut fx1.offset(address, offset: fields.value)
-        mut lo.transfer(mut fx1, ty: value_ty, address: value, lift, owner)
-    })
+    let slot = signal_slot(mut lo, mut fx, ty, address)
+    slot.guard.transfer(mut lo, mut fx, lift, owner, copies: true)
 } transfer_signal

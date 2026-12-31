@@ -28,6 +28,7 @@ mod stubs;
 mod user;
 
 pub use bindings::{device, msi};
+pub use cpus::cpu;
 pub use interrupts::IDT_BYTES;
 pub use stubs::Stub;
 pub use user::{FAULT, SYSCALL};

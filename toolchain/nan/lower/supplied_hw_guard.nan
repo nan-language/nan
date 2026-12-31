@@ -1,0 +1,217 @@
+//! Guards: the lock of a value that tasks and interrupt fns of several domains reach, a spin lock's, an installed device's, a CPU's slot of a per-CPU value's or a signal's. A lock word holds the number of the CPU holding it plus one, each executor thread being a CPU on `x86_64-linux`, so a CPU acquiring a lock it holds halts. A guard over a value that moves between domains holds two words more: its **reach**, the innermost domain enclosing every domain that reaches it, and the domain its value is **within**, whose own the value's memory and holdings are. A holder passes what it leaves in the value to the reach. A walk widening the reach moves the value when it can take the lock; otherwise the holder moves it before it lets the lock go for good, and any later one before it reads it.
+
+/// The offset of a guard's reach from its lock word.
+const GUARD_REACH: u64 = 8
+
+/// The offset from a guard's lock word of the domain its value is within.
+const GUARD_WITHIN: u64 = 16
+
+/// The bytes that the words of a guard take.
+const GUARD_SPAN: u64 = 24
+
+/// A guard: the address of its lock word, that of its value of a type, whose presence a byte at
+/// `stored` gives for a value that may be absent, and whether the value moves between domains.
+struct Guard derives Copy {
+    lock_word: clif::Value
+    value: clif::Value
+    stored: Option[clif::Value]
+    ty: ty::Ty
+    moves: bool
+} Guard
+
+fn Guard.new(mut lo: Lowering, ty: ty::Ty, lock_word: clif::Value, value: clif::Value, stored: Option[clif::Value]) -> Guard {
+    let moves = mut lo.transfers(ty)
+    return Guard(lock_word: lock_word, value: value, stored: stored, ty: ty, moves: moves)
+} Guard.new
+
+/// Makes the guard's words those of a free lock that the running task's domain reaches.
+fn Guard.begin(self, mut lo: Lowering, mut fx: Fx) {
+    let free = mut fx.ptr(0)
+    mut fx.store(free, addr: self.lock_word, offset: 0)
+    if self.moves {
+        let domain = current_domain(mut lo, mut fx)
+        mut fx.store(domain, addr: self.lock_word, offset: GUARD_REACH)
+        mut fx.store(domain, addr: self.lock_word, offset: GUARD_WITHIN)
+    }
+} Guard.begin
+
+/// Acquires the lock for the running CPU, spinning while another CPU holds it; when the
+/// running CPU holds it already the kernel halts, located at the operation's call when
+/// `located` holds.
+fn Guard.acquire(self, mut lo: Lowering, mut fx: Fx, located: bool) {
+    let holder = guard_holder(mut lo, mut fx)
+    discard mut fx.repeat(mem::List[clif::Value].empty(fx.alloc).view(), body: fn[mut lo](mut fx1: Fx, current: Slice[clif::Value]) -> Pass {
+        let seen = self.claim(mut fx1, holder)
+        let held = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: seen, y: 0)
+        mut fx1.if_true(held, then: fn[mut lo](mut fx2: Fx) {
+            let again = mut fx2.b.icmp(clif::IntCC.Equal, x: seen, y: holder)
+            mut fx2.if_true(again, then: fn[mut lo](mut fx3: Fx) {
+                let location = match located {
+                    true => caller_location(mut lo, fx: mut fx3)
+                    false => mut fx3.ptr(0)
+                }
+                discard mut lo.call_routine(mut fx3, routine: Routine.Reacquired, args: Array[clif::Value, 1].filled(location).view())
+            })
+            mut lo.relax(mut fx2)
+        })
+        return Pass(again: held, next: mem::List[clif::Value].empty(fx1.alloc))
+    })
+    if self.moves {
+        discard self.catch_up(mut lo, mut fx)
+    }
+} Guard.acquire
+
+/// Passes to the reach what the running code may have left in the value, which no task of the
+/// reach's own domain leaves, while an interrupt fn runs in no domain of its own. The caller
+/// holds the lock.
+fn Guard.keep(self, mut lo: Lowering, mut fx: Fx) {
+    if not self.moves {
+        return
+    }
+    let reach = self.reach(mut fx)
+    let domain = current_domain(mut lo, mut fx)
+    var elsewhere = mut fx.b.icmp(clif::IntCC.NotEqual, x: domain, y: reach)
+    if lo.machine() and not lo.user() {
+        let serving = guard_serving(mut lo, mut fx)
+        elsewhere = mut fx.b.bor(elsewhere, y: serving)
+    }
+    mut fx.if_true(elsewhere, then: fn[mut lo](mut fx1: Fx) {
+        let owner = transfer_raised(mut fx1, reach)
+        self.walk(mut lo, fx: mut fx1, lift: reach, owner)
+    })
+} Guard.keep
+
+/// Releases the lock, which the caller holds, taking it again to move the value when the reach
+/// widened meanwhile, unless another holder has it and does so.
+fn Guard.release(self, mut lo: Lowering, mut fx: Fx) {
+    let free = mut fx.ptr(0)
+    if not self.moves {
+        mut fx.release_store(free, addr: self.lock_word)
+        return
+    }
+    let holder = guard_holder(mut lo, mut fx)
+    discard mut fx.repeat(mem::List[clif::Value].empty(fx.alloc).view(), body: fn[mut lo](mut fx1: Fx, current: Slice[clif::Value]) -> Pass {
+        let reach = self.catch_up(mut lo, fx: mut fx1)
+        mut fx1.atomic_store(free, addr: self.lock_word)
+        let now = self.reach(mut fx1)
+        let widened = mut fx1.b.icmp(clif::IntCC.NotEqual, x: now, y: reach)
+        let again = mut fx1.choose(widened, results: fx1.types1(clif::Type.Int8).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            let seen = self.claim(mut fx2, holder)
+            return fx2.list1(mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: seen, y: 0))
+        }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            return fx2.list1(mut fx2.int(clif::Type.Int8, value: 0))
+        })
+        expect again.len() > 0
+        return Pass(again: again[0], next: mem::List[clif::Value].empty(fx1.alloc))
+    })
+} Guard.release
+
+/// Moves the guard and its value into another domain's reach, as the walk of the value does, its
+/// allocations passing without a copy unless `copies` holds.
+fn Guard.transfer(self, mut lo: Lowering, mut fx: Fx, lift: clif::Value, owner: clif::Value, copies: bool) {
+    let target = transfer_whole(mut fx, lift)
+    let lifting = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: target, y: 0)
+    let reach_at = mut fx.offset(self.lock_word, offset: GUARD_REACH)
+    mut fx.if_true(lifting, then: fn(mut fx1: Fx) {
+        let alone = mut fx1.b.icmp(clif::IntCC.NotEqual, x: target, y: lift)
+        discard mut fx1.choose(alone, results: mem::List[clif::Type].empty(fx1.alloc).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            mut fx2.atomic_store(target, addr: reach_at)
+            return mem::List[clif::Value].empty(fx2.alloc)
+        }, otherwise: fn(mut fx2: Fx) -> mem::List[clif::Value] {
+            discard transfer_widen(mut fx2, reach_at, to: target)
+            return mem::List[clif::Value].empty(fx2.alloc)
+        })
+    })
+    let flags = irq_save(mut lo, mut fx)
+    let holder = guard_holder(mut lo, mut fx)
+    let seen = self.claim(mut fx, holder)
+    let taken = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: seen, y: 0)
+    mut fx.if_true(taken, then: fn[mut lo](mut fx1: Fx) {
+        let walked = match copies {
+            true => lift
+            false => target
+        }
+        self.walk(mut lo, fx: mut fx1, lift: walked, owner)
+        mut fx1.if_true(lifting, then: fn(mut fx2: Fx) {
+            mut fx2.store(target, addr: self.lock_word, offset: GUARD_WITHIN)
+        })
+        self.release(mut lo, fx: mut fx1)
+    })
+    irq_restore(mut lo, mut fx, flags)
+} Guard.transfer
+
+/// Moves the value into the reach when it widened past the domain the value is within; gives
+/// the reach. The caller holds the lock.
+fn Guard.catch_up(self, mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    let reach = self.reach(mut fx)
+    let within = mut fx.load(PTR, addr: self.lock_word, offset: GUARD_WITHIN)
+    let behind = mut fx.b.icmp(clif::IntCC.NotEqual, x: within, y: reach)
+    mut fx.if_true(behind, then: fn[mut lo](mut fx1: Fx) {
+        let owner = transfer_raised(mut fx1, reach)
+        self.walk(mut lo, fx: mut fx1, lift: reach, owner)
+        mut fx1.store(reach, addr: self.lock_word, offset: GUARD_WITHIN)
+    })
+    return reach
+} Guard.catch_up
+
+/// Moves the value, when it is present, as a walk given a target and an owner does.
+fn Guard.walk(self, mut lo: Lowering, mut fx: Fx, lift: clif::Value, owner: clif::Value) {
+    let Some(stored_at) = self.stored else {
+        mut lo.transfer(mut fx, ty: self.ty, address: self.value, lift, owner)
+        return
+    }
+    let stored = mut fx.load(clif::Type.Int8, addr: stored_at, offset: 0)
+    let present = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: stored, y: 0)
+    mut fx.if_true(present, then: fn[mut lo](mut fx1: Fx) {
+        mut lo.transfer(mut fx1, ty: self.ty, address: self.value, lift, owner)
+    })
+} Guard.walk
+
+fn Guard.reach(self, mut fx: Fx) -> clif::Value {
+    let reach_at = mut fx.offset(self.lock_word, offset: GUARD_REACH)
+    return mut fx.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: reach_at)
+} Guard.reach
+
+/// Takes the lock for a holder when it is free; gives what the lock word held.
+fn Guard.claim(self, mut fx: Fx, holder: clif::Value) -> clif::Value {
+    let free = mut fx.ptr(0)
+    return mut fx.b.atomic_cas(clif::MemFlags.owned(), p: self.lock_word, e: free, x: holder)
+} Guard.claim
+
+/// Disables maskable interrupts on a machine target outside the runtime of its isolated spaces,
+/// which runs in user mode, giving the flags to restore.
+fn irq_save(mut lo: Lowering, mut fx: Fx) -> Option[clif::Value] {
+    if not lo.machine() or lo.user() {
+        return None
+    }
+    let saved = mut lo.call_stub(mut fx, stub: Stub.IrqSave, args: mem::List[clif::Value].empty(fx.alloc).view())
+    expect saved.len() > 0
+    return Some(saved[0])
+} irq_save
+
+fn irq_restore(mut lo: Lowering, mut fx: Fx, flags: Option[clif::Value]) {
+    let Some(saved) = flags else {
+        return
+    }
+    discard mut lo.call_stub(mut fx, stub: Stub.IrqRestore, args: Array[clif::Value, 1].filled(saved).view())
+} irq_restore
+
+/// The number of the CPU, or executor thread, running the caller.
+fn running_index(mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    let record = mut lo.thread(mut fx)
+    return mut fx.load(PTR, addr: record, offset: THREAD_INDEX)
+} running_index
+
+/// What the lock word holds while the running CPU holds the lock.
+fn guard_holder(mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    let index = running_index(mut lo, mut fx)
+    return mut fx.b.iadd_imm_s(index, y: 1)
+} guard_holder
+
+/// Whether the running CPU serves an interrupt, on a machine target outside the runtime of its
+/// isolated spaces, which never does.
+fn guard_serving(mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    let record = mut lo.running_cpu(mut fx)
+    let frame = mut fx.load(PTR, addr: record, offset: CPU_FRAME)
+    return mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: frame, y: 0)
+} guard_serving

@@ -379,6 +379,107 @@ fn shared_outlives(world: host::World) fails task::Cancelled uses wait {
     world.log.info("shared total", value: sum(shared.contents()))
 } shared_outlives
 
+/// What a domain leaves in a place: values, and a sender of a channel another domain receives from.
+struct Left {
+    values: mem::List[u64]
+    sender: task::Sender[u64]
+} Left
+
+fn leaving(sender: task::Sender[u64], alloc: mem::Alloc) -> Left {
+    var values = mem::List[u64].empty(alloc)
+    for index in 0..<1_000u32 {
+        mut values.push(u64.widen(index))
+    }
+    return Left(values: take values, sender: sender.split())
+} leaving
+
+/// The places in which several domains leave values.
+struct Places {
+    lock: hw::SpinLock[Option[Left]]
+    cpus: hw::PerCpu[Option[Left]]
+    signal: hw::Signal[Left]
+} Places
+
+fn Places.empty(alloc: mem::Alloc) -> Places {
+    let cpus = hw::PerCpu[Option[Left]].of(fn(cpu: u32) -> Option[Left] {
+        discard cpu
+        return None
+    }, alloc)
+    return Places(lock: hw::SpinLock.of(None), cpus: take cpus, signal: hw::Signal[Left].empty())
+} Places.empty
+
+fn Places.fill(self, sender: task::Sender[u64], alloc: mem::Alloc) {
+    var locked = Some(leaving(sender, alloc: alloc))
+    var slotted = Some(leaving(sender, alloc: alloc))
+    var posted = Some(leaving(sender, alloc: alloc))
+    hw::without_irqs(fn[mut locked, mut slotted, mut posted](t: hw::IrqsDisabled) limits notrap, terminates {
+        self.lock.with(t, body: fn[mut locked](mut held: Option[Left]) limits notrap, terminates, noalloc {
+            held = mut locked.extract()
+        })
+        self.cpus.with(t, body: fn[mut slotted](mut held: Option[Left]) limits notrap, terminates, noalloc {
+            held = mut slotted.extract()
+        })
+        match mut posted.extract() {
+            Some(left) => self.signal.post(t, value: take left)
+            None => {}
+        }
+    })
+} Places.fill
+
+/// Sends the sums of the values that the lock and the signal hold, each through the sender left with them.
+fn Places.sums(self) fails task::Cancelled uses wait {
+    let locked = hw::without_irqs(fn(t: hw::IrqsDisabled) -> Option[Left] limits notrap, terminates {
+        return self.lock.with(t, body: fn(mut held: Option[Left]) -> Option[Left] limits notrap, terminates, noalloc {
+            return mut held.extract()
+        })
+    })
+    let Some(left) = locked else {
+        return
+    }
+    discard attempt await left.sender.send(sum(left.values))
+    let posted = try await self.signal.wait()
+    discard attempt await posted.sender.send(sum(posted.values))
+} Places.sums
+
+/// Receives what is sent through senders left in places filled in a domain that ends, by a trap when `items` is zero, the places its caller's when `lent`, or else its own, which it returns.
+fn places_outlive(world: host::World, lent: bool, items: u32) fails task::Cancelled uses wait {
+    let alloc = world.alloc
+    let exec = world.exec
+    let channel = task::Channel[u64].bounded(4, alloc: alloc)
+    let sender = channel.sender
+    var receiver = channel.receiver
+    let places = mem::Shared.of(Places.empty(alloc), alloc)
+    let given = places.share()
+    let outcome = try await sys::Domain.run(fn[take sender, take given]() -> mem::Shared[Places] fails task::Cancelled uses wait {
+        var filled = given
+        if not lent {
+            filled = mem::Shared.of(Places.empty(alloc), alloc)
+        }
+        let inner = filled.share()
+        discard try await sys::Domain.run(fn[take inner, take sender]() {
+            inner.contents().fill(sender, alloc: alloc)
+        }, exec, alloc)
+        discard ratio(1, items)
+        return filled
+    }, exec, alloc)
+    var noise = mem::List[u64].empty(alloc)
+    for index in 0..<20_000u32 {
+        mut noise.push(u64.widen(index))
+    }
+    world.log.info("places trapped", value: trapped(outcome))
+    match outcome {
+        Ok(filled) => try await filled.contents().sums()
+        Err(_) => try await places.contents().sums()
+    }
+    discard places
+    let locked = try await mut receiver.receive()
+    let signalled = try await mut receiver.receive()
+    let ended = try await mut receiver.receive()
+    world.log.info("locked sum", value: locked)
+    world.log.info("signalled sum", value: signalled)
+    world.log.info("left ended", value: ended.is_none())
+} places_outlive
+
 fn read_in_flight(world: host::World, zero: u32) fails sys::net::NetError uses wait {
     let net = world.net
     let clock = world.clock
@@ -425,5 +526,7 @@ fn main(take world: host::World) fails task::Cancelled uses wait {
     try await results_outlive(world)
     try await receiver_outlives(world)
     try await shared_outlives(world)
+    try await places_outlive(world, lent: true, items: 0)
+    try await places_outlive(world, lent: false, items: 1)
     discard attempt await read_in_flight(world, zero: 0)
 } main

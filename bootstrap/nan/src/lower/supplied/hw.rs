@@ -4,6 +4,7 @@
 
 mod cpu;
 mod extended;
+mod guard;
 pub mod iommu;
 mod physical;
 mod sync;
@@ -104,18 +105,13 @@ pub fn transfer(
     match path {
         "hw::Signal" => sync::transfer_signal(lo, fx, ty, address, lift, owner),
         "hw::SpinLock" => {
-            let value = lo.layouts.field(lo.ck, ty, None, "value").offset;
-            let value = fx.offset(address, value);
-            lo.transfer(fx, &wrapped(), value, lift, owner);
+            sync::lock_guard(lo, fx, ty, address).transfer(lo, fx, lift, owner, true);
         }
         "hw::IrqShared" => {
-            let lift = super::super::transfer::whole(fx, lift);
             let record = fx.load(PTR, address, 0);
             let holding = fx.offset(record, super::super::machine::device::HOLDING);
             super::super::transfer::rehome(lo, fx, holding, owner);
-            let value = sync::device_value(lo, &wrapped());
-            let value = fx.offset(record, value);
-            lo.transfer(fx, &wrapped(), value, lift, owner);
+            sync::device_guard(lo, fx, &wrapped(), record).transfer(lo, fx, lift, owner, false);
         }
         "hw::PerCpu" => sync::transfer_per_cpu(lo, fx, &wrapped(), address, lift, owner),
         "hw::Dma" | "hw::DmaShared" => {

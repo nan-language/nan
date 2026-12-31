@@ -128,6 +128,26 @@ fn begin(lo: &mut Lowering, fx: &mut Fx, lock: Value, size: Value, kind: Value) 
     fx.when(missing, |fx| {
         super::report::raise_kind(lo, fx, "trap.exhausted")
     });
+    own(lo, fx, lock, record, kind);
+    record
+}
+
+/// A new holding of a kind that the running task's domain owns, zero when none can be drawn.
+pub fn draw(lo: &mut Lowering, fx: &mut Fx, kind: Value, payload: Value) -> Value {
+    let size = fx.ptr(holding::SIZE);
+    let record = lo.record_alloc(fx, size);
+    let drawn = fx.b.ins().icmp_imm_s(IntCC::NotEqual, record, 0);
+    fx.when(drawn, |fx| {
+        let state_address = lo.state(fx);
+        let lock = fx.offset(state_address, state::LOCK);
+        own(lo, fx, lock, record, kind);
+        fx.store(payload, record, holding::PAYLOAD);
+    });
+    record
+}
+
+/// Makes a new record start with a holding of a kind that the running task's domain owns.
+fn own(lo: &mut Lowering, fx: &mut Fx, lock: Value, record: Value, kind: Value) {
     fx.store(kind, record, holding::KIND);
     let owner = tasks::current_domain(lo, fx);
     fx.store(owner, record, holding::OWNER);
@@ -137,7 +157,6 @@ fn begin(lo: &mut Lowering, fx: &mut Fx, lock: Value, size: Value, kind: Value) 
         link(fx, record, owner);
         lo.call_routine(fx, Routine::Unlock, &[lock]);
     });
-    record
 }
 
 /// The holding of a runtime record a domain holds.

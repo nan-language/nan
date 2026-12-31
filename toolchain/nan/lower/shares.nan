@@ -275,8 +275,9 @@ fn shares_hold(mut lo: Lowering, mut fx: Fx, group: clif::Value, owner: clif::Va
 } shares_hold
 
 /// `ShareKeep(record, settling)`: gives the handles of a record's own group, when it has some, a
-/// holding of the domain the record's reach is, before the reach widens. The caller has a handle
-/// of another group.
+/// holding of the domain the record's reach is, before the reach widens, or leaves them without
+/// one when none can be drawn, their owner then the new reach. The caller has a handle of
+/// another group.
 fn shares_keep(mut lo: Lowering, mut fx: Fx, record: clif::Value, settling: clif::Value) {
     let flags = clif::MemFlags.owned()
     let holding = shares_load(mut fx, address: record, offset: SHARES_HOLDING)
@@ -297,7 +298,13 @@ fn shares_keep(mut lo: Lowering, mut fx: Fx, record: clif::Value, settling: clif
         return Pass(again: again, next: mem::List[clif::Value].empty(fx1.alloc))
     })
     let reach = shares_load(mut fx, address: record, offset: SHARES_REACH)
-    let made = shares_hold(mut lo, mut fx, group: record, owner: reach, settling)
+    let made = holdings_draw(mut lo, mut fx, kind: settling, payload: record)
+    let undrawn = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: made, y: 0)
+    mut fx.if_true(undrawn, then: fn[mut lo](mut fx1: Fx) {
+        discard shares_release(mut lo, fx: mut fx1, handle: record)
+        mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
+    })
+    discard mut lo.call_routine(mut fx, routine: Routine.Rehome, args: fx.list2(made, b: reach).view())
     let word = mut fx.offset(record, offset: SHARES_HOLDING)
     let none = mut fx.ptr(0)
     let seen = mut fx.b.atomic_cas(flags, p: word, e: none, x: made)

@@ -9,6 +9,7 @@ use cranelift_codegen::ir::{Type, types};
 
 use crate::check::Checker;
 use crate::check::db::ItemId;
+use crate::check::props::Property;
 use crate::check::sig::{Payload, SigKind};
 use crate::check::ty::{Arg, Const, Scalar, Subst, Ty};
 use crate::syntax::ast::{ItemKind, LayoutFieldKind, LayoutRepr};
@@ -594,27 +595,22 @@ impl Layouts {
             // A device behind an IRQ-safe lock is the address of its record, and a per-CPU value
             // that of its storage.
             "hw::IrqShared" | "hw::PerCpu" => pointers(1, None),
-            // A spin lock is its lock word, then its value.
+            // A spin lock is its guard's words, then its value.
             "hw::SpinLock" => {
                 let value = ty_arg(0).expect("a wrapped type");
-                self.record(
-                    ck,
-                    &[("lock".to_owned(), word), ("value".to_owned(), value)],
-                )
+                let mut fields = guard_words(ck, &value);
+                fields.push(("value".to_owned(), value));
+                self.record(ck, &fields)
             }
-            // A one-slot mailbox: its lock word, whether it holds a value, the waiting task and
-            // the value.
+            // A one-slot mailbox: its guard's words, whether it holds a value, the waiting task
+            // and the value.
             "hw::Signal" => {
                 let value = ty_arg(0).expect("a signalled type");
-                self.record(
-                    ck,
-                    &[
-                        ("lock".to_owned(), word.clone()),
-                        ("stored".to_owned(), Ty::Scalar(Scalar::Bool)),
-                        ("waiter".to_owned(), word),
-                        ("value".to_owned(), value),
-                    ],
-                )
+                let mut fields = guard_words(ck, &value);
+                fields.push(("stored".to_owned(), Ty::Scalar(Scalar::Bool)));
+                fields.push(("waiter".to_owned(), word));
+                fields.push(("value".to_owned(), value));
+                self.record(ck, &fields)
             }
             // A domain run's abandoner: its lock word, whether it was triggered, and the record
             // of the domain it runs.
@@ -918,6 +914,19 @@ fn field(name: &str, ty: Ty, offset: u64) -> Field {
         ty,
         offset,
     }
+}
+
+/// The words of the guard of a value: its lock word, then, for a value that may move between
+/// domains, its reach and the domain its value is within.
+fn guard_words(ck: &Checker, value: &Ty) -> Vec<(String, Ty)> {
+    let names: &[&str] = match ck.has(value, Property::Copy) {
+        true => &["lock"],
+        false => &["lock", "reach", "within"],
+    };
+    names
+        .iter()
+        .map(|name| ((*name).to_owned(), Ty::Scalar(Scalar::Usize)))
+        .collect()
 }
 
 /// Words of 8 bytes with the given names.

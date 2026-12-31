@@ -12,7 +12,7 @@
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, condcodes::IntCC};
 
 use super::fx::{Fx, PTR};
-use super::runtime::holdings::holding;
+use super::runtime::holdings::{self, holding};
 use super::runtime::tasks;
 use super::runtime::{Routine, fetch_add, report};
 use super::supplied::tasks::record_signature;
@@ -270,8 +270,9 @@ fn hold(lo: &mut Lowering, fx: &mut Fx, group: Value, owner: Value, settling: Va
 }
 
 /// `ShareKeep(record, settling)`: gives the handles of a record's own group, when it has some, a
-/// holding of the domain the record's reach is, before the reach widens. The caller has a handle
-/// of another group.
+/// holding of the domain the record's reach is, before the reach widens, or leaves them without
+/// one when none can be drawn, their owner then the new reach. The caller has a handle of
+/// another group.
 fn keep(lo: &mut Lowering, fx: &mut Fx, record: Value, settling: Value) {
     let flags = MemFlagsData::trusted();
     let holding = load(fx, record, group::HOLDING);
@@ -292,7 +293,13 @@ fn keep(lo: &mut Lowering, fx: &mut Fx, record: Value, settling: Value) {
         (again, Vec::new())
     });
     let reach = load(fx, record, REACH);
-    let made = hold(lo, fx, record, reach, settling);
+    let made = holdings::draw(lo, fx, settling, record);
+    let undrawn = fx.b.ins().icmp_imm_s(IntCC::Equal, made, 0);
+    fx.when(undrawn, |fx| {
+        release(lo, fx, record);
+        fx.b.ins().return_(&[]);
+    });
+    lo.call_routine(fx, Routine::Rehome, &[made, reach]);
     let word = fx.offset(record, group::HOLDING);
     let none = fx.ptr(0);
     let seen = fx.b.ins().atomic_cas(flags, word, none, made);

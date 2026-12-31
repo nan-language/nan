@@ -316,8 +316,8 @@ const ICC_EOIR1_EL1: u16 = 0x4661;
 const ICC_EOIR0_EL1: u16 = 0x4641;
 const ICC_SGI0R_EL1: u16 = 0x465F;
 const VBAR_EL1: u16 = 0x4600;
-const CNTV_TVAL_EL0: u16 = 0x5F18;
 const CNTV_CTL_EL0: u16 = 0x5F19;
+const CNTV_CVAL_EL0: u16 = 0x5F1A;
 pub(super) const CNTFRQ_EL0: u16 = 0x5F00;
 pub(super) const CNTVCT_EL0: u16 = 0x5F02;
 
@@ -575,7 +575,9 @@ impl Lowering<'_, '_> {
 
     /// Sets the virtual timer to fire once `ticks` of the virtual counter have passed.
     pub(super) fn aarch64_set_timer(&mut self, fx: &mut Fx, ticks: Value) {
-        self.write_sysreg(fx, CNTV_TVAL_EL0, ticks);
+        let now = self.read_sysreg(fx, CNTVCT_EL0);
+        let at = fx.b.ins().iadd(now, ticks);
+        self.write_sysreg(fx, CNTV_CVAL_EL0, at);
     }
 
     /// The vector of what the seam took, from the kind of exception it passes: for an IRQ the

@@ -3,11 +3,11 @@
 /// The nanoseconds between a CPU's pacing ticks.
 const PACING_PERIOD: u64 = 10_000_000
 
-/// The longest a CPU's timer waits, in nanoseconds, and the most ticks it counts down, which
-/// AArch64's signed timer value holds.
-const LONGEST_DELAY: u64 = 1_000_000_000
+/// The longest a CPU's timer waits, in nanoseconds, whose ticks 64 bits count, and the longest it
+/// waits as its measured rate counts it, well within half the 4.7 s a PM timer wraps in.
+const LONGEST_DELAY: u64 = 1_000_000_000_000
 
-const MOST_TICKS: u64 = 0x7FFF_FFFF
+const MEASURED_DELAY: u64 = 1_000_000_000
 
 /// The PIT's input clock, the count its channel 2 counts down while the time-stamp counter is
 /// measured, and the nanoseconds that count takes; its ports: channel 2's data port, the mode
@@ -179,7 +179,9 @@ fn Lowering.start_x64_clock(mut self, mut fx: Fx) -> mem::List[clif::Value] {
     let state_address = mut self.state(mut fx)
     mut fx.store(source, addr: state_address, offset: STATE_CLOCK_SOURCE)
     mut fx.store(counter, addr: state_address, offset: STATE_CLOCK_COUNTER)
-    mut fx.store(platform[2], addr: state_address, offset: STATE_CLOCK_MASK)
+    let all = mut fx.int(PTR, value: -1)
+    let mask = mut fx.b.select(tsc, x: all, y: platform[2])
+    mut fx.store(mask, addr: state_address, offset: STATE_CLOCK_MASK)
     return mut fx.choose_in(mut self, condition: tsc, results: fx.types2(PTR, b: PTR).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         return mut lo1.tsc_rate(mut fx1, counted, platform: platform.view())
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
@@ -512,21 +514,43 @@ fn Lowering.program_timer(mut self, mut fx: Fx) {
     let remaining = mut fx.b.isub(target, y: now)
     let zero = mut fx.ptr(0)
     let waited = mut fx.b.select(ahead, x: remaining, y: zero)
-    let longest = mut fx.ptr(LONGEST_DELAY)
-    let delay = mut fx.b.umin(waited, y: longest)
+    let delay = mut self.timer_delay(mut fx, record, delay: waited)
     let rate = mut fx.load(PTR, addr: record, offset: CPU_TIMER_RATE)
     let scaled = mut fx.b.imul(delay, y: rate)
     let per_ms = mut fx.ptr(NS_PER_MS)
     let counted = mut fx.b.udiv(scaled, y: per_ms)
     let one = mut fx.ptr(1)
-    let least = mut fx.b.umax(counted, y: one)
-    let most = mut fx.ptr(MOST_TICKS)
-    let ticks = mut fx.b.umin(least, y: most)
+    let ticks = mut fx.b.umax(counted, y: one)
     match self.arch() {
         workspace::Arch.Amd64 => mut self.x64_set_timer(mut fx, ticks)
         workspace::Arch.Aarch64 => mut self.aarch64_set_timer(mut fx, ticks)
     }
 } Lowering.program_timer
+
+/// How long the timer of the CPU whose record is `record` waits, for `delay` nanoseconds, before it
+/// is programmed again: `delay`, up to `LONGEST_DELAY`, where it counts the clock's own counter.
+/// Past `MEASURED_DELAY`, a timer whose rate was measured waits seven eighths of `delay`, as that
+/// rate drifts from the clock's, or `MEASURED_DELAY` where the clock's counter is narrow and would
+/// wrap unread.
+fn Lowering.timer_delay(mut self, mut fx: Fx, record: clif::Value, delay: clif::Value) -> clif::Value {
+    let longest = mut fx.ptr(LONGEST_DELAY)
+    let waited = mut fx.b.umin(delay, y: longest)
+    if self.arch() == workspace::Arch.Aarch64 {
+        return waited
+    }
+    let state_address = mut self.state(mut fx)
+    let mask = mut fx.load(PTR, addr: state_address, offset: STATE_CLOCK_MASK)
+    let wide = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: mask, y: -1)
+    let measured = mut fx.ptr(MEASURED_DELAY)
+    let eighth = mut fx.b.ushr_imm_s(waited, y: 3)
+    let most = mut fx.b.isub(waited, y: eighth)
+    let bounded = mut fx.b.select(wide, x: most, y: measured)
+    let raised = mut fx.b.umax(bounded, y: measured)
+    let early = mut fx.b.umin(waited, y: raised)
+    let mode = mut fx.load(PTR, addr: record, offset: CPU_TSC_DEADLINE)
+    let clocked = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: mode, y: 0)
+    return mut fx.b.select(clocked, x: waited, y: early)
+} Lowering.timer_delay
 
 /// The earliest time the task a CPU, whose record is `record`, runs at `now` needs its timer: the
 /// end of its slice while that is ahead and, while it runs a task or the final build binds the

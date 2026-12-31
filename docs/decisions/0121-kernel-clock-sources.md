@@ -1,6 +1,6 @@
 # 0121. Kernel clock sources
 
-Status: accepted
+Status: accepted; every CPU's timer firing at least once a second superseded by 0261
 
 ## Context
 

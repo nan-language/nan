@@ -1328,7 +1328,8 @@ impl Lowering<'_, '_> {
     }
 
     /// Arms the running CPU's timer to fire in `ticks` of its rate: in TSC-deadline mode at the
-    /// time-stamp counter that many ticks ahead, and otherwise counting them down.
+    /// time-stamp counter that many ticks ahead, and otherwise counting them down from the 32 bits
+    /// its count holds at most.
     pub(super) fn x64_set_timer(&mut self, fx: &mut Fx, ticks: Value) {
         let record = self.running_cpu(fx);
         let mode = fx.load(PTR, record, cpu::TSC_DEADLINE);
@@ -1344,6 +1345,8 @@ impl Lowering<'_, '_> {
                 Vec::new()
             },
             |lo, fx| {
+                let most = fx.ptr(0xFFFF_FFFF);
+                let ticks = fx.b.ins().umin(ticks, most);
                 lo.apic_write(fx, APIC_TIMER_COUNT, ticks);
                 Vec::new()
             },

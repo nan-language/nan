@@ -1,0 +1,58 @@
+//! Sleeps five seconds in the kernel's one task, then writes whether the CPUs idled about once each meanwhile, not woken again before the sleep's end drew near.
+
+registers Uart {
+    data: u8 at 0x0 write
+} Uart
+
+/// The nanoseconds the task sleeps, and the most times the two CPUs idle then: each as it finds no
+/// task, once more when its timer fires ahead of the sleep's end and once more as it ends.
+const REST_NS: u64 = 5_000_000_000
+
+const MOST_IDLES: u64 = 6
+
+/// Runs every task on CPU 0, counting the times a CPU idles.
+struct Counting {
+    idles: mem::Shared[core::atomic::AtomicU64]
+} Counting
+
+impl Counting: hw::Policy
+
+fn Counting.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Placement limits notrap, terminates, noalloc, stack 4_096 {
+    return hw::Placement(cpu: 0, key: 0, bound: true)
+} Counting.place
+
+fn Counting.steal(self, t: hw::IrqsDisabled, cpu: u32, round: u32) -> Option[hw::Steal] limits notrap, terminates, noalloc, stack 4_096 {
+    return None
+} Counting.steal
+
+fn Counting.slice(self, t: hw::IrqsDisabled, cpu: u32, task: hw::TaskView) -> u64 limits notrap, terminates, noalloc, stack 4_096 {
+    return 0
+} Counting.slice
+
+fn Counting.idle(self, t: hw::IrqsDisabled, cpu: u32, until_ns: Option[u64]) -> hw::Idle limits notrap, terminates, noalloc, stack 4_096 {
+    discard self.idles.contents().fetch_add(1)
+    return hw::Idle.Halt
+} Counting.idle
+
+fn say(text: Str) {
+    var uart = trusted "the board decodes port 0x3F8 to its first 16550 UART and nothing else maps it" { hw::Ports[Uart].map(0x3F8) }
+    for byte in text.as_bytes() {
+        mut uart.write(Uart.data, value: byte)
+    }
+    take uart.unmap()
+} say
+
+fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
+    let clock = k.clock()
+    let idles = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: k.alloc())
+    mut k.policy(Counting(idles: idles.share()))
+    take k.anchor(0u8, run: fn[take idles](exec: task::Executor) fails task::Cancelled uses wait limits stack 16_384 {
+        let before = idles.contents().load()
+        try await clock.sleep_ns(REST_NS)
+        if idles.contents().load() - before <= MOST_IDLES {
+            say(text: "rested\n")
+        } else {
+            say(text: "woken\n")
+        }
+    })
+} main

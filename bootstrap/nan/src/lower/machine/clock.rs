@@ -31,10 +31,10 @@ use crate::workspace::{Arch, Target};
 /// The nanoseconds between a CPU's pacing ticks.
 const PACING: u64 = 10_000_000;
 
-/// The longest a CPU's timer waits, in nanoseconds, and the most ticks it counts down, which
-/// AArch64's signed timer value holds.
-const LONGEST_DELAY: u64 = 1_000_000_000;
-const MOST_TICKS: u64 = 0x7FFF_FFFF;
+/// The longest a CPU's timer waits, in nanoseconds, whose ticks 64 bits count, and the longest it
+/// waits as its measured rate counts it, well within half the 4.7 s a PM timer wraps in.
+const LONGEST_DELAY: u64 = 1_000_000_000_000;
+const MEASURED_DELAY: u64 = 1_000_000_000;
 
 /// The PIT's input clock, the count its channel 2 counts down while the time-stamp counter is
 /// measured, and the nanoseconds that count takes; its ports: channel 2's data port, the mode
@@ -155,7 +155,9 @@ impl Lowering<'_, '_> {
         let state_address = self.state(fx);
         fx.store(source, state_address, state::CLOCK_SOURCE);
         fx.store(platform[1], state_address, state::CLOCK_COUNTER);
-        fx.store(platform[2], state_address, state::CLOCK_MASK);
+        let all = fx.int(PTR, -1);
+        let mask = fx.b.ins().select(tsc, all, platform[2]);
+        fx.store(mask, state_address, state::CLOCK_MASK);
         let started = fx.choose_in(
             self,
             tsc,
@@ -499,20 +501,42 @@ impl Lowering<'_, '_> {
         let delay = fx.b.ins().isub(target, now);
         let zero = fx.ptr(0);
         let delay = fx.b.ins().select(ahead, delay, zero);
-        let longest = fx.ptr(LONGEST_DELAY);
-        let delay = fx.b.ins().umin(delay, longest);
+        let delay = self.timer_delay(fx, record, delay);
         let rate = fx.load(PTR, record, cpu::TIMER_RATE);
         let ticks = fx.b.ins().imul(delay, rate);
         let per_ms = fx.ptr(timers::NS_PER_MS);
         let ticks = fx.b.ins().udiv(ticks, per_ms);
         let one = fx.ptr(1);
         let ticks = fx.b.ins().umax(ticks, one);
-        let most = fx.ptr(MOST_TICKS);
-        let ticks = fx.b.ins().umin(ticks, most);
         match self.arch() {
             Arch::Amd64 => self.x64_set_timer(fx, ticks),
             Arch::Aarch64 => self.aarch64_set_timer(fx, ticks),
         }
+    }
+
+    /// How long the timer of the CPU whose record is `record` waits, for `delay` nanoseconds, before
+    /// it is programmed again: `delay`, up to `LONGEST_DELAY`, where it counts the clock's own
+    /// counter. Past `MEASURED_DELAY`, a timer whose rate was measured waits seven eighths of
+    /// `delay`, as that rate drifts from the clock's, or `MEASURED_DELAY` where the clock's counter
+    /// is narrow and would wrap unread.
+    fn timer_delay(&mut self, fx: &mut Fx, record: Value, delay: Value) -> Value {
+        let longest = fx.ptr(LONGEST_DELAY);
+        let delay = fx.b.ins().umin(delay, longest);
+        if self.arch() == Arch::Aarch64 {
+            return delay;
+        }
+        let state_address = self.state(fx);
+        let mask = fx.load(PTR, state_address, state::CLOCK_MASK);
+        let wide = fx.b.ins().icmp_imm_s(IntCC::Equal, mask, -1);
+        let measured = fx.ptr(MEASURED_DELAY);
+        let eighth = fx.b.ins().ushr_imm_s(delay, 3);
+        let early = fx.b.ins().isub(delay, eighth);
+        let early = fx.b.ins().select(wide, early, measured);
+        let early = fx.b.ins().umax(early, measured);
+        let early = fx.b.ins().umin(delay, early);
+        let mode = fx.load(PTR, record, cpu::TSC_DEADLINE);
+        let clocked = fx.b.ins().icmp_imm_s(IntCC::NotEqual, mode, 0);
+        fx.b.ins().select(clocked, delay, early)
     }
 
     /// The earliest time the task a CPU, whose record is `record`, runs at `now` needs its timer:

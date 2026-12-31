@@ -596,6 +596,8 @@ pkg fn Checker.alloc(self) -> mem::Alloc {
     return self.underway.contents().alloc
 } Checker.alloc
 
+/// The package being checked, none outside a check, where an open type is seen as its own package
+/// sees it.
 fn Checker.current_package(self) -> Option[ty::PackageId] {
     let bits = self.underway.contents().checking.load()
     if bits == NO_ID {
@@ -1159,10 +1161,8 @@ fn Checker.judge_held(self, item: ty::ItemId) {
     let found_before = found.len()
     let quiet_before = quiet.len()
     let muted = underway.muted.swap(0)
-    let package_bits = underway.checking.swap(self.db().package_of(item).index)
-    self.about(Some(item), compute: fn() => self.check_item(item))
+    self.within_package(self.db().package_of(item), body: fn() => self.about(Some(item), compute: fn() => self.check_item(item)))
     underway.muted.store(muted)
-    underway.checking.store(package_bits)
     let file = self.db().item_file(item)
     let data = self.db().item(item)
     expect data.index < file.syntax().items.len()
@@ -1368,8 +1368,7 @@ pkg fn Session.checked(self, closure: workspace::Closure, target: workspace::Tar
 /// evaluations the other items' examples read, then per package as a batch for its other items.
 fn Checker.check_all(self) {
     for package_id in self.packages_checked() {
-        self.underway.contents().checking.store(package_id.index)
-        self.check_package(package_id)
+        self.within_package(package_id, body: fn() => self.check_package(package_id))
     }
     self.fix_misnamed()
     self.reject_items()
@@ -1378,24 +1377,28 @@ fn Checker.check_all(self) {
     var batches = mem::List[mem::List[ty::ItemId]].empty(self.alloc())
     for package_id in checked {
         var batched = mem::List[ty::ItemId].empty(self.alloc())
-        for module in db.package_data(package_id).modules {
-            for item in db.module(module).items {
-                if self.is_restored(item.index) {
-                    continue
-                }
-                match db.ast(item).kind {
-                    ast::ItemKind.Const(_) or ast::ItemKind.ConstAssert(_) or ast::ItemKind.Contribute(_) => self.traced_as(item, compute: fn() => self.check_elaborated(item))
-                    else => mut batched.push(item)
+        self.within_package(package_id, body: fn[mut batched]() {
+            for module in db.package_data(package_id).modules {
+                for item in db.module(module).items {
+                    if self.is_restored(item.index) {
+                        continue
+                    }
+                    match db.ast(item).kind {
+                        ast::ItemKind.Const(_) or ast::ItemKind.ConstAssert(_) or ast::ItemKind.Contribute(_) => self.traced_as(item, compute: fn() => self.check_elaborated(item))
+                        else => mut batched.push(item)
+                    }
                 }
             }
-        }
+        })
         mut batches.push(take batched)
     }
     for index in 0..<checked.len() {
         let package_id = checked[index]
-        self.run_batch(Work.Elaborated, items: batches[index].view())
-        self.check_tables(package_id)
-        self.check_approvals(package_id)
+        self.within_package(package_id, body: fn() {
+            self.run_batch(Work.Elaborated, items: batches[index].view())
+            self.check_tables(package_id)
+            self.check_approvals(package_id)
+        })
     }
     self.judge_build_reaches()
     self.check_wheres()

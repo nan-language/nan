@@ -388,18 +388,19 @@ pub fn package_files(package: &Package) -> Vec<(String, Vec<u8>)> {
 impl Checker<'_> {
     /// Checks a package of the checker's closure, quiet or not, and the rules relating its items.
     pub(super) fn check_whole(&self, package: PackageId) {
-        self.package.set(Some(package));
-        self.check_package(package);
-        self.fix_misnamed();
-        self.reject_items();
-        for &module in &self.db.package(package).modules {
-            for &item in &self.db.module(module).items {
-                self.check_elaborated(item);
+        self.within_package(package, || {
+            self.check_package(package);
+            self.fix_misnamed();
+            self.reject_items();
+            for &module in &self.db.package(package).modules {
+                for &item in &self.db.module(module).items {
+                    self.check_elaborated(item);
+                }
             }
-        }
-        self.check_tables(package);
-        self.check_wheres();
-        self.check_const_cycles();
+            self.check_tables(package);
+            self.check_wheres();
+            self.check_const_cycles();
+        });
     }
 
     /// The normalised forms of the tombstones in a package's history, or else in its source.

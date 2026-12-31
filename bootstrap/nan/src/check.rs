@@ -352,6 +352,8 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The package being checked, none outside a check, where an open type is seen as its own
+    /// package sees it.
     pub fn current_package(&self) -> Option<PackageId> {
         self.package.get()
     }
@@ -760,11 +762,11 @@ impl Checker<'_> {
         if self.judged.borrow_mut().insert(item) && !self.restore_judged(item) {
             let reported = self.found.borrow().len();
             let quieted = self.quiet.borrow().len();
-            let (muted, package) = (self.muted.replace(0), self.package.get());
-            self.package.set(Some(self.db.package_of(item)));
-            self.about(Some(item), || self.check_item(item));
+            let muted = self.muted.replace(0);
+            self.within_package(self.db.package_of(item), || {
+                self.about(Some(item), || self.check_item(item));
+            });
             self.muted.set(muted);
-            self.package.set(package);
             let data = self.db.item(item);
             let lines = data
                 .file
@@ -893,21 +895,22 @@ impl Checker<'_> {
     /// Checks each package the checker checks, then the rules relating its items.
     fn check_all(&self) {
         for (_, package) in checked_packages(self) {
-            self.package.set(Some(package));
-            self.check_package(package);
+            self.within_package(package, || self.check_package(package));
         }
         self.fix_misnamed();
         self.reject_items();
         for (_, package) in checked_packages(self) {
-            for &module in &self.db.package(package).modules {
-                for &item in &self.db.module(module).items {
-                    if !self.is_restored(Some(item)) {
-                        self.traced_as(item, || self.check_elaborated(item));
+            self.within_package(package, || {
+                for &module in &self.db.package(package).modules {
+                    for &item in &self.db.module(module).items {
+                        if !self.is_restored(Some(item)) {
+                            self.traced_as(item, || self.check_elaborated(item));
+                        }
                     }
                 }
-            }
-            self.check_tables(package);
-            self.check_approvals(package);
+                self.check_tables(package);
+                self.check_approvals(package);
+            });
         }
         self.judge_build_reaches();
         self.check_wheres();

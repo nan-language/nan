@@ -70,10 +70,11 @@ impl Checker<'_> {
     /// its expressions, in order of first read. The database must be recording.
     fn closure(&self, item: ItemId) -> Vec<ItemId> {
         let db = &self.db;
-        self.package.set(Some(db.package_of(item)));
-        self.about(Some(item), || {
-            self.check_item(item);
-            self.check_elaborated(item);
+        self.within_package(db.package_of(item), || {
+            self.about(Some(item), || {
+                self.check_item(item);
+                self.check_elaborated(item);
+            });
         });
         let mut read = db.read_by(item);
         if let Some(body) = self.typed_body(item) {
@@ -349,9 +350,6 @@ pub fn greens_after(
         }
         drop(checkers);
         return greens(workspace, scope, lines);
-    }
-    for (_, checker) in &checkers {
-        checker.package.set(None);
     }
     let found = greens_of(workspace, &checkers, scope, lines);
     for (_, checker) in &checkers {

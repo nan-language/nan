@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long a booted machine program may run before it ends through the exit port.
-const BOOT_LIMIT: Duration = Duration::from_secs(60);
+/// How long a booted machine program may usually run before it ends through the exit port.
+pub const BOOT_LIMIT: Duration = Duration::from_secs(60);
 
 /// A machine program's boot: the status `nan run` ends with, the byte the program wrote to the
 /// exit port or 70 when the emulator ended otherwise, and what the program wrote to the serial
@@ -29,8 +29,12 @@ pub struct Request {
 }
 
 /// Boots the image `launch` starts until the emulator ends, making each of `requests` in turn,
-/// failing when it runs past `BOOT_LIMIT` or the monitor refuses a request.
-pub fn boot(launch: &nan::Launch, requests: Vec<Request>) -> Result<Booted, String> {
+/// failing when it runs past `limit` or the monitor refuses a request.
+pub fn boot(
+    launch: &nan::Launch,
+    requests: Vec<Request>,
+    limit: Duration,
+) -> Result<Booted, String> {
     let machine = launch
         .machine
         .as_ref()
@@ -48,7 +52,7 @@ pub fn boot(launch: &nan::Launch, requests: Vec<Request>) -> Result<Booted, Stri
     let emulator = &mut boot.emulator;
     let serial = emulator.stdout.take().expect("the serial port's output");
     let reader = thread::spawn(move || serve(serial, &dir, requests));
-    let deadline = Instant::now() + BOOT_LIMIT;
+    let deadline = Instant::now() + limit;
     let ended = loop {
         if let Some(status) = emulator.try_wait().map_err(|error| error.to_string())? {
             break Some(status);
@@ -67,7 +71,7 @@ pub fn boot(launch: &nan::Launch, requests: Vec<Request>) -> Result<Booted, Stri
     }
     let Some(ended) = ended else {
         return Err(format!(
-            "the program runs past {BOOT_LIMIT:?}, writing\n{written}"
+            "the program runs past {limit:?}, writing\n{written}"
         ));
     };
     let status = match ended.code() {

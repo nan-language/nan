@@ -996,7 +996,7 @@ fn compare_boots(
     let launch = run
         .launch
         .ok_or_else(|| format!("nan run {program} reports\n{}", run.output))?;
-    let booted = machine::boot(&launch, Vec::new())?;
+    let booted = machine::boot(&launch, Vec::new(), machine::BOOT_LIMIT)?;
     let (front_dir, front_store) = fronts(bootstrap, store);
     let mut command = Command::new(&toolchain.image);
     command
@@ -1292,9 +1292,9 @@ fn compare_bundled(
         .chain(front_bundles)
         .collect();
     launch.args.extend(own);
-    let booted = machine::boot(&launch, Vec::new())?;
+    let booted = machine::boot(&launch, Vec::new(), machine::BOOT_LIMIT)?;
     launch.args = front_args;
-    let front_booted = machine::boot(&launch, Vec::new())?;
+    let front_booted = machine::boot(&launch, Vec::new(), machine::BOOT_LIMIT)?;
     if (front_booted.status, &front_booted.written) != (booted.status, &booted.written) {
         return Err(format!(
             "{program} and its bundles built by the bootstrap write\n{}exiting with {}\nbuilt by the NaN toolchain\n{}exiting with {}",
@@ -1911,6 +1911,9 @@ const NANOS_COMMANDS: [&str; 4] = [
     "test halves",
 ];
 
+/// How long the kernel `space_host` may take to run those commands, emulated.
+const NANOS_LIMIT: Duration = Duration::from_secs(240);
+
 /// The packages the toolchain's job checks, builds and tests.
 const NANOS_PACKAGES: [&str; 3] = ["hello", "halves", "space_host"];
 
@@ -1996,7 +1999,7 @@ fn nanos_toolchain(path: &Utf8Path, _: String) -> datatest_stable::Result<()> {
     }
     args.extend(["-initrd", &module_path.display().to_string(), "-m", "2G"].map(str::to_owned));
     let launch = nan::Launch { args, ..launch };
-    let booted = machine::boot(&launch, Vec::new())?;
+    let booted = machine::boot(&launch, Vec::new(), NANOS_LIMIT)?;
     if (Some(booted.status), booted.written.as_str()) != (status, expected.as_str()) {
         return Err(format!(
             "the NaN toolchain in an isolated space writes\n{}exiting with {}\nthe bootstrap\n{expected}exiting with {status:?}",

@@ -355,7 +355,7 @@ fn program(path: &Utf8Path, expected: String) -> datatest_stable::Result<()> {
                     .args
                     .extend(extra.split_whitespace().map(str::to_owned));
                 launch.args.extend(bundles.iter().cloned());
-                let booted = machine::boot(&launch, requests)?;
+                let booted = machine::boot(&launch, requests, machine::BOOT_LIMIT)?;
                 let label = format!(" booted with `{extra}`");
                 runs.push((
                     label,

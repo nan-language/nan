@@ -377,6 +377,7 @@ fn report(name: Str, take outcome: Result[nanos::Ended, nanos::IsolatedError], a
         }
         Ok(nanos::Ended.Cancelled) or Ok(nanos::Ended.Abandoned) => say(text: " stopped\n")
         Ok(nanos::Ended.Undecodable) => say(text: " undecodable\n")
+        Ok(nanos::Ended.Unplaced(_)) => say(text: " unplaced\n")
         Err(_) => say(text: " did not run\n")
     }
     return mem::Bytes.empty(alloc)
@@ -586,6 +587,10 @@ fn booked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frames: 
     var pool = frames_for_space(mut frames, alloc: grants.alloc)
     var loan = frames_for_job(mut frames, alloc: grants.alloc)
     var extended = Some(hw::ExtendedState.of(next_frame(mut frames)))
+    var wide = nanos::Link.of(next_frame(mut frames), alloc: grants.alloc)
+    for _ in 0..<CROWDING_CHANNELS {
+        discard mut wide.open("book", inbound: next_frame(mut frames), outbound: next_frame(mut frames))
+    }
     discard attempt await nanos::isolate(cpu, tenant: 4, services: services(grants), frames: mut pool, mut extended, exec: grants.exec, alloc: grants.alloc, body: fn[mut loan](space: nanos::Isolation) fails task::Cancelled uses wait {
         try await hoarded(space, job, link, grants, frames: mut loan)
         let opened = attempt await nanos::hold_isolated(space, job, component: "Book", link, services: services(grants), caps, checkpoint: None, runner, frames: mut loan, exec: grants.exec, alloc: grants.alloc, body: fn(take instance: nanos::Instance) -> nanos::Checkpoint fails nanos::InstanceError uses wait {
@@ -608,7 +613,9 @@ fn booked(cpu: hw::Ring0, job: sys::load::Isolated, grants: Grants, mut frames: 
         discard attempt await nanos::hold_isolated(space, job, component: "Book", link, services: services(grants), caps: later, checkpoint: None, runner, frames: mut loan, exec: grants.exec, alloc: grants.alloc, body: fn(take instance: nanos::Instance) fails nanos::InstanceError uses wait {
             try await reheld(take instance, grants)
         })
+        try await crowded(space, job, link: wide, grants, frames: mut loan)
     })
+    take wide.release(mut frames)
     var flooding = nanos::Link.of(next_frame(mut frames), alloc: grants.alloc)
     discard mut flooding.open("book", inbound: next_frame(mut frames), outbound: next_frame(mut frames))
     let budget = grants.alloc.split(FLOOD_BYTES)
@@ -1918,6 +1925,19 @@ fn say_ended(take ended: nanos::Ended, alloc: mem::Alloc) {
         else => say(text: "ended otherwise\n")
     }
 } say_ended
+
+/// The channels of a link with more frames than a space has room for.
+const CROWDING_CHANNELS: usize = 16
+
+/// Holds the book on a link the space has no room for, and writes how it ended.
+fn crowded(space: nanos::Isolation, job: sys::load::Isolated, link: nanos::Link, grants: Grants, mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
+    discard attempt await nanos::hold_isolated(space, job, component: "Book", link, services: services(grants), caps: nanos::Caps.empty(grants.alloc), checkpoint: None, runner: sys::Runner.denied(), mut frames, exec: grants.exec, alloc: grants.alloc, body: fn(take instance: nanos::Instance) fails nanos::InstanceError uses wait {
+        match try await take instance.end() {
+            nanos::Ended.Unplaced(nanos::IsolatedError.Unplaced(_)) => say(text: "crowded book unplaced\n")
+            else => say(text: "crowded book placed\n")
+        }
+    })
+} crowded
 
 /// Writes a trap's report.
 fn say_trap(trap: sys::Trap, alloc: mem::Alloc) {

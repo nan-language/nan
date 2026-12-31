@@ -20499,20 +20499,19 @@ const TEXT_NANOS_HELD: Str =
     \\
     \\/// Has the space of `isolation` run the instance of the component entry `component` of `job`,
     \\/// numbered `id`, resuming from `checkpoint`, its world reaching `services` and holding the
-    \\/// capabilities of `caps` that cross, acting through `runner`, until it ends, and gives how it ended: failed with the rendering of an
-    \\/// `IsolatedError` when `link` has no channel or the instance cannot be placed. It empties the
+    \\/// capabilities of `caps` that cross, acting through `runner`, until it ends, and gives how it ended: unplaced when `link` has no channel or the instance cannot be placed. It empties the
     \\/// first channel of `link` before relaying over it, and lends the isolation the frames of
     \\/// `frames` while it runs. The kernel's tasks for it run on `exec`, what its space and holder send
     \\/// drawn through `alloc` and the rest through the allocator of the isolation.
     \\fn held_in(isolation: Isolation, id: u64, job: sys::load::Isolated, take component: text::String, runner: sys::Runner, link: Link, services: Services, caps: Caps, take checkpoint: Option[Checkpoint], take launch: Launch, take abandoner: mem::Shared[sys::Abandoner], mut frames: mem::List[hw::PhysFrame[4_096]], exec: task::Executor, alloc: mem::Alloc) -> Ended fails task::Cancelled uses wait {
     \\    let own = isolation.alloc
     \\    if link.channels.len() == 0 or link.channels[0].port.is_some() {
-    \\        return failed(IsolatedError.NoChannel, alloc: own)
+    \\        return Ended.Unplaced(IsolatedError.NoChannel)
     \\    }
     \\    link.emptied(0)
     \\    match try await relayed(isolation, id, job, take component, runner, link, services, caps, input: encoded(checkpoint, alloc: own), take launch, take abandoner, mut frames, exec, alloc) {
     \\        Ok(how) => return how
-    \\        Err(error) => return failed(IsolatedError.Unplaced(error), alloc: own)
+    \\        Err(error) => return Ended.Unplaced(IsolatedError.Unplaced(error))
     \\    }
     \\} held_in
     \\
@@ -22304,6 +22303,14 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    ends: mem::List[EndAt]
     \\} Granting
     \\
+    \\/// The entries added to the space's table for a job or instance as it is placed: the handles of its
+    \\/// link's channels and of its runner, and what crossed for its world.
+    \\struct Tabled {
+    \\    channels: mem::List[u64]
+    \\    runner: u64
+    \\    granting: Granting
+    \\} Tabled
+    \\
     \\/// The allocator, executor and clock of a space's runtime.
     \\struct Base {
     \\    alloc: mem::Alloc
@@ -23330,10 +23337,10 @@ const TEXT_NANOS_ISOLATED: Str =
     \\} asks_taken
     \\
     \\/// Places the job or instance `joining` asks for in the space `placing` holds, making a space when
-    \\/// it holds none: adds each capability of its world that crosses to the table, lends the space to
-    \\/// its task to map and bridge its link, takes the frames it lends into `frames`, adds its link's
-    \\/// channels, its runner and its world's services to the table, and queues its start; or tells its
-    \\/// task why it could not be placed. `placing` keeps the space while it runs jobs or instances, its
+    \\/// it holds none: adds its link's channels, its runner, its world's services and each capability of
+    \\/// its world that crosses to the table, lends the space to its task to map and bridge its link,
+    \\/// takes the frames it lends into `frames`, and queues its start; or tells its task why it could
+    \\/// not be placed. `placing` keeps the space while it runs jobs or instances, its
     \\/// frames given back to `frames` otherwise.
     \\fn admitted(cpu: hw::Ring0, tenant: u64, isolation: Isolation, take joining: Joining, mut placing: mem::List[Placed], mut frames: mem::List[hw::PhysFrame[4_096]]) fails task::Cancelled uses wait {
     \\    let alloc = isolation.alloc
@@ -23357,14 +23364,10 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        kept_placed(take running, driving: take held, mut placing, mut frames)
     \\        return
     \\    }
-    \\    let table = isolation.door.contents().table
-    \\    var crossed = mem::List[Granted].empty(alloc)
-    \\    for grant in caps.held {
-    \\        let one = Array[sys::Handle, 1].filled(grant.handle)
-    \\        match table.admitted(job: id, handles: one.view(), alloc) {
-    \\            Some(crossing) => mut crossed.push(Granted(key: text::String.of(grant.key.as_str(), alloc), carried: crossing[0]))
-    \\            None => {}
-    \\        }
+    \\    let Some(Tabled(channels: channels, runner: acting, granting: granted)) = isolation.door.contents().table.world_added(id, channel_count: keys.len(), services, caps, alloc) else {
+    \\        discard ended.offer(Ending(outcome: Outcome.Unplaced(sys::load::LoadError.Unplaceable), owed: 0))
+    \\        kept_placed(take running, driving: take held, mut placing, mut frames)
+    \\        return
     \\    }
     \\    let task::Channel(sender: back, receiver: giving) = task::Channel[Lent].bounded(1, alloc)
     \\    discard attempt await lend.send(Lending(space: take running, back: take back))
@@ -23387,12 +23390,6 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        kept_placed(take returned_space, driving: take held, mut placing, mut frames)
     \\        return
     \\    }
-    \\    var channels = mem::List[u64].empty(alloc)
-    \\    for index in 0..<keys.len() {
-    \\        mut channels.push(table.held_by(job: id, holding: Holding.Channel(index)))
-    \\    }
-    \\    let acting = table.held_by(job: id, holding: Holding.Runner)
-    \\    let granted = Granting(clock: table.held_by(job: id, holding: Holding.Clock(services.clock)), log: table.held_by(job: id, holding: Holding.Log(services.log)), stdio: table.held_by(job: id, holding: Holding.Stdio(services.stdio)), random: table.held_by(job: id, holding: Holding.Random(services.random)), fs: table.held_by(job: id, holding: Holding.Fs(services.fs)), net: table.held_by(job: id, holding: Holding.Net(services.net)), caps: take crossed, ends: mem::List[EndAt].empty(alloc))
     \\    var unmapping = mem::List[u64].empty(alloc)
     \\    for address in addresses {
     \\        mut unmapping.push(address)
@@ -24041,6 +24038,38 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    return self.add(job, holding).value_or(MOST_HELD)
     \\} Table.held_by
     \\
+    \\/// What the table holds from now on for the job or instance numbered `job`: the `channel_count`
+    \\/// channels of its link, its runner, `services` and each capability of `caps` that crosses; none
+    \\/// once it is full, the entries it added staying until those of `job` are taken back.
+    \\fn Table.world_added(self, job: u64, channel_count: usize, services: Services, caps: Caps, alloc: mem::Alloc) -> Option[Tabled] {
+    \\    var channels = mem::List[u64].empty(alloc)
+    \\    for index in 0..<channel_count {
+    \\        let Some(handle) = self.add(job, holding: Holding.Channel(index)) else {
+    \\            return None
+    \\        }
+    \\        mut channels.push(handle)
+    \\    }
+    \\    let runner = self.held_by(job, holding: Holding.Runner)
+    \\    var crossed = mem::List[Granted].empty(alloc)
+    \\    let granting = Granting(clock: self.held_by(job, holding: Holding.Clock(services.clock)), log: self.held_by(job, holding: Holding.Log(services.log)), stdio: self.held_by(job, holding: Holding.Stdio(services.stdio)), random: self.held_by(job, holding: Holding.Random(services.random)), fs: self.held_by(job, holding: Holding.Fs(services.fs)), net: self.held_by(job, holding: Holding.Net(services.net)), caps: mem::List[Granted].empty(alloc), ends: mem::List[EndAt].empty(alloc))
+    \\    if runner == MOST_HELD or granting.clock == MOST_HELD or granting.log == MOST_HELD or granting.stdio == MOST_HELD or granting.random == MOST_HELD or granting.fs == MOST_HELD or granting.net == MOST_HELD {
+    \\        return None
+    \\    }
+    \\    for grant in caps.held {
+    \\        if crossable_of(grant.handle).is_none() {
+    \\            continue
+    \\        }
+    \\        let one = Array[sys::Handle, 1].filled(grant.handle)
+    \\        let Some(crossing) = self.admitted(job, handles: one.view(), alloc) else {
+    \\            return None
+    \\        }
+    \\        mut crossed.push(Granted(key: text::String.of(grant.key.as_str(), alloc), carried: crossing[0]))
+    \\    }
+    \\    var tabled = Tabled(channels: take channels, runner: runner, granting: take granting)
+    \\    tabled.granting.caps = crossed
+    \\    return Some(take tabled)
+    \\} Table.world_added
+    \\
     \\/// The handle of a capability the table holds from now on for the job or instance numbered `job`,
     \\/// none while it holds `MOST_HELD` entries once those of stale capabilities that crossed into it
     \\/// are taken back.
@@ -24354,6 +24383,28 @@ const TEXT_NANOS_ISOLATED: Str =
     \\    let taken = table.entry(crossed).is_none()
     \\    expect crossed != MOST_HELD and refused.is_none() and taken and given_way == crossed + MOST_HELD
     \\} stale_crossings_give_way_once_the_table_is_full
+    \\
+    \\test a_world_past_a_full_table_is_not_added for Table.world_added {
+    \\    let world = testing::world()
+    \\    let services = Services(clock: world.clock, log: world.log, stdio: world.stdio, random: world.random, fs: world.fs, net: world.net)
+    \\    let table = Table.of(services, alloc: world.alloc)
+    \\    var caps = Caps.empty(world.alloc)
+    \\    var added = 0u64
+    \\    for job in 1u64..<7 {
+    \\        if table.world_added(job, channel_count: 40, services, caps, alloc: world.alloc).is_some() {
+    \\            added += 1
+    \\        }
+    \\    }
+    \\    table.taken_back(6)
+    \\    mut Cap[sys::Log].put(mut caps, key: "log", capability: world.log)
+    \\    let fitting = table.world_added(6, channel_count: 0, services, caps, alloc: world.alloc)
+    \\    let past = table.world_added(7, channel_count: 0, services, caps, alloc: world.alloc)
+    \\    let crossed = match fitting {
+    \\        Some(tabled) => tabled.granting.caps.len()
+    \\        None => 0
+    \\    }
+    \\    expect added == 5 and crossed == 1 and past.is_none()
+    \\} a_world_past_a_full_table_is_not_added
     \\
     \\/// The handle of the entry of the first capability that crossed, `MOST_HELD` when none did.
     \\fn crossed_handle(crossing: Option[mem::List[Carried]]) -> u64 {
@@ -25340,6 +25391,7 @@ const TEXT_NANOS_ISOLATED: Str =
     \\        Ended.Abandoned => end(ENDS_TRAPPED, detail: ABANDONED, bytes: b"", job)
     \\        Ended.Trapped(trap) => end_trapped(trap, job, alloc)
     \\        Ended.Undecodable => end(ENDS_UNDECODABLE, detail: 0, bytes: b"", job)
+    \\        Ended.Unplaced(_) => end(ENDS_FAILED, detail: 0, bytes: b"", job)
     \\    }
     \\} end_with
     \\
@@ -26771,8 +26823,8 @@ const TEXT_NANOS_NANOS: Str =
     \\/// How a job or a component instance ended: the encoding of a job's result, of a host-compatible
     \\/// entry's exit status as a `u8` or of an instance's last state, the rendering of a job's failure
     \\/// or of the failure building an instance's Env, a cancellation it failed with, the abandoner of
-    \\/// its domain abandoning it, another trap abandoning its domain, or an input or checkpoint its
-    \\/// entry does not decode.
+    \\/// its domain abandoning it, another trap abandoning its domain, an input or checkpoint its entry
+    \\/// does not decode, or why an instance could not be placed in an isolated space.
     \\pub closed enum Ended {
     \\    Returned(mem::Bytes)
     \\    Failed(text::String)
@@ -26780,6 +26832,7 @@ const TEXT_NANOS_NANOS: Str =
     \\    Abandoned
     \\    Trapped(sys::Trap)
     \\    Undecodable
+    \\    Unplaced(IsolatedError)
     \\} Ended
     \\
     \\pub closed enum RunError derives Render {

@@ -651,8 +651,7 @@ fn drop_closure(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
     })
 } drop_closure
 
-/// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure: it
-/// records the outcome of a failure that holds nothing.
+/// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure.
 fn dropped_glue(mut lo: Lowering) -> object::FuncId {
     return mut lo.glue_function(Glue.Dropped, signature: record_signature(lo.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
         let params = mut fx1.entry()
@@ -669,15 +668,17 @@ fn dropped_glue(mut lo: Lowering) -> object::FuncId {
                 mut fx3.classify(inst, kind: StackKind.Usable)
             })
         })
-        let failed = mut fx1.ptr(2)
-        mut fx1.store(failed, addr: record, offset: TASK_OUTCOME)
+        let dropped = mut fx1.ptr(3)
+        mut fx1.store(dropped, addr: record, offset: TASK_OUTCOME)
         mut lo1.disown_extended(mut fx1, previous: owned)
         discard mut lo1.call_routine(mut fx1, routine: Routine.HeldFree, args: Array[clif::Value, 1].filled(env).view())
         mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
     })
 } dropped_glue
 
-/// Spawns a scope's child running a `task fn` value: its join handle, which is its record.
+/// Spawns a scope's child running a `task fn` value: its join handle, which is its record. When
+/// the scope's executor is stale, the child's closure is dropped and its failure, a cancellation
+/// without an origin, cancels the scope.
 fn spawn_child(mut lo: Lowering, mut fx: Fx, scope_record: clif::Value, child: clif::Value, child_ty: ty::FnTy, scope_fails: Option[ty::Ty], stack: Option[clif::Value]) -> clif::Value {
     let cell = mut fx.load(PTR, addr: scope_record, offset: SCOPES_SCOPE_EXECUTOR)
     let exec = mut fx.load(PTR, addr: scope_record, offset: SCOPES_SCOPE_HANDLE)
@@ -694,9 +695,25 @@ fn spawn_child(mut lo: Lowering, mut fx: Fx, scope_record: clif::Value, child: c
     mut fx.store(more_refs, addr: scope_record, offset: SCOPES_SCOPE_REFS)
     discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: Array[clif::Value, 1].filled(lock).view())
     let record = start_task(mut lo, mut fx, fn_ty: child_ty, function: child, exec, cell, domain, region_record: scope_record, owner: scope_record, stack, end: Some(end), done: Some(done))
+    let entry = live_entry(mut lo, mut fx, handle: exec)
+    let stale = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: entry, y: 0)
+    mut fx.if_true(stale, then: fn[mut lo](mut fx1: Fx) {
+        drop_closure(mut lo, fx: mut fx1, record)
+        let none = mut fx1.ptr(0)
+        keep_cancellation(mut lo, fx: mut fx1, scope_record, origin: none)
+    })
     spawned(mut lo, mut fx, record)
     return record
 } spawn_child
+
+/// Keeps a cancellation of an origin as a scope's failure unless another failure was kept first.
+fn keep_cancellation(mut lo: Lowering, mut fx: Fx, scope_record: clif::Value, origin: clif::Value) {
+    let claimed = claim(mut lo, mut fx, record: scope_record)
+    mut fx.if_true(claimed, then: fn[mut lo](mut fx1: Fx) {
+        mut fx1.store(origin, addr: scope_record, offset: SCOPES_SCOPE_ORIGIN)
+        settle_kept(mut lo, fx: mut fx1, record: scope_record, state: KEPT_CANCELLATION)
+    })
+} keep_cancellation
 
 /// The end of a scope's child: a failure that is no cancellation of the scope itself becomes
 /// the scope's kept failure, converted to the scope's failure type at a lexical spawn, or its
@@ -744,11 +761,7 @@ fn child_failed(mut lo: Lowering, mut fx: Fx, record: clif::Value, failure_ty: t
     discard mut fx.choose_in(mut lo, condition: is_cancellation, results: mem::List[clif::Type].empty(fx.alloc).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         let other = mut fx1.b.icmp(clif::IntCC.NotEqual, x: origin, y: id)
         mut fx1.if_true(other, then: fn[mut lo1](mut fx2: Fx) {
-            let claimed = claim(mut lo1, fx: mut fx2, record: scope_record)
-            mut fx2.if_true(claimed, then: fn[mut lo1](mut fx3: Fx) {
-                mut fx3.store(origin, addr: scope_record, offset: SCOPES_SCOPE_ORIGIN)
-                settle_kept(mut lo1, fx: mut fx3, record: scope_record, state: KEPT_CANCELLATION)
-            })
+            keep_cancellation(mut lo1, fx: mut fx2, scope_record, origin)
         })
         return mem::List[clif::Value].empty(fx1.alloc)
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {

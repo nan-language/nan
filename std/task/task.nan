@@ -448,6 +448,42 @@ test closed_account_starts_no_task for Account.close {
     expect outcome.is_err()
 } closed_account_starts_no_task
 
+test closed_account_drops_later_children for Account.close {
+    let world = testing::world()
+    let clock = world.clock
+    let ran = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    let cancelled = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    var failed = false
+    try await scope(world.exec, body: fn[mut failed](s: Scope) fails Cancelled uses wait {
+        let account = world.exec.split(Share(weight: 1, class: 0, reserve_ppm: 0))
+        let exec = account.executor()
+        discard s.spawn(fn[take account]() fails Cancelled uses wait {
+            discard attempt await clock.sleep(5)
+            take account.close()
+        })
+        let outcome = attempt await scope(exec, body: fn(late: Scope) fails Cancelled uses wait {
+            try await clock.sleep(10)
+            let counted = ran.share()
+            discard late.spawn(fn[take counted]() {
+                discard counted.contents().fetch_add(1)
+            })
+            let spare = world.exec.split(Share(weight: 1, class: 0, reserve_ppm: 0))
+            let seen = cancelled.share()
+            discard late.spawn(fn[take spare, take seen]() fails Cancelled uses wait {
+                let slept = attempt await clock.sleep(1)
+                take spare.close()
+                if slept.is_err() {
+                    discard seen.contents().fetch_add(1)
+                }
+            })
+        })
+        failed = outcome.is_err()
+    })
+    let dropped = ran.contents().load()
+    let started = cancelled.contents().load()
+    expect failed and dropped == 0 and started == 1
+} closed_account_drops_later_children
+
 test earlier_end_decides_the_race for race {
     let world = testing::world()
     let clock = world.clock

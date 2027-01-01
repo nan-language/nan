@@ -46,7 +46,7 @@ pub mod task {
     /// Where the entry's result and failure go.
     pub const RESULT: u64 = 88;
     pub const FAILURE: u64 = 96;
-    /// How the entry ended: zero while it runs, 1 returned, 2 failed.
+    /// How the entry ended: zero while it runs, 1 returned, 2 failed, 3 dropped in place of running.
     pub const OUTCOME: u64 = 104;
     pub const NEXT: u64 = 112;
     /// The links of the list of live tasks.

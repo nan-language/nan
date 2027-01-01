@@ -584,8 +584,7 @@ pub fn drop_closure(lo: &mut Lowering, fx: &mut Fx, record: Value) {
     });
 }
 
-/// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure: it
-/// records the outcome of a failure that holds nothing.
+/// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure.
 fn dropped_glue(lo: &mut Lowering) -> FuncId {
     lo.glue_function(Glue::Dropped, super::record_signature(), |lo, fx| {
         let params = fx.entry();
@@ -603,15 +602,17 @@ fn dropped_glue(lo: &mut Lowering) -> FuncId {
                 fx.classify(call, Kind::Usable);
             });
         });
-        let failed = fx.ptr(2);
-        fx.store(failed, record, task::OUTCOME);
+        let dropped = fx.ptr(3);
+        fx.store(dropped, record, task::OUTCOME);
         lo.disown_extended(fx, owned);
         lo.call_routine(fx, Routine::HeldFree, &[env]);
         fx.b.ins().return_(&[]);
     })
 }
 
-/// Spawns a scope's child running a `task fn` value: its join handle, which is its record.
+/// Spawns a scope's child running a `task fn` value: its join handle, which is its record. When
+/// the scope's executor is stale, the child's closure is dropped and its failure, a cancellation
+/// without an origin, cancels the scope.
 fn spawn_child(
     lo: &mut Lowering,
     fx: &mut Fx,
@@ -649,8 +650,24 @@ fn spawn_child(
         Some(end),
         Some(done),
     );
+    let live = tables::live_entry(lo, fx, exec);
+    let stale = fx.b.ins().icmp_imm_s(IntCC::Equal, live, 0);
+    fx.when(stale, |fx| {
+        drop_closure(lo, fx, record);
+        let none = fx.ptr(0);
+        keep_cancellation(lo, fx, scope_record, none);
+    });
     tasks::spawned(lo, fx, record);
     record
+}
+
+/// Keeps a cancellation of an origin as a scope's failure unless another failure was kept first.
+fn keep_cancellation(lo: &mut Lowering, fx: &mut Fx, scope_record: Value, origin: Value) {
+    let first = claim(lo, fx, scope_record);
+    fx.when(first, |fx| {
+        fx.store(origin, scope_record, scope::ORIGIN);
+        settle_kept(lo, fx, scope_record, kept::CANCELLATION);
+    });
 }
 
 /// The end of a scope's child: a failure that is no cancellation of the scope itself becomes
@@ -685,13 +702,7 @@ fn child_end(lo: &mut Lowering, child_ty: &FnTy, scope_fails: Option<Ty>) -> Fun
                 &[],
                 |lo, fx| {
                     let other = fx.b.ins().icmp(IntCC::NotEqual, origin, id);
-                    fx.when(other, |fx| {
-                        let first = claim(lo, fx, scope_record);
-                        fx.when(first, |fx| {
-                            fx.store(origin, scope_record, scope::ORIGIN);
-                            settle_kept(lo, fx, scope_record, kept::CANCELLATION);
-                        });
-                    });
+                    fx.when(other, |fx| keep_cancellation(lo, fx, scope_record, origin));
                     Vec::new()
                 },
                 |lo, fx| {

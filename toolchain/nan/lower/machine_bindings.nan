@@ -19,8 +19,8 @@ const BINDING_ROWS: u64 = MAX_CPUS + 1
 /// AArch64 message-signalled interrupt, the holding through which its owner's settlement
 /// uninstalls it, the x86_64 line it is installed on, zero for none, its storm limit, zero for
 /// none, the kernel clock's nanosecond its window started at and the runs of its interrupt fn
-/// in that window, whether it is masked, and the device from `DEVICE_RECORD_VALUE` on, at its
-/// alignment.
+/// in that window, zero while it is not masked and otherwise `DEVICE_STORMING` or
+/// `DEVICE_WITHHELD`, and the device from `DEVICE_RECORD_VALUE` on, at its alignment.
 const DEVICE_RECORD_LOCK: u64 = 0
 
 const DEVICE_RECORD_VECTOR: u64 = 24
@@ -54,6 +54,11 @@ const DEVICE_RECORD_RUNS: u64 = 136
 const DEVICE_RECORD_MASKED: u64 = 144
 
 const DEVICE_RECORD_VALUE: u64 = 152
+
+/// A device masked by its storm limit, or by its interrupt fn withholding its interrupt.
+const DEVICE_STORMING: u64 = 1
+
+const DEVICE_WITHHELD: u64 = 2
 
 /// The nanoseconds of a device's window.
 const DEVICE_WINDOW_NS: i64 = 1_000_000_000
@@ -104,16 +109,14 @@ fn Lowering.installed_reschedule(mut self, mut fx: Fx, vector: clif::Value) -> R
     return mut self.run_installed(mut fx, bindings: fx.list2(own, b: every).view())
 } Lowering.installed_reschedule
 
-/// Runs the devices chained in `bindings`, in order, with the interrupt deferred in the running
-/// CPU's record so that their `complete` leaves it to this, then ends it when any device ran.
+/// Runs the devices chained in `bindings`, in order, each deferring the interrupt in the running
+/// CPU's record so that its `complete` leaves it to this, then ends it when any device ran.
 fn Lowering.run_installed(mut self, mut fx: Fx, bindings: Slice[clif::Value]) -> Ran {
     let record = mut self.running_cpu(mut fx)
-    let deferred = mut fx.ptr(1)
-    mut fx.store(deferred, addr: record, offset: CPU_DEFERRED)
     var present = mut fx.int(clif::Type.Int8, value: 0)
     var reschedule = mut fx.int(clif::Type.Int8, value: 0)
     for slot in bindings {
-        let ran = mut self.run_chain(mut fx, slot)
+        let ran = mut self.run_chain(mut fx, slot, cpu: record)
         present = mut fx.b.bor(present, y: ran.present)
         reschedule = mut fx.b.bor(reschedule, y: ran.reschedule)
     }
@@ -125,9 +128,10 @@ fn Lowering.run_installed(mut self, mut fx: Fx, bindings: Slice[clif::Value]) ->
     return Ran(present: present, reschedule: reschedule)
 } Lowering.run_installed
 
-/// Calls the glue of each device chained in a binding, counting the CPU among the binding's
-/// runners meanwhile so an uninstall waits for it.
-fn Lowering.run_chain(mut self, mut fx: Fx, slot: clif::Value) -> Ran {
+/// Calls the glue of each device chained in a binding, its record in the `CPU_DEFERRED` of the
+/// running CPU's record `cpu`, counting the CPU among the binding's runners meanwhile so an
+/// uninstall waits for it.
+fn Lowering.run_chain(mut self, mut fx: Fx, slot: clif::Value, cpu: clif::Value) -> Ran {
     let running = mut fx.offset(slot, offset: BINDING_RUNNING)
     let one = mut fx.ptr(1)
     discard fetch_add(mut fx, address: running, amount: one)
@@ -140,6 +144,7 @@ fn Lowering.run_chain(mut self, mut fx: Fx, slot: clif::Value) -> Ran {
             let device = state[0]
             let at = mut fx2.offset(device, offset: DEVICE_RECORD_NEXT)
             let next = mut fx2.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: at)
+            mut fx2.store(device, addr: cpu, offset: CPU_DEFERRED)
             let glue = mut fx2.load(PTR, addr: device, offset: DEVICE_RECORD_GLUE)
             var call_signature = clif::Signature.new(CALL_CONV, alloc: fx2.alloc)
             mut call_signature.params.push(clif::AbiParam.new(PTR))
@@ -202,8 +207,8 @@ fn Lowering.counted(mut self, mut fx: Fx, record: clif::Value, limit: clif::Valu
     let runs = mut fx.b.select(fresh, x: zero, y: held_runs)
     let full = mut fx.b.icmp(clif::IntCC.UnsignedGreaterThanOrEqual, x: runs, y: limit)
     let ran = mut fx.choose_in(mut self, condition: full, results: fx.types1(clif::Type.Int8).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-        let one = mut fx1.ptr(1)
-        mut fx1.store(one, addr: record, offset: DEVICE_RECORD_MASKED)
+        let storming = mut fx1.ptr(DEVICE_STORMING)
+        mut fx1.store(storming, addr: record, offset: DEVICE_RECORD_MASKED)
         let flags = mut lo1.lock_bindings(mut fx1)
         mut lo1.mask_line(mut fx1, record, masked: true)
         mut lo1.unlock_bindings(mut fx1, flags)
@@ -217,6 +222,51 @@ fn Lowering.counted(mut self, mut fx: Fx, record: clif::Value, limit: clif::Valu
     expect ran.len() > 0
     return ran[0]
 } Lowering.counted
+
+/// Masks the device of `record`, whose lock the caller holds, until `mut shared.unmask()` when
+/// what it is installed on is level-triggered.
+fn Lowering.withhold_device(mut self, mut fx: Fx, record: clif::Value) {
+    let flags = mut self.lock_bindings(mut fx)
+    let level = mut self.level_triggered(mut fx, record)
+    mut fx.if_true(level, then: fn[mut self](mut fx1: Fx) {
+        let withheld = mut fx1.ptr(DEVICE_WITHHELD)
+        mut fx1.store(withheld, addr: record, offset: DEVICE_RECORD_MASKED)
+        mut self.mask_line(mut fx1, record, masked: true)
+    })
+    mut self.unlock_bindings(mut fx, flags)
+} Lowering.withhold_device
+
+/// Whether a device record is installed on a level-triggered line or shared peripheral
+/// interrupt. The caller holds the bindings lock.
+fn Lowering.level_triggered(mut self, mut fx: Fx, record: clif::Value) -> clif::Value {
+    let arch = self.arch()
+    var at = clif::Value(index: 0)
+    var held = clif::Value(index: 0)
+    match arch {
+        workspace::Arch.Amd64 => {
+            at = mut fx.load(PTR, addr: record, offset: DEVICE_RECORD_LINE)
+            held = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: at, y: 0)
+        }
+        workspace::Arch.Aarch64 => {
+            at = mut fx.load(PTR, addr: record, offset: DEVICE_RECORD_VECTOR)
+            held = mut fx.b.icmp_imm_s(clif::IntCC.UnsignedLessThan, x: at, y: LPI_BASE)
+        }
+    }
+    let installed_at = at
+    let level = mut fx.choose_in(mut self, condition: held, results: fx.types1(clif::Type.Int8).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        match arch {
+            workspace::Arch.Amd64 => return fx1.list1(mut lo1.x64_is_level(mut fx1, line: installed_at))
+            workspace::Arch.Aarch64 => {
+                let edge = mut lo1.aarch64_is_edge(mut fx1, vector: installed_at)
+                return fx1.list1(mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: edge, y: 0))
+            }
+        }
+    }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+        return fx1.list1(mut fx1.int(clif::Type.Int8, value: 0))
+    })
+    expect level.len() > 0
+    return level[0]
+} Lowering.level_triggered
 
 /// Masks at the interrupt controller, or unmasks for `masked` false, what a device record is
 /// installed on: its line on x86_64, and on AArch64 its shared peripheral interrupt. The caller

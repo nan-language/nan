@@ -207,6 +207,16 @@ impl Lowering<'_, '_> {
         self.ioapic_write(fx, apic, entry, low);
     }
 
+    /// Whether a line's pin is level-triggered.
+    pub(super) fn x64_is_level(&mut self, fx: &mut Fx, line: Value) -> Value {
+        let apic = fx.b.ins().ushr_imm_s(line, 8);
+        let pin = fx.b.ins().band_imm_s(line, 0xFF);
+        let entry = self.ioapic_entry(fx, pin);
+        let held = self.ioapic_read(fx, apic, entry);
+        let level = fx.b.ins().band_imm_s(held, LEVEL);
+        fx.b.ins().icmp_imm_s(IntCC::NotEqual, level, 0)
+    }
+
     /// Whether a device installed on a line is chained in the binding at `slot`.
     pub(super) fn line_chained(&mut self, fx: &mut Fx, slot: Value, line: Value) -> Value {
         let first = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), slot);

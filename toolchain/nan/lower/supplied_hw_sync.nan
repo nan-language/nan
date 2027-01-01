@@ -77,8 +77,8 @@ fn device_value(mut lo: Lowering, value_ty: ty::Ty) -> u64 {
 /// and on a machine target install it on its interrupt, `install_msi` and `install_line` giving
 /// the device back in their refusal otherwise; the running task's domain then owns the record as
 /// a holding. `message` reads the message the record holds; `with` takes the record's lock
-/// around its body; `limit` sets the record's storm limit, `storming` reads whether it is
-/// masked and `unmask` clears that and its window's runs, each doing nothing on the host;
+/// around its body; `limit` sets the record's storm limit, `storming` reads whether that
+/// masks it and `unmask` unmasks it, each doing nothing on the host;
 /// `uninstall` ends the holding, removes the device from its interrupt and waits until no CPU
 /// runs its interrupt fn, then moves it out of the freed record. A CPU number past the CPUs
 /// traps.
@@ -169,29 +169,33 @@ fn shared_limit(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     supply.done(mut lo, mut fx)
 } shared_limit
 
-/// `shared.storming()`: whether the device record is masked, false on the host.
+/// `shared.storming()`: whether its storm limit masks the device record, false on the host.
 fn shared_storming(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     var storming = clif::Value(index: 0)
     if lo.machine() {
         let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
         let masked = mut fx.load(PTR, addr: record, offset: DEVICE_RECORD_MASKED)
-        storming = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: masked, y: 0)
+        storming = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: masked, y: i64.fit(DEVICE_STORMING))
     } else {
         storming = mut fx.int(clif::Type.Int8, value: 0)
     }
     supply.ret(mut lo, mut fx, held: Held.Scalar(storming))
 } shared_storming
 
-/// `mut shared.unmask()`: clears the device record's mask and its window's runs under its lock,
-/// then unmasks its line once none of its devices is masked, on a machine target.
+/// `mut shared.unmask()`: clears the device record's mask, and its window's runs unless its
+/// interrupt fn withheld its interrupt, under its lock, then unmasks its line once none of its devices is masked, on a machine target.
 fn shared_unmask(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     if lo.machine() {
         let record = mut fx.load(PTR, addr: supply.param(0).address_value(), offset: 0)
         let guard = device_guard(mut lo, mut fx, value_ty: supply.type_arg(lo, index: 0), record)
         guard.acquire(mut lo, mut fx, located: true)
+        let masked = mut fx.load(PTR, addr: record, offset: DEVICE_RECORD_MASKED)
+        let withheld = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: masked, y: i64.fit(DEVICE_WITHHELD))
         let zero = mut fx.ptr(0)
+        let counted = mut fx.load(PTR, addr: record, offset: DEVICE_RECORD_RUNS)
+        let runs = mut fx.b.select(withheld, x: counted, y: zero)
+        mut fx.store(runs, addr: record, offset: DEVICE_RECORD_RUNS)
         mut fx.store(zero, addr: record, offset: DEVICE_RECORD_MASKED)
-        mut fx.store(zero, addr: record, offset: DEVICE_RECORD_RUNS)
         guard.release(mut lo, mut fx)
         mut lo.unmask_device(mut fx, record)
     }

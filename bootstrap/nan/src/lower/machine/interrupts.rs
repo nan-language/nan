@@ -1194,6 +1194,16 @@ impl Lowering<'_, '_> {
         fx.when(now, |fx| self.end_of_interrupt(fx));
     }
 
+    /// Ends the interrupt an `hw::IrqContext` serves, or withholds the one of the installed
+    /// device deferring it.
+    pub fn withhold_interrupt(&mut self, fx: &mut Fx) {
+        self.complete_interrupt(fx);
+        let record = self.running_cpu(fx);
+        let device = fx.load(PTR, record, cpu::DEFERRED);
+        let installed = fx.b.ins().icmp_imm_s(IntCC::NotEqual, device, 0);
+        fx.when(installed, |fx| self.withhold_device(fx, device));
+    }
+
     /// On `Init` of an x86_64 kernel, chooses x2APIC mode when the boot CPU has it, recording
     /// the choice, and puts the boot CPU's local APIC in it.
     pub(super) fn choose_apic_mode(&mut self, fx: &mut Fx) {

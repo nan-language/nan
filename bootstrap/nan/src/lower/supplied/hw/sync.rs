@@ -93,8 +93,8 @@ fn device_value(lo: &mut Lowering, value_ty: &Ty) -> u64 {
 /// and on a machine target install it on its interrupt, `install_msi` and `install_line` giving
 /// the device back in their refusal otherwise; the running task's domain then owns the record as
 /// a holding. `message` reads the message the record holds; `with` takes the record's lock
-/// around its body; `limit` sets the record's storm limit, `storming` reads whether it is
-/// masked and `unmask` clears that and its window's runs, each doing nothing on the host;
+/// around its body; `limit` sets the record's storm limit, `storming` reads whether that
+/// masks it and `unmask` unmasks it, each doing nothing on the host;
 /// `uninstall` ends the holding, removes the device from its interrupt and waits until no CPU
 /// runs its interrupt fn, then moves it out of the freed record. A CPU number past the CPUs
 /// traps.
@@ -165,7 +165,8 @@ pub fn irq_shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
                 true => {
                     let record = fx.load(PTR, supply.param(0).address(), 0);
                     let masked = fx.load(PTR, record, device::MASKED);
-                    fx.b.ins().icmp_imm_s(IntCC::NotEqual, masked, 0)
+                    fx.b.ins()
+                        .icmp_imm_s(IntCC::Equal, masked, device::STORMING)
                 }
                 false => fx.int(types::I8, 0),
             };
@@ -176,9 +177,15 @@ pub fn irq_shared(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
                 let record = fx.load(PTR, supply.param(0).address(), 0);
                 let guard = device_guard(lo, fx, &value_ty, record);
                 guard.acquire(lo, fx, true);
+                let masked = fx.load(PTR, record, device::MASKED);
+                let withheld =
+                    fx.b.ins()
+                        .icmp_imm_s(IntCC::Equal, masked, device::WITHHELD);
                 let zero = fx.ptr(0);
+                let runs = fx.load(PTR, record, device::RUNS);
+                let runs = fx.b.ins().select(withheld, runs, zero);
+                fx.store(runs, record, device::RUNS);
                 fx.store(zero, record, device::MASKED);
-                fx.store(zero, record, device::RUNS);
                 guard.release(lo, fx);
                 lo.unmask_device(fx, record);
             }

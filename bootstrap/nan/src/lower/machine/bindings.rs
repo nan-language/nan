@@ -37,7 +37,8 @@ const ROWS: u64 = MAX_CPUS + 1;
 /// AArch64 message-signalled interrupt, the holding through which its owner's settlement
 /// uninstalls it, the x86_64 line it is installed on, zero for none, its storm limit, zero for
 /// none, the kernel clock's nanosecond its window started at and the runs of its interrupt fn
-/// in that window, whether it is masked, and the device from `VALUE` on, at its alignment.
+/// in that window, zero while it is not masked and otherwise `STORMING` or `WITHHELD`, and the
+/// device from `VALUE` on, at its alignment.
 pub mod device {
     pub const LOCK: u64 = 0;
     pub const VECTOR: u64 = 24;
@@ -56,6 +57,10 @@ pub mod device {
     pub const RUNS: u64 = 136;
     pub const MASKED: u64 = 144;
     pub const VALUE: u64 = 152;
+
+    /// Masked by its storm limit, or by its interrupt fn withholding its interrupt.
+    pub const STORMING: i64 = 1;
+    pub const WITHHELD: i64 = 2;
 }
 
 /// The nanoseconds of a device's window.
@@ -104,17 +109,15 @@ impl Lowering<'_, '_> {
         self.run_installed(fx, &[own, every])
     }
 
-    /// Runs the devices chained in `bindings`, in order, with the interrupt deferred in the
-    /// running CPU's record so that their `complete` leaves it to this, then ends it when any
+    /// Runs the devices chained in `bindings`, in order, each deferring the interrupt in the
+    /// running CPU's record so that its `complete` leaves it to this, then ends it when any
     /// device ran. Gives whether any ran and whether any interrupt fn gave `Reschedule`.
     pub(super) fn run_installed(&mut self, fx: &mut Fx, bindings: &[Value]) -> (Value, Value) {
         let record = self.running_cpu(fx);
-        let deferred = fx.ptr(1);
-        fx.store(deferred, record, cpu::DEFERRED);
         let mut present = fx.int(types::I8, 0);
         let mut reschedule = fx.int(types::I8, 0);
         for slot in bindings {
-            let (ran, rescheduled) = self.run_chain(fx, *slot);
+            let (ran, rescheduled) = self.run_chain(fx, *slot, record);
             present = fx.b.ins().bor(present, ran);
             reschedule = fx.b.ins().bor(reschedule, rescheduled);
         }
@@ -124,10 +127,10 @@ impl Lowering<'_, '_> {
         (present, reschedule)
     }
 
-    /// Calls the glue of each device chained in a binding, counting the CPU among the binding's
-    /// runners meanwhile so an uninstall waits for it. Gives whether one was chained and whether
-    /// any gave `Reschedule`.
-    fn run_chain(&mut self, fx: &mut Fx, slot: Value) -> (Value, Value) {
+    /// Calls the glue of each device chained in a binding, its record in the `DEFERRED` of the
+    /// running CPU's record `cpu`, counting the CPU among the binding's runners meanwhile so an
+    /// uninstall waits for it. Gives whether one was chained and whether any gave `Reschedule`.
+    fn run_chain(&mut self, fx: &mut Fx, slot: Value, cpu: Value) -> (Value, Value) {
         let running = fx.offset(slot, binding::RUNNING);
         let one = fx.ptr(1);
         fetch_add(fx, running, one);
@@ -142,6 +145,7 @@ impl Lowering<'_, '_> {
                     let (device, reschedule) = (state[0], state[1]);
                     let at = fx.offset(device, device::NEXT);
                     let next = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), at);
+                    fx.store(device, cpu, cpu::DEFERRED);
                     let glue = fx.load(PTR, device, device::GLUE);
                     let mut call = Signature::new(super::super::CALL_CONV);
                     call.params.push(AbiParam::new(PTR));
@@ -212,8 +216,8 @@ impl Lowering<'_, '_> {
             full,
             &[types::I8],
             |lo, fx| {
-                let one = fx.ptr(1);
-                fx.store(one, record, device::MASKED);
+                let storming = fx.ptr(device::STORMING as u64);
+                fx.store(storming, record, device::MASKED);
                 let flags = lo.lock_bindings(fx);
                 lo.mask_line(fx, record, true);
                 lo.unlock_bindings(fx, flags);
@@ -225,6 +229,53 @@ impl Lowering<'_, '_> {
                 fx.store(runs, record, device::RUNS);
                 vec![fx.int(types::I8, 1)]
             },
+        )[0]
+    }
+
+    /// Masks the device of `record`, whose lock the caller holds, until `mut shared.unmask()`
+    /// when what it is installed on is level-triggered.
+    pub(super) fn withhold_device(&mut self, fx: &mut Fx, record: Value) {
+        let flags = self.lock_bindings(fx);
+        let level = self.level_triggered(fx, record);
+        fx.when(level, |fx| {
+            let withheld = fx.ptr(device::WITHHELD as u64);
+            fx.store(withheld, record, device::MASKED);
+            self.mask_line(fx, record, true);
+        });
+        self.unlock_bindings(fx, flags);
+    }
+
+    /// Whether a device record is installed on a level-triggered line or shared peripheral
+    /// interrupt. The caller holds the bindings lock.
+    fn level_triggered(&mut self, fx: &mut Fx, record: Value) -> Value {
+        let arch = self.arch();
+        let (at, held) = match arch {
+            Arch::Amd64 => {
+                let line = fx.load(PTR, record, device::LINE);
+                (line, fx.b.ins().icmp_imm_s(IntCC::NotEqual, line, 0))
+            }
+            Arch::Aarch64 => {
+                let vector = fx.load(PTR, record, device::VECTOR);
+                let spi =
+                    fx.b.ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, vector, super::its::LPI_BASE);
+                (vector, spi)
+            }
+        };
+        fx.choose_in(
+            self,
+            held,
+            &[types::I8],
+            |lo, fx| {
+                vec![match arch {
+                    Arch::Amd64 => lo.x64_is_level(fx, at),
+                    Arch::Aarch64 => {
+                        let edge = lo.aarch64_is_edge(fx, at);
+                        fx.b.ins().icmp_imm_s(IntCC::Equal, edge, 0)
+                    }
+                }]
+            },
+            |_, fx| vec![fx.int(types::I8, 0)],
         )[0]
     }
 

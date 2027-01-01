@@ -1,4 +1,4 @@
-//! Takes the second UART's transmitter-empty interrupt on its edge-triggered platform line, which then takes no other device; raises the interrupts of two QEMU edu devices on one INTx line, shared, then masked once no device is left on it, and through MSI in place of INTx and back, then leaves one raised under a storm limit, which masks the line until the interrupt is acknowledged and the device unmasked; then takes an AHCI port's first D2H FIS through the controller's MSI. With pci-testdev present the IOMMU stays off, so interrupts arrive in compatibility format, and otherwise they arrive remapped.
+//! Takes the second UART's transmitter-empty interrupt on its edge-triggered platform line, which then takes no other device; raises the interrupts of two QEMU edu devices on one INTx line, shared, then masked once no device is left on it, and through MSI in place of INTx and back, then leaves one raised whose interrupt fn withholds it until the device is unmasked, which MSI ignores, and one under a storm limit, which masks the line until the interrupt is acknowledged and the device unmasked; then takes an AHCI port's first D2H FIS through the controller's MSI. With pci-testdev present the IOMMU stays off, so interrupts arrive in compatibility format, and otherwise they arrive remapped.
 
 registers Uart {
     data: u8 at 0x0 write
@@ -83,6 +83,9 @@ const STORM_LIMIT: u32 = 100
 
 /// The polls of an interrupt count before the kernel gives up, and of a cleared condition.
 const POLLS: u32 = 10_000_000
+
+/// The reads of an interrupt count that find it unchanged once an interrupt is withheld.
+const READS: u32 = 10_000
 
 fn say(text: Str) {
     var uart = trusted "the board decodes port 0x3F8 to its first 16550 UART and nothing else maps it" { hw::Ports[Uart].map(0x3F8) }
@@ -336,7 +339,8 @@ fn messages(mut one: hw::PciFunction, take device: Edu) {
             if counted(line, seen: 1) == 2 {
                 say(text: "intx: the edu device's interrupt arrived in place of MSI\n")
             }
-            storm(mut one, kept: take line.uninstall())
+            let left = withheld(mut one, kept: take line.uninstall())
+            storm(mut one, kept: withheld_message(mut one, kept: take left))
         }
         Err(hw::MsiRefusal(dev: refused, error: _)) => {
             say(text: "intx: refused\n")
@@ -344,6 +348,58 @@ fn messages(mut one: hw::PciFunction, take device: Edu) {
         }
     }
 } messages
+
+/// Installs an edu device on its INTx line with an interrupt fn that withholds its interrupt,
+/// which then runs once for the interrupt left raised, and once more each time the device is
+/// unmasked with its interrupt raised; gives back the device.
+fn withheld(mut one: hw::PciFunction, take kept: Edu) -> Edu {
+    let Edu(regs: regs, counted: _) = kept
+    var shared = match mut one.intx(line: EDU_LINE, dev: Edu(regs: take regs, counted: 0), on_irq: Edu.on_withheld) {
+        Ok(installed) => installed
+        Err(hw::MsiRefusal(dev: refused, error: _)) => {
+            say(text: "withheld: refused\n")
+            return refused
+        }
+    }
+    raise(shared)
+    if counted(shared, seen: 0) == 1 and stays(shared, count: 1) and not shared.storming() {
+        say(text: "withheld: the interrupt left raised ran its interrupt fn once\n")
+    }
+    mut shared.unmask()
+    if counted(shared, seen: 1) == 2 and stays(shared, count: 2) {
+        say(text: "withheld: the interrupt still raised ran it once more once unmasked\n")
+    }
+    acknowledge(shared)
+    mut shared.unmask()
+    raise(shared)
+    if counted(shared, seen: 2) == 3 {
+        say(text: "withheld: the next interrupt arrived once the device was served and unmasked\n")
+    }
+    acknowledge(shared)
+    return take shared.uninstall()
+} withheld
+
+/// Raises an edu device's interrupt twice through MSI with the interrupt fn that withholds it,
+/// which masks no message; gives back the device.
+fn withheld_message(mut one: hw::PciFunction, take kept: Edu) -> Edu {
+    let Edu(regs: regs, counted: _) = kept
+    let shared = match mut one.msi(cpu: 0, dev: Edu(regs: take regs, counted: 0), on_irq: Edu.on_withheld) {
+        Ok(installed) => installed
+        Err(hw::MsiRefusal(dev: refused, error: _)) => {
+            say(text: "withheld: msi refused\n")
+            return refused
+        }
+    }
+    raise(shared)
+    let once = counted(shared, seen: 0)
+    acknowledge(shared)
+    raise(shared)
+    if once == 1 and counted(shared, seen: 1) == 2 {
+        say(text: "withheld: the messages of MSI kept arriving\n")
+    }
+    acknowledge(shared)
+    return take shared.uninstall()
+} withheld_message
 
 /// Installs an edu device on its INTx line under a storm limit with an interrupt fn that leaves
 /// its interrupt raised, so that the line storms once raised until the runtime masks it; then
@@ -368,11 +424,7 @@ fn storm(mut one: hw::PciFunction, take kept: Edu) {
         }
     }
     let ran = counted(shared, seen: 0)
-    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
-        shared.with(t, body: fn(mut device: Edu) limits notrap, terminates, noalloc {
-            mut device.regs.write(EduRegs.acknowledge, value: 1)
-        })
-    })
+    acknowledge(shared)
     mut shared.unmask()
     let unmasked = not shared.storming()
     unmapped(take shared.uninstall())
@@ -412,6 +464,15 @@ fn raise(shared: hw::IrqShared[Edu]) {
     })
 } raise
 
+/// Acknowledges an installed edu device's interrupt.
+fn acknowledge(shared: hw::IrqShared[Edu]) {
+    hw::without_irqs(fn(t: hw::IrqsDisabled) limits notrap, terminates {
+        shared.with(t, body: fn(mut device: Edu) limits notrap, terminates, noalloc {
+            mut device.regs.write(EduRegs.acknowledge, value: 1)
+        })
+    })
+} acknowledge
+
 /// The interrupts an edu device counted once the count passes `seen`, or after `POLLS` polls.
 fn counted(shared: hw::IrqShared[Edu], seen: u64) -> u64 {
     var count = seen
@@ -428,6 +489,16 @@ fn counted(shared: hw::IrqShared[Edu], seen: u64) -> u64 {
     return count
 } counted
 
+/// Whether an edu device that counted `count` interrupts counts no other over `READS` reads.
+fn stays(shared: hw::IrqShared[Edu], count: u64) -> bool {
+    for _ in 0..<READS {
+        if counted(shared, seen: 0) != count {
+            return false
+        }
+    }
+    return true
+} stays
+
 /// Counts and acknowledges the edu device's raised interrupts, if it raised any.
 interrupt fn Edu.on_irq(mut self, take irq: hw::IrqContext) -> hw::IrqExit limits stack 1_024 {
     let raised = mut self.regs.read(EduRegs.status)
@@ -438,6 +509,13 @@ interrupt fn Edu.on_irq(mut self, take irq: hw::IrqContext) -> hw::IrqExit limit
     take irq.complete()
     return hw::IrqExit.Resume
 } Edu.on_irq
+
+/// Counts the edu device's interrupts, leaving them raised and withholding them.
+interrupt fn Edu.on_withheld(mut self, take irq: hw::IrqContext) -> hw::IrqExit limits stack 1_024 {
+    self.counted = self.counted.wrapping_add(1)
+    take irq.withhold()
+    return hw::IrqExit.Resume
+} Edu.on_withheld
 
 /// Counts the edu device's interrupts, leaving them raised.
 interrupt fn Edu.on_storm(mut self, take irq: hw::IrqContext) -> hw::IrqExit limits stack 1_024 {

@@ -43,18 +43,17 @@ const PREDICTION_RESTRICTION: u64 = 1;
 /// shootdown another CPU posted awaits it; the frame the vector seam saved for the interrupt it
 /// serves, zero outside one; the features `record_features` records; on a
 /// kernel, the nanosecond of its timer's next pacing tick and the ticks its timer counts in a
-/// millisecond; whether it waits in `hw::Ring0.wait_for_interrupt`, which no preemption
-/// interrupts; whether the dispatcher running installed devices defers the end of the
-/// interrupt their `hw::IrqContext.complete` would make; its queue of ready tasks, the lock of
+/// millisecond; whether it waits in `hw::Ring0.wait_for_interrupt`, which no preemption interrupts;
+/// the record of the installed device the dispatcher runs, zero for none, which defers the end of
+/// the interrupt its `hw::IrqContext.complete` would make; its queue of ready tasks, the lock of
 /// that queue and the key of its first task; the key of the task it runs, zero for none, and the
-/// nanosecond that task's slice ends, zero for none; whether it idles; whether it runs a hook
-/// of the kernel's policy; on AArch64, the base of its GICv3 redistributor's frames, and on
-/// x86_64 whether its timer runs in TSC-deadline mode; and while
-/// `hw::Ring0.run_user` runs user code, the stack pointer it keeps, its `hw::UserState`, on
-/// x86_64 the user stack pointer of a system call, and the root to reinstall at an exit from a
-/// user root, zero for none; on x86_64, the top of its entry stack; the tenant whose user code it
-/// last entered; the count of its entries under user roots and its user tags; and its entry
-/// stack, which takes up the rest of the record.
+/// nanosecond that task's slice ends, zero for none; whether it idles; whether it runs a hook of
+/// the kernel's policy; on AArch64, the base of its GICv3 redistributor's frames, and on x86_64
+/// whether its timer runs in TSC-deadline mode; and while `hw::Ring0.run_user` runs user code, the
+/// stack pointer it keeps, its `hw::UserState`, on x86_64 the user stack pointer of a system call,
+/// and the root to reinstall at an exit from a user root, zero for none; on x86_64, the top of its
+/// entry stack; the tenant whose user code it last entered; the count of its entries under user
+/// roots and its user tags; and its entry stack, which takes up the rest of the record.
 pub mod cpu {
     pub const THREAD: u64 = 0;
     pub const VECTOR: u64 = 8;

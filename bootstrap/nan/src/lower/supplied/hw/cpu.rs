@@ -15,14 +15,21 @@ use super::super::super::runtime::{Routine, state};
 use super::super::{Supply, sys, tasks as task_ops};
 use super::{extended, physical};
 
-/// `hw::IrqContext`: on the host completing one does nothing and its vector reads as zero; on a
-/// machine target completing one ends the interrupt the running CPU serves unless the dispatcher
-/// defers that, and its vector is the interrupt's.
+/// `hw::IrqContext`: on the host completing or withholding one does nothing and its vector reads
+/// as zero; on a machine target completing one ends the interrupt the running CPU serves unless
+/// the dispatcher defers that, withholding one also masks the installed device the dispatcher
+/// runs, and its vector is the interrupt's.
 pub fn irq_context(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     match supply.member() {
         "complete" => {
             if lo.machine() {
                 lo.complete_interrupt(fx);
+            }
+            supply.done(lo, fx);
+        }
+        "withhold" => {
+            if lo.machine() {
+                lo.withhold_interrupt(fx);
             }
             supply.done(lo, fx);
         }

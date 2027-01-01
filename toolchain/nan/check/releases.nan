@@ -21,8 +21,9 @@ pkg fn Checker.reached(self, root: ty::PackageId, alloc: mem::Alloc) -> mem::Lis
     return found
 } Checker.reached
 
-/// A `note` reason naming each type whose schema tree the code root of a release's artefact
-/// records differs from the tree the type has in the checker's closure.
+/// A `note` reason naming each type whose schema tree, and each protocol whose protocol schema,
+/// the code root of a release's artefact records differs from the one it has in the checker's
+/// closure.
 pkg fn Checker.stale_schemas(self, release: ty::PackageId, alloc: mem::Alloc) -> mem::List[diagnostic::Reason] {
     var reasons = mem::List[diagnostic::Reason].empty(alloc)
     let db = self.db()
@@ -34,6 +35,7 @@ pkg fn Checker.stale_schemas(self, release: ty::PackageId, alloc: mem::Alloc) ->
         return reasons
     }
     var recorded = mem::List[artefact::Schema].empty(alloc)
+    var derived = self.schema_trees(release)
     match artefact::decode(held.entry.contents().artefact.view(), alloc) {
         Ok(decoded) => {
             match decoded.schema_trees(alloc) {
@@ -42,10 +44,23 @@ pkg fn Checker.stale_schemas(self, release: ty::PackageId, alloc: mem::Alloc) ->
                 }
                 None => {}
             }
+            match decoded.protocol_schemas(alloc) {
+                Some(schemas) => {
+                    for protocol in self.pub_protocols(release) {
+                        let path = db.canonical(protocol)
+                        if schemas.position(fn(known: artefact::Schema) => known.path == path).is_some() {
+                            mut derived.push(artefact::Schema(path: take path, tree: self.protocol_schema(protocol)))
+                        }
+                    }
+                    for schema in take schemas {
+                        mut recorded.push(take schema)
+                    }
+                }
+                None => {}
+            }
         }
         Err(_) => {}
     }
-    let derived = self.schema_trees(release)
     var stale = mem::List[text::String].empty(alloc)
     for tree in derived {
         let same = recorded.position(fn(known: artefact::Schema) => known.path == tree.path and known.tree.view() == tree.tree.view()).is_some()

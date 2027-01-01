@@ -1401,7 +1401,7 @@ pub fn notify(outbox: sys::Outbox[Mailer]) fails task::SendError uses wait limit
 
 The **operation hash** of an operation is the hash of the UTF-8 bytes `operation`, LF, each of the operation's lines in its protocol's [normalised form](29-identity-versioning.md#normalised-form) followed by LF, then, for each of its types in order, parameters first, the full form of the type's [schema hash](13-text-encode.md#schema-hashes), for a handle type its **handle line**, `handle ` and the type's normalised text, or for a handle record `record ` and the full form of the hash of `record`, LF, then, in byte order of name, each field's name, a space and the schema hash or handle line of its type followed by LF; each followed by LF. The **protocol hash** of a protocol is the hash of `protocol`, LF, then, when it declares a summary type, `summary `, the full form of that type's schema hash and LF, then, for each `pub` operation in byte order of name, its name, a space, the full form of its operation hash and LF.
 
-- The code root of a package records the hashes of each `pub` protocol it declares ([code roots](30-artefacts.md#code-roots)), and `nan show --api` prints a protocol's ([commands](33-toolchain.md#commands)).
+- The code root of a package records the hashes and the [protocol schema](#protocol-schemas) of each `pub` protocol it declares ([code roots](30-artefacts.md#code-roots)), and `nan show --api` prints a protocol's ([commands](33-toolchain.md#commands)).
 - Closures exchange a protocol's operations through their [wire encoding](#wire-encoding): all of them when they agree on its protocol hash, and otherwise each operation that the server's [protocol schema](#protocol-schemas) serves for the client's.
 
 ### Protocol schemas

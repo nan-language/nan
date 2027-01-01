@@ -190,8 +190,10 @@ impl Checker<'_> {
             }
             self.record_implements(item, package, &mut entries, &mut entry);
         }
-        for ty in self.recorded_schemas(package).values() {
-            for embedded in self.foreign_schemas(ty, package) {
+        let protocols = self.pub_protocols(package).into_iter();
+        let exchanged = protocols.flat_map(|protocol| self.protocol_types(protocol));
+        for ty in (self.recorded_schemas(package).into_values()).chain(exchanged) {
+            for embedded in self.foreign_schemas(&ty, package) {
                 let Ty::Item(item, _) = &embedded else {
                     continue;
                 };

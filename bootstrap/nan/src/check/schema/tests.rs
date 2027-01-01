@@ -1,6 +1,6 @@
 use crate::check::schema::Node;
-use crate::check::ty::Ty;
-use crate::check::unchecked;
+use crate::check::ty::{Arg, Scalar, Ty};
+use crate::check::{checked, unchecked};
 use crate::workspace::tests::Scratch;
 use crate::workspace::{Target, Workspace};
 
@@ -38,6 +38,43 @@ fn code_roots_record_exported_trees_and_the_foreign_instantiations_outside_other
         .expect("an entry for Option");
     let hash = checker.schema(&Ty::Item(*option, args.clone())).hash();
     assert_eq!(entry.schemas.into_iter().collect::<Vec<_>>(), [hash]);
+}
+
+/// A protocol with a summary, whose `pub` operations exchange encoded values, a handle and a
+/// handle record.
+const LINES: &str = "//! Specification example.\n\npub closed struct Found derives Encode {\n    pub at: Option[u32]\n} Found\n\npub closed struct Opened {\n    pub log: sys::Log\n    pub level: Option[u8]\n} Opened\n\npub protocol Lines summary Option[u64] {\n    pub fn find(text: Option[u16]) -> Found limits traceless\n    pub fn open(log: sys::Log) -> Opened limits traceless\n    fn close(code: Option[i64]) limits traceless\n} Lines\n";
+
+#[test]
+fn code_roots_record_protocol_schemas_and_the_foreign_instantiations_they_hold() {
+    let scratch = Scratch::new(&[
+        ("example/package.nan", MANIFEST),
+        ("example/example.nan", LINES),
+    ]);
+    let workspace = Workspace::load(scratch.0.clone(), &mut Vec::new()).expect("a workspace");
+    let checker = checked(
+        &workspace,
+        &workspace.closures[0],
+        crate::stdlib::packages(),
+        Target::Any,
+    );
+    assert_eq!(checker.found.borrow().len(), 0);
+    let package = checker.package_named("example").expect("the package");
+    let [protocol] = checker.pub_protocols(package)[..] else {
+        panic!("one protocol");
+    };
+    let roots = checker.protocol_roots(package);
+    assert_eq!(roots[0].path, "example::Lines");
+    assert_eq!(roots[0].schema, checker.protocol_schema(protocol));
+    let option = checker.db.core_item("Option").expect("Option");
+    let held = [Scalar::U8, Scalar::U16, Scalar::U32, Scalar::U64]
+        .map(|scalar| Ty::item(option, vec![Arg::Ty(Ty::Scalar(scalar))]))
+        .map(|ty| checker.schema(&ty).hash());
+    let entry = checker
+        .requires_set(package, &|_| 0)
+        .into_iter()
+        .find(|entry| entry.path == "core::Option")
+        .expect("an entry for Option");
+    assert_eq!(entry.schemas, held.into_iter().collect());
 }
 
 #[test]

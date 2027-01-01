@@ -14,7 +14,7 @@ use crate::diagnostic::{Code, Diagnostic, Reason, Role};
 use crate::encoding::{Record, bytes, list, uvar};
 use crate::hash::Hash;
 use crate::scope::Scope;
-use crate::syntax::ast::{ItemKind, Visibility};
+use crate::syntax::ast::ItemKind;
 use crate::workspace::{Closure, Member, Package, Target, Workspace};
 
 /// The artefact of a package's current state and the source and machine files its attestation
@@ -416,23 +416,17 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// The hashes of each `pub` protocol a package declares, by canonical path, with those of its
-    /// `pub` operations.
+    /// What the code root of a package records of each `pub` protocol it declares.
     pub(super) fn protocol_roots(&self, package: PackageId) -> Vec<ProtocolRoot> {
-        self.db
-            .package(package)
-            .modules
-            .iter()
-            .flat_map(|module| self.db.module(*module).items.clone())
-            .filter(|item| {
-                self.is_protocol(*item) && self.db.ast(*item).visibility == Visibility::Pub
-            })
+        self.pub_protocols(package)
+            .into_iter()
             .map(|item| {
                 let (hash, operations) = self.protocol_hashes(item);
                 ProtocolRoot {
                     path: self.db.canonical(item),
                     hash,
                     operations,
+                    schema: self.protocol_schema(item),
                 }
             })
             .collect()

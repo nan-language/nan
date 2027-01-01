@@ -54,6 +54,63 @@ fn a_new_variant_of_an_open_enum_is_additive_and_a_removed_one_breaking() {
 }
 
 #[test]
+fn a_sync_keeps_the_release_a_protocol_schema_was_recorded_with() {
+    let scratch = Scratch::new(&[(
+        "modes/package.nan",
+        "//! Modes.\n\npackage modes {\n    language 1\n    targets any\n} modes\n",
+    )]);
+    let dir = &scratch.0;
+    let name = |package: &str| {
+        let scratch = dir.file_name().expect("a directory name").to_string_lossy();
+        format!("nan-test/{scratch}-{package}")
+    };
+    let manifest = |package: &str, dep: &str| {
+        let source = name(dep);
+        format!(
+            "//! A package.\n\npackage {package} {{\n    language 1\n    targets any\n    dep {dep} \"{source}\"\n}} {package}\n"
+        )
+    };
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("a directory")).expect("the package");
+        fs::write(path, text).expect("a source file");
+    };
+    let published = |package: &str, text: &str, update: &str| {
+        write(&format!("{package}/{package}.nan"), text);
+        for line in [
+            update.to_owned(),
+            format!("publish --local {package} --name {}", name(package)),
+        ] {
+            let run = run_in(dir, &line);
+            assert_eq!(run.status, 0, "{line}: {}", run.output);
+        }
+    };
+    let first = "//! Modes.\n\n/// A mode.\npub open enum Mode derives Copy, Send, Encode {\n    Idle\n} Mode\n";
+    published("modes", first, "api update modes");
+    write("meter/package.nan", &manifest("meter", "modes"));
+    let meter = "//! Meters.\n\n/// A meter.\npub protocol Meter {\n    /// Its mode.\n    pub fn mode() -> modes::Mode limits traceless\n} Meter\n";
+    write("meter/meter.nan", meter);
+    assert_eq!(run_in(dir, "dep sync meter").status, 0);
+    published("meter", meter, "api update meter");
+    let second = first.replace("Idle\n", "Idle\n    Busy\n");
+    published(
+        "modes",
+        &second,
+        "api update modes --confirm-docs modes::Mode",
+    );
+    write("app/package.nan", &manifest("app", "meter"));
+    write("app/app.nan", "//! Apps.\n\npub const ONE: u32 = 1\n");
+    assert_eq!(run_in(dir, "dep sync app").status, 0);
+    let locked = |package: &str| {
+        let lock = fs::read_to_string(dir.join(package).join(".nan/lock.nan")).expect("a lock");
+        let line = lock.lines().find(|line| line.starts_with("dep modes "));
+        let root = line.expect("the line of modes").split('"').nth(3);
+        root.expect("a code root").to_owned()
+    };
+    assert_eq!(locked("app"), locked("meter"));
+}
+
+#[test]
 fn renaming_or_moving_a_type_forwards_the_functions_named_after_it() {
     let scratch = Scratch::new(&[
         (

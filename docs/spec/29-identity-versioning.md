@@ -440,7 +440,7 @@ The **requires-set** of a package records what its acceptance relies on in other
 5. for each method name resolved on the item as a type, the canonical path of the function [method resolution](08-generics-interfaces.md#method-resolution) found;
 6. the item hash, when the package instantiates the item or unfolds its transparent body;
 7. for an interface the package implements by an impl line, the names of the functions named after that line's impl target in the line's module that are not methods of the interface;
-8. for a struct or enum, the schema hashes of its instantiations that the schema trees of the package's [code root](30-artefacts.md#code-roots) make nodes for outside the nodes made for any other instantiation of an item of another package.
+8. for a struct or enum, the schema hashes of its instantiations that the schema trees of the package's [code root](30-artefacts.md#code-roots), and those of the types whose schema hashes its `pub` [protocol hashes](26-components.md#protocol-hashes) cover, make nodes for outside the nodes made for any other instantiation of an item of another package.
 
 A package of an earlier [language version](37-evolution.md#language-versions) has no value for a fact kind a later version introduces; a consumer reading it takes that fact at its worst value ([digests](10-effects-digests.md#digests)).
 

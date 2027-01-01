@@ -31,12 +31,14 @@ pkg struct Parts {
     pkg earlier: mem::List[EarlierRoot]
 } Parts
 
-/// A `pub` protocol as a code root records it: its canonical path, its protocol hash, and the
-/// name and operation hash of each of its `pub` operations.
+/// A `pub` protocol as a code root records it: its canonical path, its protocol hash, the name
+/// and operation hash of each of its `pub` operations, and the `mem::wire` encoding of its
+/// `sys::ProtocolSchema`.
 pkg struct ProtocolRoot {
     pkg path: text::String
     pkg hash: hashing::HashValue
     pkg operations: mem::List[NamedHash]
+    pkg schema: mem::Bytes
 } ProtocolRoot
 
 /// The earlier schemas `decode_from` reads for a type as a code root records them: its canonical
@@ -161,9 +163,7 @@ pkg fn code_root(parts: Parts, alloc: mem::Alloc) -> mem::Bytes {
     mut record.field(9, content: sorted_list(take files, alloc))
     var schemas = mem::List[mem::Bytes].empty(alloc)
     for schema in parts.schemas {
-        var out = text_of(schema.path.as_str(), alloc)
-        encoding::bytes(mut out, value: schema.tree.view())
-        mut schemas.push(take out)
+        mut schemas.push(schema_pair(schema.path.as_str(), schema: schema.tree.view(), alloc))
     }
     mut record.field(10, content: sorted_list(take schemas, alloc))
     if parts.protocols.len() > 0 {
@@ -198,8 +198,22 @@ pkg fn code_root(parts: Parts, alloc: mem::Alloc) -> mem::Bytes {
         }
         mut record.field(12, content: sorted_list(take earlier, alloc))
     }
+    if parts.protocols.len() > 0 {
+        var described = mem::List[mem::Bytes].empty(alloc)
+        for protocol in parts.protocols {
+            mut described.push(schema_pair(protocol.path.as_str(), schema: protocol.schema.view(), alloc))
+        }
+        mut record.field(13, content: sorted_list(take described, alloc))
+    }
     return take record.finish(alloc)
 } code_root
+
+/// A pair of a canonical path and the schema recorded under it, as bytes.
+fn schema_pair(path: Str, schema: Slice[u8], alloc: mem::Alloc) -> mem::Bytes {
+    var out = text_of(path, alloc)
+    encoding::bytes(mut out, value: schema)
+    return out
+} schema_pair
 
 /// A seal an attestation file records: principal, item, sealed item hash, closure hash and closure
 /// entries; for a signed seal of a principal the package's principals file gives a key, its
@@ -565,10 +579,21 @@ pkg fn Decoded.source_tree(self, alloc: mem::Alloc) -> Option[hashing::HashValue
 /// The schema tree of each type its code root records, by canonical path, as its `mem::wire`
 /// encoding; none when the code root holds no such list.
 pkg fn Decoded.schema_trees(self, alloc: mem::Alloc) -> Option[mem::List[Schema]] {
+    return self.schema_list(key: 10, alloc)
+} Decoded.schema_trees
+
+/// The `mem::wire` encoding of the `sys::ProtocolSchema` of each `pub` protocol its code root
+/// records, by canonical path; none when the code root holds no such list.
+pkg fn Decoded.protocol_schemas(self, alloc: mem::Alloc) -> Option[mem::List[Schema]] {
+    return self.schema_list(key: 13, alloc)
+} Decoded.protocol_schemas
+
+/// The pairs of a canonical path and a schema the code root's part `key` lists.
+fn Decoded.schema_list(self, key: u64, alloc: mem::Alloc) -> Option[mem::List[Schema]] {
     let Some(fields) = whole_record(self.code_root.view(), alloc) else {
         return None
     }
-    let Some(content) = field_copy(fields.view(), key: 10, alloc) else {
+    let Some(content) = field_copy(fields.view(), key, alloc) else {
         return None
     }
     let held = content.view()
@@ -599,7 +624,7 @@ pkg fn Decoded.schema_trees(self, alloc: mem::Alloc) -> Option[mem::List[Schema]
         return None
     }
     return Some(take trees)
-} Decoded.schema_trees
+} Decoded.schema_list
 
 /// Why the NIR stream its code root holds does not decode; none when it decodes or the code root
 /// holds none.

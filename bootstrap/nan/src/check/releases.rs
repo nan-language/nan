@@ -27,20 +27,27 @@ impl Checker<'_> {
         found
     }
 
-    /// A `note` reason naming each type whose schema tree the code root of a release's artefact
-    /// records differs from the tree the type has in the checker's closure.
+    /// A `note` reason naming each type whose schema tree, and each protocol whose protocol
+    /// schema, the code root of a release's artefact records differs from the one it has in the
+    /// checker's closure.
     pub fn stale_schemas(&self, release: PackageId) -> Vec<Reason> {
         let Some(Member::Release(index)) = self.db.package(release).member else {
             return Vec::new();
         };
         let artefact = &self.db.workspace.releases[index].entry.artefact;
-        let recorded: BTreeMap<String, Vec<u8>> = artefact::decode(artefact)
-            .ok()
-            .and_then(|decoded| decoded.schema_trees())
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let derived: BTreeMap<String, Vec<u8>> = self.schema_trees(release).into_iter().collect();
+        let (trees, protocols) = artefact::decode(artefact)
+            .map(|decoded| (decoded.schema_trees(), decoded.protocol_schemas()))
+            .unwrap_or_default();
+        let recorded: BTreeMap<String, Vec<u8>> =
+            trees.into_iter().chain(protocols).flatten().collect();
+        let mut derived: BTreeMap<String, Vec<u8>> =
+            self.schema_trees(release).into_iter().collect();
+        for protocol in self.pub_protocols(release) {
+            let path = self.db.canonical(protocol);
+            if recorded.contains_key(&path) {
+                derived.insert(path, self.protocol_schema(protocol));
+            }
+        }
         let paths: BTreeSet<&String> = recorded.keys().chain(derived.keys()).collect();
         paths
             .into_iter()

@@ -38,12 +38,14 @@ pub struct Parts {
     pub earlier: Vec<EarlierRoot>,
 }
 
-/// A `pub` protocol as a code root records it: its canonical path, its protocol hash, and the
-/// name and operation hash of each of its `pub` operations.
+/// A `pub` protocol as a code root records it: its canonical path, its protocol hash, the name
+/// and operation hash of each of its `pub` operations, and the `mem::wire` encoding of its
+/// `sys::ProtocolSchema`.
 pub struct ProtocolRoot {
     pub path: String,
     pub hash: Hash,
     pub operations: Vec<(String, Hash)>,
+    pub schema: Vec<u8>,
 }
 
 /// The earlier schemas `decode_from` reads for a type as a code root records them: its canonical
@@ -60,6 +62,19 @@ pub enum Earlier {
     Accepted = 0,
     Migrated = 1,
     Reversible = 2,
+}
+
+/// A list of pairs of a canonical path and the schema recorded under it, as bytes.
+fn schema_list<'a>(schemas: impl Iterator<Item = (&'a String, &'a Vec<u8>)>) -> Vec<u8> {
+    sorted_list(
+        schemas
+            .map(|(path, schema)| {
+                let mut out = text(path);
+                bytes(&mut out, schema);
+                out
+            })
+            .collect(),
+    )
 }
 
 /// A list of elements sorted by the bytes of their encodings.
@@ -140,17 +155,7 @@ pub fn code_root(parts: &Parts) -> Vec<u8> {
     );
     record.field(
         10,
-        sorted_list(
-            parts
-                .schemas
-                .iter()
-                .map(|(path, tree)| {
-                    let mut out = text(path);
-                    bytes(&mut out, tree);
-                    out
-                })
-                .collect(),
-        ),
+        schema_list(parts.schemas.iter().map(|(path, tree)| (path, tree))),
     );
     if !parts.protocols.is_empty() {
         record.field(
@@ -189,6 +194,13 @@ pub fn code_root(parts: &Parts) -> Vec<u8> {
                     })
                     .collect(),
             ),
+        );
+    }
+    if !parts.protocols.is_empty() {
+        let schemas = parts.protocols.iter();
+        record.field(
+            13,
+            schema_list(schemas.map(|protocol| (&protocol.path, &protocol.schema))),
         );
     }
     record.finish()
@@ -447,16 +459,27 @@ impl Decoded {
     /// The schema tree of each type its code root records, by canonical path, as its `mem::wire`
     /// encoding; none when the code root holds no such list.
     pub fn schema_trees(&self) -> Option<Vec<(String, Vec<u8>)>> {
+        self.schema_list(10)
+    }
+
+    /// The `mem::wire` encoding of the `sys::ProtocolSchema` of each `pub` protocol its code
+    /// root records, by canonical path; none when the code root holds no such list.
+    pub fn protocol_schemas(&self) -> Option<Vec<(String, Vec<u8>)>> {
+        self.schema_list(13)
+    }
+
+    /// The pairs of a canonical path and a schema the code root's part `key` lists.
+    fn schema_list(&self, key: u64) -> Option<Vec<(String, Vec<u8>)>> {
         let fields = owned_record(&self.code_root)?;
-        let (count, mut rest) = read_uvar(field(&fields, 10)?)?;
-        let mut trees = Vec::new();
+        let (count, mut rest) = read_uvar(field(&fields, key)?)?;
+        let mut schemas = Vec::new();
         for _ in 0..count {
             let (path, after) = read_bytes(rest)?;
-            let (tree, after) = read_bytes(after)?;
-            trees.push((String::from_utf8(path.to_vec()).ok()?, tree.to_vec()));
+            let (schema, after) = read_bytes(after)?;
+            schemas.push((String::from_utf8(path.to_vec()).ok()?, schema.to_vec()));
             rest = after;
         }
-        rest.is_empty().then_some(trees)
+        rest.is_empty().then_some(schemas)
     }
 
     /// Why the NIR stream its code root holds does not decode; none when it decodes or the code

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use super::Checker;
-use super::db::{ItemId, ModuleId};
+use super::db::{ItemId, ModuleId, PackageId};
 use super::interface::narrower;
 use super::props::Property;
 use super::resolve::Named;
@@ -620,6 +620,44 @@ impl Checker<'_> {
         (0..declared.operations.len())
             .filter(|index| declared.operations[*index].visibility == Visibility::Pub)
             .collect()
+    }
+
+    /// The `pub` protocols a package declares.
+    pub fn pub_protocols(&self, package: PackageId) -> Vec<ItemId> {
+        let modules = self.db.package(package).modules.iter();
+        modules
+            .flat_map(|module| self.db.module(*module).items.clone())
+            .filter(|item| {
+                self.is_protocol(*item) && self.db.ast(*item).visibility == Visibility::Pub
+            })
+            .collect()
+    }
+
+    /// The types whose schema hashes enter a protocol's hash: its summary type and, of the types
+    /// of its `pub` operations, each that travels encoded and each such field of a handle record.
+    pub fn protocol_types(&self, protocol: ItemId) -> Vec<Ty> {
+        let sig = self.sig(protocol);
+        let SigKind::Protocol {
+            operations,
+            summary,
+            ..
+        } = &sig.kind
+        else {
+            unreachable!("a protocol's signature")
+        };
+        let mut types: Vec<Ty> = summary.iter().cloned().collect();
+        for index in self.hashed_operations(protocol) {
+            let operation = &operations[index].sig;
+            let params = operation.params.iter().map(|param| &param.ty);
+            for ty in params.chain([&operation.result]).chain(&operation.fails) {
+                match self.handle_record(ty) {
+                    Some(fields) => types.extend(fields.into_iter().map(|(_, ty)| ty)),
+                    None => types.push(ty.clone()),
+                }
+            }
+        }
+        types.retain(|ty| !self.is_handle(ty));
+        types
     }
 
     /// The hash of each operation that enters a protocol's hash, by name, and the protocol hash.

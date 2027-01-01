@@ -670,6 +670,10 @@ fn Body.closure(
         Some(head) => head.task
         None => false
     }
+    let own_stack = match function.closure {
+        Some(head) => head.limit_set.stack
+        None => None
+    }
     var types = mem::List[nir::NTy].empty(lo.alloc)
     for nty in function.types {
         mut types.push(substituted(self.subst, types: lo.ck.types(), nty))
@@ -709,12 +713,10 @@ fn Body.closure(
                 mut owned.push(Capture(ty: types[usize.widen(params[position].value.index)].ty(), offset: offsets[position]))
             }
         }
+        let dropping = self.dropping(mut lo, mut fx, closure: instance, owned: owned.view(), limit: own_stack, span: function.span)
+        mut fx.store(dropping, addr: env, offset: ENV_DROP)
         let walk = transfer_captures(mut lo, mut fx, closure: instance.copy(lo.alloc), captures: take owned)
         mut fx.store(walk, addr: env, offset: 0)
-    }
-    let own_stack = match function.closure {
-        Some(head) => head.limit_set.stack
-        None => None
     }
     let code_id = mut lo.instance(take instance)
     if task {
@@ -727,6 +729,25 @@ fn Body.closure(
     mut fx.store(env, addr: slot, offset: 8)
     return Held.Address(slot)
 } Body.closure
+
+/// What the environment of a task closure written at a span holds at `ENV_DROP` for its owned
+/// captures, whose release fits the `stack N` of the closure's own limits.
+fn Body.dropping(self, mut lo: Lowering, mut fx: Fx, closure: Instance, owned: Slice[Capture], limit: Option[u64], span: nir::Span) -> clif::Value {
+    for capture in owned {
+        if lo.ck.has(capture.ty, property: check::Property.Linear) {
+            return mut fx.ptr(0)
+        }
+    }
+    let Some(glue) = transfer_dropping(mut lo, closure: closure.copy(lo.alloc), captures: owned) else {
+        return mut fx.ptr(NOTHING_DROPPED)
+    }
+    match limit {
+        Some(stack) => mut lo.demands.push(Demand(judged: Judged.Function(glue), stack: stack, report: StackReport.Fit(At(item: self.item, span: span))))
+        None => {}
+    }
+    let reference = mut lo.func_ref(mut fx, id: glue)
+    return mut fx.b.func_addr(PTR, func_ref: reference)
+} Body.dropping
 
 /// Writes the captures of a closure into its environment: the address of a captured place,
 /// or the value of a captured value.

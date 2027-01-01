@@ -36,8 +36,12 @@ pub const RAISE: i64 = 1;
 pub const COPY: i64 = 2;
 
 /// The bytes of a task closure's environment before its captures: the address of the walk
-/// moving them, zero when moving them does nothing.
-pub const ENV_HEADER: u64 = 8;
+/// moving them, zero when moving them does nothing, then at `ENV_DROP` that of the glue
+/// releasing those it owns, `NOTHING_DROPPED` when releasing them does nothing, and zero when one
+/// is linear, which only the closure's code consumes.
+pub const ENV_HEADER: u64 = 16;
+pub const ENV_DROP: u64 = 8;
+pub const NOTHING_DROPPED: u64 = 1;
 
 impl Lowering<'_, '_> {
     /// Whether moving a value of a type into another domain's reach does anything.
@@ -267,6 +271,29 @@ pub fn captures(
     });
     let reference = lo.func_ref(fx, glue);
     fx.b.ins().func_addr(PTR, reference)
+}
+
+/// The glue releasing the owned captures of a task closure whose code never runs, each of a type
+/// at an offset of its environment; none when releasing them does nothing.
+pub fn dropping(lo: &mut Lowering, closure: Instance, captures: Vec<(Ty, u64)>) -> Option<FuncId> {
+    let captures: Vec<(Ty, u64)> = captures
+        .into_iter()
+        .filter(|(ty, _)| lo.needs_release(ty))
+        .collect();
+    if captures.is_empty() {
+        return None;
+    }
+    let signature = super::supplied::tasks::record_signature();
+    Some(
+        lo.glue_function(Glue::Dropping(closure), signature, move |lo, fx| {
+            let params = fx.entry();
+            for (ty, offset) in &captures {
+                let at = fx.offset(params[0], *offset);
+                lo.release(fx, ty, at);
+            }
+            fx.b.ins().return_(&[]);
+        }),
+    )
 }
 
 fn walker(lo: &mut Lowering, ty: &Ty) -> FuncId {

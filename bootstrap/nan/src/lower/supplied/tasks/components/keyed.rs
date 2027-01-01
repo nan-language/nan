@@ -17,7 +17,7 @@ use super::super::super::super::runtime::{Routine, report};
 use super::super::super::super::{Glue, Lowering};
 use super::super::super::Supply;
 use super::super::super::mem::lists::fn_param;
-use super::super::scopes::start_task;
+use super::super::scopes::{self, start_task};
 use super::{entry, intake, keys, reference, runner, status, unreference, wake_waiter};
 use crate::check::reversibility::{Class, KINDS};
 use crate::check::ty::{Arg, Const};
@@ -117,35 +117,9 @@ pub fn spawn(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     supply.done(lo, fx);
 }
 
-/// Runs `visit` on the node of each keyed task of a runner not ended. The caller holds the lock.
-fn each_keyed(
-    lo: &mut Lowering,
-    fx: &mut Fx,
-    record: Value,
-    mut visit: impl FnMut(&mut Lowering, &mut Fx, Value),
-) {
-    let first = fx.load(PTR, record, runner::KEYED);
-    fx.repeat(&[first], |fx, state| {
-        let node = state[0];
-        let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, node, 0);
-        let next = fx.choose_in(
-            lo,
-            present,
-            &[PTR],
-            |lo, fx| {
-                let next = fx.load(PTR, node, node::NEXT);
-                visit(lo, fx, node);
-                vec![next]
-            },
-            |_, fx| vec![fx.ptr(0)],
-        );
-        (present, next)
-    });
-}
-
 /// Supersedes a key: every outbox of the key goes stale, the posts waiting through them leave
-/// the intake and every keyed task of the key still running is cancelled. The caller holds the
-/// lock.
+/// the intake, every keyed task of the key still running is cancelled and a held one dropped. The
+/// caller holds the lock.
 pub fn supersede_key(lo: &mut Lowering, fx: &mut Fx, record: Value, key: Value) {
     let node = keys::take(lo, fx, record, key);
     let found = fx.b.ins().icmp_imm_s(IntCC::NotEqual, node, 0);
@@ -182,8 +156,8 @@ pub fn supersede_key(lo: &mut Lowering, fx: &mut Fx, record: Value, key: Value) 
     });
 }
 
-/// Supersedes one keyed task: its outbox goes stale and the task is cancelled unless it has
-/// ended, in which case its node is freed. The caller holds the lock.
+/// Supersedes one keyed task: its outbox goes stale and the task is cancelled, and dropped when
+/// it is held, unless it has ended, in which case its node is freed. The caller holds the lock.
 fn supersede_node(lo: &mut Lowering, fx: &mut Fx, node: Value) {
     let one = fx.ptr(1);
     fx.store(one, node, node::SUPERSEDED);
@@ -202,6 +176,12 @@ fn supersede_node(lo: &mut Lowering, fx: &mut Fx, node: Value) {
         |lo, fx| {
             let task_region = fx.load(PTR, node, node::REGION);
             lo.call_routine(fx, Routine::Cancel, &[task_region]);
+            let held = is_held(fx, node);
+            fx.when(held, |fx| {
+                let started = fx.load(PTR, node, node::TASK);
+                scopes::drop_closure(lo, fx, started);
+                start_node(lo, fx, node);
+            });
             Vec::new()
         },
     );
@@ -225,15 +205,9 @@ fn store_class(lo: &mut Lowering, fx: &mut Fx, class: Class, node: Value) {
     lo.store_held(fx, at, held, &reversibility);
 }
 
-/// Supersedes the key of every keyed task of a runner and starts each held one, which that
-/// cancellation then reaches. The caller holds the lock.
+/// Supersedes the key of every keyed task of a runner. The caller holds the lock.
 pub fn supersede_all(lo: &mut Lowering, fx: &mut Fx, record: Value) {
     keys::drain(lo, fx, record, supersede_node);
-    each_keyed(lo, fx, record, |lo, fx, node| {
-        let held = fx.load(PTR, node, node::HELD);
-        let held = fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0);
-        fx.when(held, |fx| start_node(lo, fx, node));
-    });
 }
 
 /// Starts the held keyed tasks of a stepper's record in the order of their spawns, giving how
@@ -249,8 +223,7 @@ pub fn start_held(lo: &mut Lowering, fx: &mut Fx, record: Value) -> Value {
             present,
             &[PTR, PTR],
             |lo, fx| {
-                let held = fx.load(PTR, current, node::HELD);
-                let held = fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0);
+                let held = is_held(fx, current);
                 fx.when(held, |fx| start_node(lo, fx, current));
                 let started = fx.b.ins().uextend(PTR, held);
                 let count = fx.b.ins().iadd(count, started);
@@ -280,17 +253,14 @@ fn last_node(fx: &mut Fx, record: Value) -> Value {
     })[0]
 }
 
-/// Whether a node's keyed task is held and its key not superseded.
-fn waiting(fx: &mut Fx, node: Value) -> Value {
+/// Whether a node's keyed task is held.
+fn is_held(fx: &mut Fx, node: Value) -> Value {
     let held = fx.load(PTR, node, node::HELD);
-    let held = fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0);
-    let superseded = fx.load(PTR, node, node::SUPERSEDED);
-    let current = fx.b.ins().icmp_imm_s(IntCC::Equal, superseded, 0);
-    fx.b.ins().band(held, current)
+    fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0)
 }
 
-/// The node of the `index`-th keyed task of a runner held under a key not superseded, in the
-/// order of their spawns, zero for none.
+/// The node of the `index`-th held keyed task of a runner, in the order of their spawns, zero for
+/// none.
 pub fn nth_held(fx: &mut Fx, record: Value, index: Value) -> Value {
     let last = last_node(fx, record);
     let zero = fx.ptr(0);
@@ -303,12 +273,12 @@ pub fn nth_held(fx: &mut Fx, record: Value, index: Value) -> Value {
             going,
             &[PTR, PTR, PTR],
             |fx| {
-                let waiting = waiting(fx, current);
+                let held = is_held(fx, current);
                 let reached = fx.b.ins().icmp(IntCC::Equal, count, index);
-                let hit = fx.b.ins().band(waiting, reached);
+                let hit = fx.b.ins().band(held, reached);
                 let zero = fx.ptr(0);
                 let found = fx.b.ins().select(hit, current, zero);
-                let counted = fx.b.ins().uextend(PTR, waiting);
+                let counted = fx.b.ins().uextend(PTR, held);
                 let count = fx.b.ins().iadd(count, counted);
                 vec![fx.load(PTR, current, node::PREVIOUS), count, found]
             },
@@ -318,7 +288,7 @@ pub fn nth_held(fx: &mut Fx, record: Value, index: Value) -> Value {
     })[2]
 }
 
-/// The node of a runner's keyed task held under `key` not superseded, zero for none.
+/// The node of a runner's keyed task held under `key`, zero for none.
 pub fn held_keyed(fx: &mut Fx, record: Value, key: Value) -> Value {
     let first = fx.load(PTR, record, runner::KEYED);
     let zero = fx.ptr(0);
@@ -331,10 +301,10 @@ pub fn held_keyed(fx: &mut Fx, record: Value, key: Value) -> Value {
             going,
             &[PTR, PTR],
             |fx| {
-                let waiting = waiting(fx, current);
+                let held = is_held(fx, current);
                 let node_key = fx.load(PTR, current, node::KEY);
                 let same = fx.b.ins().icmp(IntCC::Equal, node_key, key);
-                let hit = fx.b.ins().band(waiting, same);
+                let hit = fx.b.ins().band(held, same);
                 let zero = fx.ptr(0);
                 let found = fx.b.ins().select(hit, current, zero);
                 vec![fx.load(PTR, current, node::NEXT), found]
@@ -357,8 +327,7 @@ pub fn oldest_held(fx: &mut Fx, record: Value) -> Value {
             present,
             &[PTR, PTR],
             |fx| {
-                let held = fx.load(PTR, node, node::HELD);
-                let held = fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0);
+                let held = is_held(fx, node);
                 let found = fx.b.ins().select(held, node, found);
                 vec![fx.load(PTR, node, node::NEXT), found]
             },

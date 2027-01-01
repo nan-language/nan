@@ -11,8 +11,14 @@ const TRANSFER_RAISE: i64 = 1
 const TRANSFER_COPY: i64 = 2
 
 /// The bytes of a task closure's environment before its captures: the address of the walk
-/// moving them, zero when moving them does nothing.
-const ENV_HEADER: u64 = 8
+/// moving them, zero when moving them does nothing, then at `ENV_DROP` that of the glue
+/// releasing those it owns, `NOTHING_DROPPED` when releasing them does nothing, and zero when one
+/// is linear, which only the closure's code consumes.
+const ENV_HEADER: u64 = 16
+
+const ENV_DROP: u64 = 8
+
+const NOTHING_DROPPED: u64 = 1
 
 /// An owned capture of a task closure: its type and its offset in the closure's environment.
 struct Capture derives Copy {
@@ -233,6 +239,29 @@ fn transfer_widen(mut fx: Fx, reach_at: clif::Value, to: clif::Value) -> clif::V
     })
     return widened[0]
 } transfer_widen
+
+/// The glue releasing the owned captures of a task closure whose code never runs, each of a type
+/// at an offset of its environment; none when releasing them does nothing.
+fn transfer_dropping(mut lo: Lowering, take closure: Instance, captures: Slice[Capture]) -> Option[object::FuncId] {
+    var released = mem::List[Capture].empty(lo.alloc)
+    for capture in captures {
+        if mut lo.needs_release(capture.ty) {
+            mut released.push(capture)
+        }
+    }
+    if released.len() == 0 {
+        return None
+    }
+    return Some(mut lo.glue_function(Glue.Dropping(take closure), signature: record_signature(lo.alloc), build: fn(mut glue_lo: Lowering, mut glue_fx: Fx) {
+        let incoming = mut glue_fx.entry()
+        expect incoming.len() > 0
+        for capture in released {
+            let at = mut glue_fx.offset(incoming[0], offset: capture.offset)
+            mut glue_lo.release(mut glue_fx, ty: capture.ty, address: at)
+        }
+        mut glue_fx.b.ret(mem::List[clif::Value].empty(glue_fx.alloc).view())
+    }))
+} transfer_dropping
 
 /// The address of the walk moving the owned captures of a task closure, each of a type at an
 /// offset of its environment; zero when moving them does nothing.

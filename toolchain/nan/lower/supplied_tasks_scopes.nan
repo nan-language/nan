@@ -627,6 +627,56 @@ fn scopes_entry_glue(mut lo: Lowering, fn_ty: ty::FnTy) -> object::FuncId {
     })
 } scopes_entry_glue
 
+/// Makes a new task that no thread runs yet release what its closure captured in place of running
+/// its code, unless the closure owns a linear value, which only its code consumes.
+fn drop_closure(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
+    let env = mut fx.load(PTR, addr: record, offset: TASK_ENV)
+    let named = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: env, y: 0)
+    let droppable = mut fx.choose(named, results: Array[clif::Type, 1].filled(clif::Type.Int8).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        var yes = mem::List[clif::Value].empty(fx1.alloc)
+        mut yes.push(mut fx1.int(clif::Type.Int8, value: 1))
+        return yes
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let dropping = mut fx1.load(PTR, addr: env, offset: ENV_DROP)
+        var known = mem::List[clif::Value].empty(fx1.alloc)
+        mut known.push(mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: dropping, y: 0))
+        return known
+    })
+    expect droppable.len() == 1
+    mut fx.if_true(droppable[0], then: fn[mut lo](mut fx1: Fx) {
+        let glue_id = dropped_glue(mut lo)
+        let reference = mut lo.func_ref(mut fx1, id: glue_id)
+        let glue = mut fx1.b.func_addr(PTR, func_ref: reference)
+        mut fx1.store(glue, addr: record, offset: TASK_GLUE)
+    })
+} drop_closure
+
+/// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure: it
+/// records the outcome of a failure that holds nothing.
+fn dropped_glue(mut lo: Lowering) -> object::FuncId {
+    return mut lo.glue_function(Glue.Dropped, signature: record_signature(lo.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
+        let params = mut fx1.entry()
+        expect params.len() > 0
+        let record = params[0]
+        let owned = mut lo1.own_extended(mut fx1)
+        let env = mut fx1.load(PTR, addr: record, offset: TASK_ENV)
+        let captured = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: env, y: 0)
+        mut fx1.if_true(captured, then: fn[mut lo1](mut fx2: Fx) {
+            let dropping = mut fx2.load(PTR, addr: env, offset: ENV_DROP)
+            let releases = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: dropping, y: i64.fit(NOTHING_DROPPED))
+            mut fx2.if_true(releases, then: fn[mut lo1](mut fx3: Fx) {
+                let inst = mut lo1.call_code(mut fx3, signature: record_signature(lo1.alloc), code: dropping, args: Array[clif::Value, 1].filled(env).view(), stack: None)
+                mut fx3.classify(inst, kind: StackKind.Usable)
+            })
+        })
+        let failed = mut fx1.ptr(2)
+        mut fx1.store(failed, addr: record, offset: TASK_OUTCOME)
+        mut lo1.disown_extended(mut fx1, previous: owned)
+        discard mut lo1.call_routine(mut fx1, routine: Routine.HeldFree, args: Array[clif::Value, 1].filled(env).view())
+        mut fx1.b.ret(mem::List[clif::Value].empty(fx1.alloc).view())
+    })
+} dropped_glue
+
 /// Spawns a scope's child running a `task fn` value: its join handle, which is its record.
 fn spawn_child(mut lo: Lowering, mut fx: Fx, scope_record: clif::Value, child: clif::Value, child_ty: ty::FnTy, scope_fails: Option[ty::Ty], stack: Option[clif::Value]) -> clif::Value {
     let cell = mut fx.load(PTR, addr: scope_record, offset: SCOPES_SCOPE_EXECUTOR)

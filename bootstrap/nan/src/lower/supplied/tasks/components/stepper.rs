@@ -116,7 +116,6 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             )[0];
             fx.when(present, |fx| {
                 keyed::supersede_key(lo, fx, record, key);
-                keyed::start_node(lo, fx, node);
             });
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             seeded::scheduling_point(lo, fx);
@@ -149,11 +148,9 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             lo.call_routine(fx, Routine::Lock, &[lock]);
             let node = keyed::held_keyed(fx, record, key);
             let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, node, 0);
-            fx.when(present, |fx| {
-                if member == "drop_held" {
-                    keyed::supersede_key(lo, fx, record, key);
-                }
-                keyed::start_node(lo, fx, node);
+            fx.when(present, |fx| match member {
+                "drop_held" => keyed::supersede_key(lo, fx, record, key),
+                _ => keyed::start_node(lo, fx, node),
             });
             lo.call_routine(fx, Routine::Unlock, &[lock]);
             seeded::scheduling_point(lo, fx);
@@ -426,7 +423,7 @@ fn wait(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, record: Value, until_id
 }
 
 /// Closes a stepper: its intake stops, its posts failing as closed and its other messages
-/// released, every key is superseded and every held keyed task started.
+/// released, and every key is superseded.
 fn close(lo: &mut Lowering, fx: &mut Fx, record: Value, message: &Ty) {
     intake::stop(lo, fx, record, message);
     let lock = fx.offset(record, runner::LOCK);

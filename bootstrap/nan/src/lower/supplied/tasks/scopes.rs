@@ -16,7 +16,7 @@ use super::super::super::runtime::regions::{self, region};
 use super::super::super::runtime::tasks::{self, flag, task};
 use super::super::super::runtime::{Routine, report, tables};
 use super::super::super::stack::{Family, Kind};
-use super::super::super::{Glue, Lowering};
+use super::super::super::{Glue, Lowering, transfer};
 use super::super::Supply;
 use super::super::mem::lists::fn_param;
 use crate::check::ty::{FnTy, Ty};
@@ -560,6 +560,55 @@ fn entry_glue(lo: &mut Lowering, fn_ty: &FnTy) -> FuncId {
             fx.b.ins().return_(&[]);
         },
     )
+}
+
+/// Makes a new task that no thread runs yet release what its closure captured in place of running
+/// its code, unless the closure owns a linear value, which only its code consumes.
+pub fn drop_closure(lo: &mut Lowering, fx: &mut Fx, record: Value) {
+    let env = fx.load(PTR, record, task::ENV);
+    let named = fx.b.ins().icmp_imm_s(IntCC::Equal, env, 0);
+    let droppable = fx.choose(
+        named,
+        &[types::I8],
+        |fx| vec![fx.int(types::I8, 1)],
+        |fx| {
+            let dropping = fx.load(PTR, env, transfer::ENV_DROP);
+            vec![fx.b.ins().icmp_imm_s(IntCC::NotEqual, dropping, 0)]
+        },
+    )[0];
+    fx.when(droppable, |fx| {
+        let glue = dropped_glue(lo);
+        let glue = lo.func_ref(fx, glue);
+        let glue = fx.b.ins().func_addr(PTR, glue);
+        fx.store(glue, record, task::GLUE);
+    });
+}
+
+/// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure: it
+/// records the outcome of a failure that holds nothing.
+fn dropped_glue(lo: &mut Lowering) -> FuncId {
+    lo.glue_function(Glue::Dropped, super::record_signature(), |lo, fx| {
+        let params = fx.entry();
+        let record = params[0];
+        let owned = lo.own_extended(fx);
+        let env = fx.load(PTR, record, task::ENV);
+        let captured = fx.b.ins().icmp_imm_s(IntCC::NotEqual, env, 0);
+        fx.when(captured, |fx| {
+            let dropping = fx.load(PTR, env, transfer::ENV_DROP);
+            let releases =
+                fx.b.ins()
+                    .icmp_imm_s(IntCC::NotEqual, dropping, transfer::NOTHING_DROPPED as i64);
+            fx.when(releases, |fx| {
+                let call = lo.call_code(fx, super::record_signature(), dropping, &[env], None);
+                fx.classify(call, Kind::Usable);
+            });
+        });
+        let failed = fx.ptr(2);
+        fx.store(failed, record, task::OUTCOME);
+        lo.disown_extended(fx, owned);
+        lo.call_routine(fx, Routine::HeldFree, &[env]);
+        fx.b.ins().return_(&[]);
+    })
 }
 
 /// Spawns a scope's child running a `task fn` value: its join handle, which is its record.

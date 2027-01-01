@@ -10,11 +10,12 @@ use super::body::{Body, Held};
 use super::fx::PTR;
 use super::layout::{Field, Shape};
 use super::types::Wrap;
-use super::{Instance, trap};
+use super::{Instance, stack, trap};
+use crate::check::props::Property;
 use crate::check::sig::{KEPT, SigKind};
 use crate::check::ty::{Arg, Const, Ty};
 use crate::nir::{
-    BlockId, Constant, FnRef, NTy, Operand, Payload, Place, Role, Value, is_variant_step,
+    BlockId, Constant, FnRef, NTy, Operand, Payload, Place, Role, Span, Value, is_variant_step,
 };
 use crate::syntax::ast::Mode;
 
@@ -619,6 +620,7 @@ impl Body<'_, '_, '_, '_> {
             .function(Role::Closure, index)
             .expect("a closure function");
         let task = function.closure.as_ref().is_some_and(|head| head.task);
+        let own_stack = function.closure.as_ref().and_then(|head| head.limits.stack);
         let subst = self.subst.clone();
         let types: Vec<NTy> = function
             .types
@@ -657,10 +659,11 @@ impl Body<'_, '_, '_, '_> {
                 .filter(|(param, _)| param.mode == Mode::Take)
                 .map(|(param, offset)| (types[param.value.0 as usize].ty().clone(), *offset))
                 .collect();
+            let dropping = self.dropping(&instance, owned.clone(), (own_stack, function.span));
+            self.fx.store(dropping, env, super::transfer::ENV_DROP);
             let walk = super::transfer::captures(self.lo, self.fx, instance.clone(), owned);
             self.fx.store(walk, env, 0);
         }
-        let own_stack = function.closure.as_ref().and_then(|head| head.limits.stack);
         let code_id = self.lo.instance(instance);
         if task {
             self.lo.entry_stack(code_id, own_stack);
@@ -672,6 +675,37 @@ impl Body<'_, '_, '_, '_> {
         self.fx.store(code, slot, 0);
         self.fx.store(env, slot, 8);
         Held::Address(slot)
+    }
+
+    /// What the environment of a task closure written at a span holds at `ENV_DROP` for its owned
+    /// captures, whose release fits the `stack N` of the closure's own limits.
+    fn dropping(
+        &mut self,
+        closure: &Instance,
+        owned: Vec<(Ty, u64)>,
+        (limit, span): (Option<u64>, Span),
+    ) -> IrValue {
+        if owned
+            .iter()
+            .any(|(ty, _)| self.lo.ck.has(ty, Property::Linear))
+        {
+            return self.fx.ptr(0);
+        }
+        let Some(glue) = super::transfer::dropping(self.lo, closure.clone(), owned) else {
+            return self.fx.ptr(super::transfer::NOTHING_DROPPED);
+        };
+        if let Some(limit) = limit {
+            self.lo.demands.push(stack::Demand {
+                judged: stack::Judged::Function(glue),
+                stack: limit,
+                report: stack::Report::Fit(stack::At {
+                    item: self.item,
+                    span,
+                }),
+            });
+        }
+        let glue = self.lo.func_ref(self.fx, glue);
+        self.fx.b.ins().func_addr(PTR, glue)
     }
 
     /// How a value holds a wrapped part, none when it holds none.

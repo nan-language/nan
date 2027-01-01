@@ -886,6 +886,21 @@ struct Lingered {
 
 impl Linger: Component[Lingered, ProbeMessage]
 
+/// A component that spawns under key 1 a task adding 1 to `ran`, and under key 2 one adding 10
+/// whose closure owns a linear value.
+struct Spender derives Encode {
+} Spender
+
+struct Spent {
+    ran: mem::Shared[core::atomic::AtomicU64]
+} Spent
+
+linear struct Ticket {
+    ran: mem::Shared[core::atomic::AtomicU64]
+} Ticket
+
+impl Spender: Component[Spent, ProbeMessage]
+
 /// A component spawning a keyed task under each key it is sent, which posts the key, and
 /// cancelling the task of each key it is told to, adding up the keys posted.
 struct Keyring derives Encode {
@@ -1474,6 +1489,22 @@ fn Linger.on(mut self, take message: ProbeMessage, mut env: Lingered, mut cx: Cx
         discard slept
     })
 } Linger.on
+
+fn Spender.start(mut env: Spent) -> Spender = Spender()
+
+fn Spender.on(mut self, take message: ProbeMessage, mut env: Spent, mut cx: Cx[ProbeMessage]) {
+    let ran = env.ran.share()
+    mut cx.spawn(key: 1, run: fn[take ran](out: Outbox[ProbeMessage]) fails task::Cancelled uses wait {
+        discard ran.contents().fetch_add(1)
+        discard attempt await out.post(ProbeMessage.Count)
+    })
+    let ticket = Ticket(ran: env.ran.share())
+    mut cx.spawn(key: 2, run: fn[take ticket](out: Outbox[ProbeMessage]) fails task::Cancelled uses wait {
+        let Ticket(ran: spent) = ticket
+        discard spent.contents().fetch_add(10)
+        discard attempt await out.post(ProbeMessage.Count)
+    })
+} Spender.on
 
 fn Keyring.start(mut env: ProbeEnv) -> Keyring = Keyring(posted: 0, keys: 0)
 
@@ -2256,7 +2287,7 @@ test superseded_held_task_posts_nothing for Stepper.ready {
     let idle = stepper.idle()
     undefer stepper
     let last = try await take stepper.end()
-    expect started == 1 and not waiting and idle
+    expect started == 0 and not waiting and idle
     expect last.state.handled == 0
 } superseded_held_task_posts_nothing
 
@@ -2394,6 +2425,23 @@ test held_keyed_tasks_drop_one_at_a_time for Stepper.drop_held {
     discard try await take stepper.end()
     expect dropped and not again and left.len() == 1 and left[0].key == 2
 } held_keyed_tasks_drop_one_at_a_time
+
+test dropped_keyed_tasks_release_what_they_took for Stepper.drop_held {
+    let world = testing::world()
+    let ran = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    var stepper = try Stepper[Spender, Spent, ProbeMessage].start(Spent(ran: ran.share()), exec: world.exec, alloc: world.alloc)
+    defer take stepper.abandon()
+    mut stepper.deliver(ProbeMessage.Count)
+    discard mut stepper.drop_held(1)
+    try await world.clock.sleep(1)
+    let dropped = ran.contents().load()
+    mut stepper.deliver(ProbeMessage.Count)
+    undefer stepper
+    discard try await take stepper.end()
+    let ended = ran.contents().load()
+    let alone = ran.is_unique()
+    expect dropped == 0 and ended == 20 and alone
+} dropped_keyed_tasks_release_what_they_took
 
 test held_keyed_tasks_state_the_class_of_their_code for Stepper.held {
     let world = testing::world()

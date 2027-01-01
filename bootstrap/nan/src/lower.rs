@@ -217,6 +217,11 @@ pub enum Glue {
     /// Moves the captures of a task closure, the closure function's instance, into another
     /// domain's reach.
     Captures(Instance),
+    /// Releases the captures a task closure, the closure function's instance, owns, in place of
+    /// its code.
+    Dropping(Instance),
+    /// Runs in place of a task's entry when its closure is dropped: releases what it captured.
+    Dropped,
     /// Calls a hook of a kernel policy of a type.
     Policy(machine::schedule::Hook, Ty),
     /// Calls, for a function type, the target its gate record names.
@@ -231,7 +236,7 @@ impl Glue {
     /// The family of glues support routines call through addresses that the glue is of.
     fn family(&self) -> Option<stack::Family> {
         match self {
-            Glue::Entry(_) => Some(stack::Family::Task),
+            Glue::Entry(_) | Glue::Dropped => Some(stack::Family::Task),
             Glue::ChildEnd(..) | Glue::RaceEnd | Glue::DomainEnd => Some(stack::Family::End),
             Glue::ChildDone
             | Glue::RaceDone

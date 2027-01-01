@@ -112,31 +112,9 @@ fn components_spawn(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     supply.done(mut lo, mut fx)
 } components_spawn
 
-/// Runs `visit` on the node of each keyed task of a runner not ended. The caller holds the lock.
-fn each_keyed(mut lo: Lowering, mut fx: Fx, record: clif::Value, visit: fn(mut lo: Lowering, mut fx: Fx, node: clif::Value)) {
-    let first_keyed = mut fx.load(PTR, addr: record, offset: RUNNER_KEYED)
-    discard mut fx.repeat(Array[clif::Value, 1].filled(first_keyed).view(), body: fn[mut lo](mut fx1: Fx, walk_state: Slice[clif::Value]) -> Pass {
-        expect walk_state.len() == 1
-        let node = walk_state[0]
-        let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: node, y: 0)
-        let next = mut fx1.choose_in(mut lo, condition: present, results: Array[clif::Type, 1].filled(PTR).view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            let after_node = mut fx2.load(PTR, addr: node, offset: KEYED_NEXT)
-            visit(mut lo2, fx: mut fx2, node)
-            var stepped = mem::List[clif::Value].empty(fx2.alloc)
-            mut stepped.push(after_node)
-            return stepped
-        }, otherwise: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            var ended = mem::List[clif::Value].empty(fx2.alloc)
-            mut ended.push(mut fx2.ptr(0))
-            return ended
-        })
-        return Pass(again: present, next: take next)
-    })
-} each_keyed
-
 /// Supersedes a key: every outbox of the key goes stale, the posts waiting through them leave
-/// the intake and every keyed task of the key still running is cancelled. The caller holds the
-/// lock.
+/// the intake, every keyed task of the key still running is cancelled and a held one dropped. The
+/// caller holds the lock.
 fn supersede_key(mut lo: Lowering, mut fx: Fx, record: clif::Value, key: clif::Value) {
     let keyed_node = keys_take(mut lo, mut fx, record, key)
     let found = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: keyed_node, y: 0)
@@ -176,8 +154,8 @@ fn supersede_key(mut lo: Lowering, mut fx: Fx, record: clif::Value, key: clif::V
     })
 } supersede_key
 
-/// Supersedes one keyed task: its outbox goes stale and the task is cancelled unless it has
-/// ended, in which case its node is freed. The caller holds the lock.
+/// Supersedes one keyed task: its outbox goes stale and the task is cancelled, and dropped when
+/// it is held, unless it has ended, in which case its node is freed. The caller holds the lock.
 fn supersede_node(mut lo: Lowering, mut fx: Fx, node: clif::Value) {
     let one = mut fx.ptr(1)
     mut fx.store(one, addr: node, offset: KEYED_SUPERSEDED)
@@ -191,22 +169,20 @@ fn supersede_node(mut lo: Lowering, mut fx: Fx, node: clif::Value) {
     }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
         let task_region = mut fx1.load(PTR, addr: node, offset: KEYED_REGION)
         discard mut lo1.call_routine(mut fx1, routine: Routine.Cancel, args: Array[clif::Value, 1].filled(task_region).view())
+        let held = node_held(mut fx1, node)
+        mut fx1.if_true(held, then: fn[mut lo1](mut fx2: Fx) {
+            let started = mut fx2.load(PTR, addr: node, offset: KEYED_TASK)
+            drop_closure(mut lo1, fx: mut fx2, record: started)
+            start_node(mut lo1, fx: mut fx2, node)
+        })
         return mem::List[clif::Value].empty(fx1.alloc)
     })
 } supersede_node
 
-/// Supersedes the key of every keyed task of a runner and starts each held one, which that
-/// cancellation then reaches. The caller holds the lock.
+/// Supersedes the key of every keyed task of a runner. The caller holds the lock.
 fn supersede_all(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
     keys_drain(mut lo, mut fx, record, visit: fn(mut lo1: Lowering, mut fx1: Fx, node: clif::Value) {
         supersede_node(mut lo1, fx: mut fx1, node)
-    })
-    each_keyed(mut lo, mut fx, record, visit: fn(mut lo1: Lowering, mut fx1: Fx, node: clif::Value) {
-        let held_word = mut fx1.load(PTR, addr: node, offset: KEYED_HELD)
-        let held = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: held_word, y: 0)
-        mut fx1.if_true(held, then: fn[mut lo1](mut fx2: Fx) {
-            start_node(mut lo1, fx: mut fx2, node)
-        })
     })
 } supersede_all
 
@@ -224,8 +200,7 @@ fn start_held(mut lo: Lowering, mut fx: Fx, record: clif::Value) -> clif::Value 
         let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: current, y: 0)
         var results = Array[clif::Type, 2].filled(PTR)
         let next = mut fx1.choose_in(mut lo, condition: present, results: results.view(), then: fn(mut lo2: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            let held_word = mut fx2.load(PTR, addr: current, offset: KEYED_HELD)
-            let held = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: held_word, y: 0)
+            let held = node_held(mut fx2, node: current)
             mut fx2.if_true(held, then: fn[mut lo2](mut fx3: Fx) {
                 start_node(mut lo2, fx: mut fx3, node: current)
             })
@@ -303,17 +278,14 @@ fn last_node(mut fx: Fx, record: clif::Value) -> clif::Value {
     return found[0]
 } last_node
 
-/// Whether a node's keyed task is held and its key not superseded.
-fn keyed_waiting(mut fx: Fx, node: clif::Value) -> clif::Value {
+/// Whether a node's keyed task is held.
+fn node_held(mut fx: Fx, node: clif::Value) -> clif::Value {
     let held_word = mut fx.load(PTR, addr: node, offset: KEYED_HELD)
-    let held = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: held_word, y: 0)
-    let superseded = mut fx.load(PTR, addr: node, offset: KEYED_SUPERSEDED)
-    let current = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: superseded, y: 0)
-    return mut fx.b.band(held, y: current)
-} keyed_waiting
+    return mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: held_word, y: 0)
+} node_held
 
-/// The node of the `index`-th keyed task of a runner held under a key not superseded, in the
-/// order of their spawns, zero for none.
+/// The node of the `index`-th held keyed task of a runner, in the order of their spawns, zero for
+/// none.
 fn nth_held(mut fx: Fx, record: clif::Value, index: clif::Value) -> clif::Value {
     let last = last_node(mut fx, record)
     let zero = mut fx.ptr(0)
@@ -327,12 +299,12 @@ fn nth_held(mut fx: Fx, record: clif::Value, index: clif::Value) -> clif::Value 
         let missing = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: found, y: 0)
         let going = mut fx1.b.band(present, y: missing)
         let next = mut fx1.choose(going, results: Array[clif::Type, 3].filled(PTR).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
-            let waiting = keyed_waiting(mut fx2, node: current)
+            let held = node_held(mut fx2, node: current)
             let reached = mut fx2.b.icmp(clif::IntCC.Equal, x: count, y: index)
-            let hit = mut fx2.b.band(waiting, y: reached)
+            let hit = mut fx2.b.band(held, y: reached)
             let none = mut fx2.ptr(0)
             let chosen = mut fx2.b.select(hit, x: current, y: none)
-            let counted = mut fx2.b.uextend(PTR, x: waiting)
+            let counted = mut fx2.b.uextend(PTR, x: held)
             let more = mut fx2.b.iadd(count, y: counted)
             let previous = mut fx2.load(PTR, addr: current, offset: KEYED_PREVIOUS)
             return fx2.list3(previous, b: more, c: chosen)
@@ -345,7 +317,7 @@ fn nth_held(mut fx: Fx, record: clif::Value, index: clif::Value) -> clif::Value 
     return walked[2]
 } nth_held
 
-/// The node of a runner's keyed task held under `key` not superseded, zero for none.
+/// The node of a runner's keyed task held under `key`, zero for none.
 fn held_keyed(mut fx: Fx, record: clif::Value, key: clif::Value) -> clif::Value {
     let head = mut fx.load(PTR, addr: record, offset: RUNNER_KEYED)
     let zero = mut fx.ptr(0)
@@ -358,10 +330,10 @@ fn held_keyed(mut fx: Fx, record: clif::Value, key: clif::Value) -> clif::Value 
         let missing = mut fx1.b.icmp_imm_s(clif::IntCC.Equal, x: found, y: 0)
         let going = mut fx1.b.band(present, y: missing)
         let next = mut fx1.choose(going, results: Array[clif::Type, 2].filled(PTR).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
-            let waiting = keyed_waiting(mut fx2, node: current)
+            let held = node_held(mut fx2, node: current)
             let node_key = mut fx2.load(PTR, addr: current, offset: KEYED_KEY)
             let same = mut fx2.b.icmp(clif::IntCC.Equal, x: node_key, y: key)
-            let hit = mut fx2.b.band(waiting, y: same)
+            let hit = mut fx2.b.band(held, y: same)
             let none = mut fx2.ptr(0)
             let chosen = mut fx2.b.select(hit, x: current, y: none)
             let following = mut fx2.load(PTR, addr: current, offset: KEYED_NEXT)
@@ -388,8 +360,7 @@ fn oldest_held(mut fx: Fx, record: clif::Value) -> clif::Value {
         let kept = walk_state[1]
         let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: node, y: 0)
         let moved = mut fx1.choose(present, results: Array[clif::Type, 2].filled(PTR).view(), then: fn(mut fx2: Fx) -> mem::List[clif::Value] {
-            let held_word = mut fx2.load(PTR, addr: node, offset: KEYED_HELD)
-            let held = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: held_word, y: 0)
+            let held = node_held(mut fx2, node)
             let chosen = mut fx2.b.select(held, x: node, y: kept)
             var stepped = mem::List[clif::Value].empty(fx2.alloc)
             mut stepped.push(mut fx2.load(PTR, addr: node, offset: KEYED_NEXT))

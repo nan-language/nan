@@ -288,7 +288,6 @@ pub fn write(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
 
 /// `sys::net::Conn.close`: its peer reads the bytes left, then nothing.
 pub fn close(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
-    cancellation_point(lo, fx, supply);
     let record = held(lo, fx, supply.param(0).address());
     end(lo, fx, record, ended::CLOSED);
 }

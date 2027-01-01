@@ -15,6 +15,7 @@ use super::super::call::{Called, Invoked};
 use super::super::fx::{Fx, PTR};
 use super::super::runtime::{Routine, holdings, tables};
 use super::Supply;
+use super::sims::cancellation_point;
 use super::sys::{checked_text, fail_with, new_view, view};
 use crate::check::db::ItemId;
 use crate::check::sig::SigKind;
@@ -128,6 +129,7 @@ pub fn fs(
     capability: Value,
     kind: (Value, Value),
 ) {
+    cancellation_point(lo, fx, supply);
     let member = supply.member();
     let (prefix, prefix_len) = checked_text(lo, fx, supply, capability);
     let paths = if member == "rename" { 2 } else { 1 };
@@ -180,6 +182,7 @@ pub fn net(
     capability: Value,
     kind: (Value, Value),
 ) {
+    cancellation_point(lo, fx, supply);
     let (args, release) = match supply.member() {
         "listen" => (vec![supply.param(1)], "release"),
         _ => (vec![supply.param(1), supply.param(2)], "reset"),
@@ -231,8 +234,8 @@ fn ret_resource(
     supply.done(lo, fx);
 }
 
-/// An operation of a file, listener or connection a kind serves, through the record its holding
-/// holds; `close` and `abandon` release the record, whether or not the kind's call fails.
+/// An operation of a file, listener or connection a kind serves, other than `abandon`, through
+/// the record its holding holds; `close` releases the record, whether or not the kind's call fails.
 pub fn resource(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, address: Value) {
     let holding = fx.load(PTR, address, 8);
     let served = fx.load(PTR, holding, holdings::holding::PAYLOAD);
@@ -247,12 +250,10 @@ pub fn resource(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, address: Value)
         _ => "NetService",
     };
     let member = supply.member();
+    if member != "close" {
+        cancellation_point(lo, fx, supply);
+    }
     match member {
-        "abandon" => {
-            release(lo, fx, served);
-            lo.call_routine(fx, Routine::Unhold, &[holding]);
-            supply.done(lo, fx);
-        }
         "close" => {
             let called = call(lo, fx, interface, member, kind, &[number]);
             lo.record_free(fx, served);

@@ -499,6 +499,7 @@ fn clock(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
                 _ => supply.param(1).scalar(),
             };
             fx.when(served, |fx| {
+                sims::cancellation_point(lo, fx, supply);
                 let args = [Held::Scalar(ns)];
                 let called =
                     served::call(lo, fx, "ClockService", "sleep_ns", (service, table), &args);
@@ -752,6 +753,7 @@ fn stdio(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
 /// Calls the method of the kind serving a `Stdio` entry that the operation names, its failure
 /// becoming the operation's, a count read past `buf`'s length counting as that length.
 fn stdio_service(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, words: &[Value; 4]) {
+    sims::cancellation_point(lo, fx, supply);
     let member = supply.member();
     let kind = (words[0], words[1]);
     let called = served::call(lo, fx, "StdioService", member, kind, &[supply.param(1)]);
@@ -767,7 +769,8 @@ fn stdio_service(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, words: &[Value
 
 /// An operation of a `Runner`: the method of its name of the kind serving it, its failure
 /// becoming the operation's. The resource `put_resource` takes is released when the runner is
-/// stale, and the one `resource` or `take_resource` gives passes to the calling task's domain.
+/// stale or the call cancelled, and the one `resource` or `take_resource` gives passes to the
+/// calling task's domain.
 fn runner(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let member = supply.member();
     let capability = supply.param(0).address();
@@ -776,6 +779,13 @@ fn runner(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     } else {
         checked(lo, fx, supply, capability)
     };
+    match member {
+        "call" | "resource" | "take_resource" => sims::cancellation_point(lo, fx, supply),
+        "put_resource" => sims::cancellation_point_releasing(lo, fx, supply, |lo, fx| {
+            release_held(lo, fx, supply)
+        }),
+        _ => {}
+    }
     let kind = (words[0], words[1]);
     let called = served::call(lo, fx, "RunnerService", member, kind, &supply.params[1..]);
     supply.forward_failure(lo, fx, &called);
@@ -802,11 +812,16 @@ fn checked_releasing(
     let (live, words) = tables::snapshot(lo, fx, handle);
     let stale = fx.b.ins().bxor_imm_s(live, 1);
     fx.when(stale, |fx| {
-        let held = lo.std_ty("sys", "Held", Vec::new());
-        lo.release(fx, &held, supply.param(2).address());
+        release_held(lo, fx, supply);
         fail_with(lo, fx, supply, "Revoked");
     });
     words
+}
+
+/// Releases the `sys::Held` that `put_resource` takes.
+fn release_held(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
+    let held = lo.std_ty("sys", "Held", Vec::new());
+    lo.release(fx, &held, supply.param(2).address());
 }
 
 /// Whether the state words of a `Log`, `Random` or `Stdio` entry are a served entry's, which
@@ -816,13 +831,21 @@ fn served_entry(fx: &mut Fx, words: &[Value; 4]) -> Value {
 }
 
 /// The operations of files, listeners and connections, through the entry each was opened by;
-/// a release completes whether or not that entry is revoked. A machine's runtime has only those
-/// a kind serves.
+/// a release completes whether or not that entry is revoked, and a cancelled `close` abandons its
+/// connection. A machine's runtime has only those a kind serves.
 fn resource(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let address = supply.param(0).address();
     let member = supply.member();
-    if !matches!(member, "abandon" | "close") {
-        check(lo, fx, supply, address);
+    match member {
+        "abandon" => {
+            abandon(lo, fx, address);
+            supply.done(lo, fx);
+            return;
+        }
+        "close" => {
+            sims::cancellation_point_releasing(lo, fx, supply, |lo, fx| abandon(lo, fx, address))
+        }
+        _ => check(lo, fx, supply, address),
     }
     if lo.kernel() {
         served::resource(lo, fx, supply, address);
@@ -831,19 +854,6 @@ fn resource(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let served = is_served(fx, address);
     fx.when(served, |fx| served::resource(lo, fx, supply, address));
     let descriptor = Held::Scalar(descriptor(fx, address));
-    if member == "abandon" {
-        if lo.seeded() {
-            let holding = fx.offset(address, 8);
-            let payload = holdings::payload(fx, holding);
-            sims::abandon(lo, fx, payload);
-        } else {
-            lo.platform_call(fx, "conn_abandon", &[descriptor]);
-        }
-        let holding = fx.load(PTR, address, 8);
-        lo.call_routine(fx, Routine::Unhold, &[holding]);
-        supply.done(lo, fx);
-        return;
-    }
     let owner = supply.path.rsplit_once('.').map_or("", |(owner, _)| owner);
     if lo.seeded() {
         match (owner, member) {
@@ -905,6 +915,50 @@ fn resource(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     });
 }
 
+/// Abandons the connection at an address: its peer is reset.
+fn abandon(lo: &mut Lowering, fx: &mut Fx, address: Value) {
+    release_through(lo, fx, address, |lo, fx, payload| {
+        if lo.seeded() {
+            sims::abandon(lo, fx, payload);
+        } else {
+            let descriptor = fx.b.ins().ireduce(types::I32, payload);
+            lo.platform_call(fx, "conn_abandon", &[Held::Scalar(descriptor)]);
+        }
+    });
+}
+
+/// Releases the resource at an address and its holding: through the kind serving it, or by `given`
+/// on the holding's payload for one the platform or a sim gave.
+fn release_through(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    address: Value,
+    given: impl FnOnce(&mut Lowering, &mut Fx, Value),
+) {
+    let holding = fx.offset(address, 8);
+    let payload = holdings::payload(fx, holding);
+    if lo.kernel() {
+        served::release(lo, fx, payload);
+    } else {
+        let served = is_served(fx, address);
+        fx.choose_in(
+            lo,
+            served,
+            &[],
+            |lo, fx| {
+                served::release(lo, fx, payload);
+                Vec::new()
+            },
+            |lo, fx| {
+                given(lo, fx, payload);
+                Vec::new()
+            },
+        );
+    }
+    let holding = fx.load(PTR, address, 8);
+    lo.call_routine(fx, Routine::Unhold, &[holding]);
+}
+
 /// Whether the resource at an address is one a kind serves.
 fn is_served(fx: &mut Fx, address: Value) -> Value {
     let holding = fx.load(PTR, address, 8);
@@ -917,34 +971,14 @@ fn is_served(fx: &mut Fx, address: Value) -> Value {
 pub fn release(lo: &mut Lowering, fx: &mut Fx, path: &str, _ty: &Ty, address: Value) -> bool {
     match path {
         "sys::fs::File" | "sys::net::Listener" => {
-            let holding = fx.offset(address, 8);
-            let payload = holdings::payload(fx, holding);
-            if lo.kernel() {
-                served::release(lo, fx, payload);
-            } else {
-                let served = is_served(fx, address);
-                fx.choose_in(
-                    lo,
-                    served,
-                    &[],
-                    |lo, fx| {
-                        served::release(lo, fx, payload);
-                        Vec::new()
-                    },
-                    |lo, fx| {
-                        match lo.seeded() {
-                            true => sims::release(lo, fx, payload),
-                            false => {
-                                let descriptor = fx.b.ins().ireduce(types::I32, payload);
-                                lo.platform_call(fx, "release", &[Held::Scalar(descriptor)]);
-                            }
-                        }
-                        Vec::new()
-                    },
-                );
-            }
-            let holding = fx.load(PTR, address, 8);
-            lo.call_routine(fx, Routine::Unhold, &[holding]);
+            release_through(lo, fx, address, |lo, fx, payload| {
+                if lo.seeded() {
+                    sims::release(lo, fx, payload);
+                } else {
+                    let descriptor = fx.b.ins().ireduce(types::I32, payload);
+                    lo.platform_call(fx, "release", &[Held::Scalar(descriptor)]);
+                }
+            });
             true
         }
         _ => false,

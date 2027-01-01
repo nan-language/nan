@@ -31406,6 +31406,28 @@ const TEXT_SYS_NET_NET: Str =
     \\    expect reset
     \\} abandon_resets_the_peer
     \\
+    \\test cancelled_close_resets_the_peer for Conn.close {
+    \\    let world = testing::world()
+    \\    let loopback = world.net
+    \\    var listener = try await loopback.listen(4_100)
+    \\    var closed = true
+    \\    try await task::scope(world.exec, body: fn[mut closed](s: task::Scope) fails NetError uses wait {
+    \\        let conn = try await loopback.connect("localhost", port: 4_100)
+    \\        s.cancel()
+    \\        let outcome = attempt await take conn.close()
+    \\        closed = outcome.is_ok()
+    \\    })
+    \\    var server = try await mut listener.accept()
+    \\    defer take server.abandon()
+    \\    var buf = Untrusted.of(Array[u8, 4].filled(0))
+    \\    let read = attempt await mut server.read(mut buf.view_mut())
+    \\    let reset = match read {
+    \\        Err(NetError.Reset) => true
+    \\        else => false
+    \\    }
+    \\    expect not closed and reset
+    \\} cancelled_close_resets_the_peer
+    \\
 
 const TEXT_SYS_PACKAGE: Str =
     \\//! The sys capabilities, revocation, domains and components.
@@ -32536,7 +32558,8 @@ const TEXT_SYS_SYS: Str =
     \\    return entries
     \\} Shelf.list
     \\
-    \\/// Connections named by the length of their host or by their port, a line counting every call.
+    \\/// Connections named by the length of their host or by their port, a line counting every call, a
+    \\/// reset as a hundred.
     \\struct Line {
     \\} Line
     \\
@@ -32582,7 +32605,7 @@ const TEXT_SYS_SYS: Str =
     \\} Line.close
     \\
     \\fn Line.reset(self, conn: u64) limits stack 4_096 {
-    \\    self.counted()
+    \\    discard reach(self, body: fn(state: core::atomic::AtomicU64, record: u64) => state.fetch_add(100))
     \\} Line.reset
     \\
     \\fn Line.release(self, listener: u64) limits stack 4_096 {
@@ -34723,6 +34746,40 @@ const TEXT_SYS_SYS: Str =
     \\    expect written.is_ok() and closed and counted == Some(3)
     \\} served_streams_call_their_kind
     \\
+    \\test cancelled_sleeps_call_no_kind for Clock.served {
+    \\    let world = testing::world()
+    \\    let minter = tallies(0, alloc: world.alloc)
+    \\    defer take minter.close()
+    \\    let counter = minter.mint(0)
+    \\    let clock = try Clock.served(minter.mint(0))
+    \\    var slept = true
+    \\    try await task::scope(world.exec, body: fn[mut slept](s: task::Scope) fails task::Cancelled uses wait {
+    \\        s.cancel()
+    \\        let outcome = attempt await clock.sleep_ns(5)
+    \\        slept = outcome.is_ok()
+    \\    })
+    \\    let reached = reach(counter, body: tally_count)
+    \\    expect not slept
+    \\    expect reached == Some(0)
+    \\} cancelled_sleeps_call_no_kind
+    \\
+    \\test cancelled_writes_call_no_kind for Stdio.served {
+    \\    let world = testing::world()
+    \\    let minter = tallies(0, alloc: world.alloc)
+    \\    defer take minter.close()
+    \\    let counter = minter.mint(0)
+    \\    let stdio = try Stdio.served(minter.mint(0))
+    \\    var written = true
+    \\    try await task::scope(world.exec, body: fn[mut written](s: task::Scope) fails task::Cancelled uses wait {
+    \\        s.cancel()
+    \\        let outcome = attempt await stdio.write_out(b"abc")
+    \\        written = outcome.is_ok()
+    \\    })
+    \\    let reached = reach(counter, body: tally_count)
+    \\    expect not written
+    \\    expect reached == Some(0)
+    \\} cancelled_writes_call_no_kind
+    \\
     \\/// Whether a file opened through `fs` reads 4 bytes into 4 and is 10 bytes long, the file
     \\/// released before it returns.
     \\fn reads_back(fs: Fs, path: Str) -> bool fails fs::FsError uses wait {
@@ -34772,6 +34829,24 @@ const TEXT_SYS_SYS: Str =
     \\    expect joined and kind == fs::Kind.Directory and listed.len() == 1 and listed[0].name.as_str() == "docs/notes"
     \\} served_files_call_their_kind
     \\
+    \\test cancelled_file_operations_call_no_kind for Fs.served {
+    \\    let world = testing::world()
+    \\    let minter = shelves(world.alloc)
+    \\    defer take minter.close()
+    \\    let fs = try Fs.served(minter.mint(0))
+    \\    let file = try await fs.open("notes")
+    \\    var opened = true
+    \\    var measured = true
+    \\    try await task::scope(world.exec, body: fn[mut opened, mut measured](s: task::Scope) fails task::Cancelled uses wait {
+    \\        s.cancel()
+    \\        let again = attempt await fs.open("notes")
+    \\        opened = again.is_ok()
+    \\        let len = attempt await file.byte_len()
+    \\        measured = len.is_ok()
+    \\    })
+    \\    expect not opened and not measured
+    \\} cancelled_file_operations_call_no_kind
+    \\
     \\/// Whether `net` denies a connection to `host`, abandoning one it opens.
     \\fn denies_host(net: Net, host: Str) -> bool fails task::Cancelled uses wait {
     \\    let outcome = attempt await net.connect(host, port: 7)
@@ -34813,8 +34888,28 @@ const TEXT_SYS_SYS: Str =
     \\        Err(net::NetError.Denied) => true
     \\        else => false
     \\    }
-    \\    expect elsewhere and refused and calls == Some(6)
+    \\    expect elsewhere and refused and calls == Some(105)
     \\} served_networks_call_their_kind
+    \\
+    \\test cancelled_connections_are_reset_by_their_kind for Net.served {
+    \\    let world = testing::world()
+    \\    let minter = lines(world.alloc)
+    \\    defer take minter.close()
+    \\    let counter = minter.mint(0)
+    \\    let net = try Net.served(minter.mint(0))
+    \\    var acted = true
+    \\    try await task::scope(world.exec, body: fn[mut acted](s: task::Scope) fails net::NetError uses wait {
+    \\        var conn = try await net.connect("host", port: 7)
+    \\        s.cancel()
+    \\        let listened = attempt await net.listen(80)
+    \\        let written = attempt await mut conn.write(b"abc")
+    \\        let closed = attempt await take conn.close()
+    \\        acted = listened.is_ok() or written.is_ok() or closed.is_ok()
+    \\    })
+    \\    let reached = reach(counter, body: tally_count)
+    \\    expect not acted
+    \\    expect reached == Some(101)
+    \\} cancelled_connections_are_reset_by_their_kind
     \\
     \\test denied_runners_refuse_every_operation for Runner.denied {
     \\    let world = testing::world()
@@ -34972,6 +35067,30 @@ const TEXT_SYS_SYS: Str =
     \\    }
     \\    expect released == Some(1)
     \\} stale_runners_release_what_is_put
+    \\
+    \\test cancelled_runner_operations_call_no_kind for Runner.served {
+    \\    let world = testing::world()
+    \\    let shelf = shelves(world.alloc)
+    \\    defer take shelf.close()
+    \\    let shelved = shelf.mint(0)
+    \\    let fs = try Fs.served(shelved)
+    \\    let minter = boards(mem::Map[u64, Held].empty(world.alloc), alloc: world.alloc)
+    \\    defer take minter.close()
+    \\    let counter = minter.mint(0)
+    \\    let runner = try Runner.served(minter.mint(0))
+    \\    var acted = true
+    \\    try await task::scope(world.exec, body: fn[mut acted](s: task::Scope) fails fs::FsError uses wait {
+    \\        let file = try await fs.open("note")
+    \\        s.cancel()
+    \\        let put = attempt await runner.put_resource(1, resource: take file.held())
+    \\        let lent = attempt await runner.resource(1)
+    \\        acted = put.is_ok() or lent.is_ok()
+    \\    })
+    \\    let released = reach(shelved, body: tally_count)
+    \\    let reached = reach(counter, body: board_count)
+    \\    expect not acted and released == Some(1)
+    \\    expect reached == Some(0)
+    \\} cancelled_runner_operations_call_no_kind
     \\
     \\test taken_resources_settle_with_their_taker for Runner.take_resource {
     \\    let world = testing::world()

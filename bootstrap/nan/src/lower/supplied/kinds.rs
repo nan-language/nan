@@ -19,6 +19,7 @@ use super::codecs::protocols::handle;
 use super::mem::lists::fn_param;
 use super::mem::stores::{contents_at, new_shared, release_shared, transfer_shared};
 use super::served;
+use super::sims;
 use super::sys::fail_with;
 use crate::check::ty::{Ty, no_args};
 
@@ -103,6 +104,9 @@ fn crossed_operation(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let refused = fx.b.ins().icmp_imm_s(IntCC::Equal, table, 0);
     fx.when(refused, |fx| fail_with(lo, fx, supply, "Refused"));
     let member = supply.member();
+    if member == "call" {
+        sims::cancellation_point(lo, fx, supply);
+    }
     let called = served::call(
         lo,
         fx,

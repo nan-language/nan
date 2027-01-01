@@ -343,11 +343,26 @@ pub fn fail_cancelled(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
 }
 
 /// Fails an operation with the cancellation of its failure type when its call is cancelled at
-/// its start: the cancellation point of an operation its sim decides at once.
+/// its start: the cancellation point of an operation its sim decides at once or a kind's method
+/// makes.
 pub fn cancellation_point(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
+    cancellation_point_releasing(lo, fx, supply, |_, _| {});
+}
+
+/// The cancellation point of an operation that took a value, which `release` releases before the
+/// operation fails.
+pub fn cancellation_point_releasing(
+    lo: &mut Lowering,
+    fx: &mut Fx,
+    supply: &Supply,
+    release: impl FnOnce(&mut Lowering, &mut Fx),
+) {
     let early = super::tasks::origin(lo, fx);
     let cancelled = fx.b.ins().icmp_imm_s(IntCC::NotEqual, early, 0);
-    fx.when(cancelled, |fx| fail_cancelled(lo, fx, supply));
+    fx.when(cancelled, |fx| {
+        release(lo, fx);
+        fail_cancelled(lo, fx, supply);
+    });
 }
 
 /// Writes byte ranges to the test trace as one entry.

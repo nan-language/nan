@@ -531,6 +531,7 @@ fn sys_clock(mut lo: Lowering, mut fx: Fx, supply: Supply) {
                 supply.param(1).scalar_value()
             }
             mut fx.if_true(served, then: fn[mut lo](mut fx1: Fx) {
+                cancellation_point(mut lo, fx: mut fx1, supply)
                 let called = served_call(mut lo, fx: mut fx1, interface_name: "ClockService", method: "sleep_ns", kind, args: Array[Held, 1].filled(Held.Scalar(ns)).view())
                 supply.forward_failure(mut lo, fx: mut fx1, called)
                 supply.done(mut lo, fx: mut fx1)
@@ -791,6 +792,7 @@ fn sys_stdio(mut lo: Lowering, mut fx: Fx, supply: Supply) {
 /// Calls the method of the kind serving a `Stdio` entry that the operation names, its failure
 /// becoming the operation's, a count read past `buf`'s length counting as that length.
 fn sys_stdio_service(mut lo: Lowering, mut fx: Fx, supply: Supply, words: Array[clif::Value, 4]) {
+    cancellation_point(mut lo, mut fx, supply)
     let member = supply.member()
     let kind = ServingKind(service: words[0], table: words[1])
     let called = served_call(mut lo, mut fx, interface_name: "StdioService", method: member, kind, args: Array[Held, 1].filled(supply.param(1)).view())
@@ -806,7 +808,8 @@ fn sys_stdio_service(mut lo: Lowering, mut fx: Fx, supply: Supply, words: Array[
 
 /// An operation of a `Runner`: the method of its name of the kind serving it, its failure
 /// becoming the operation's. The resource `put_resource` takes is released when the runner is
-/// stale, and the one `resource` or `take_resource` gives passes to the calling task's domain.
+/// stale or the call cancelled, and the one `resource` or `take_resource` gives passes to the
+/// calling task's domain.
 fn sys_runner(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let member = supply.member()
     let capability = supply.param(0).address_value()
@@ -814,6 +817,13 @@ fn sys_runner(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         sys_checked_releasing(mut lo, mut fx, supply, capability)
     } else {
         sys_checked(mut lo, mut fx, supply, capability)
+    }
+    match member {
+        "call" or "resource" or "take_resource" => cancellation_point(mut lo, mut fx, supply)
+        "put_resource" => cancellation_point_releasing(mut lo, mut fx, supply, release: fn(mut lo1: Lowering, mut fx1: Fx) {
+            sys_release_held(mut lo1, fx: mut fx1, supply)
+        })
+        else => {}
     }
     let kind = ServingKind(service: words[0], table: words[1])
     var args = mem::List[Held].empty(lo.alloc)
@@ -839,12 +849,17 @@ fn sys_checked_releasing(mut lo: Lowering, mut fx: Fx, supply: Supply, capabilit
     let taken = snapshot(mut lo, mut fx, handle)
     let stale = mut fx.b.bxor_imm_s(taken.live, y: 1)
     mut fx.if_true(stale, then: fn[mut lo](mut fx1: Fx) {
-        let held = lo.std_ty("sys", type_name: "Held", args: mem::List[ty::Ty].empty(lo.alloc))
-        mut lo.release(mut fx1, ty: held, address: supply.param(2).address_value())
+        sys_release_held(mut lo, fx: mut fx1, supply)
         fail_with(mut lo, fx: mut fx1, supply, variant: "Revoked")
     })
     return taken.words
 } sys_checked_releasing
+
+/// Releases the `sys::Held` that `put_resource` takes.
+fn sys_release_held(mut lo: Lowering, mut fx: Fx, supply: Supply) {
+    let held = lo.std_ty("sys", type_name: "Held", args: mem::List[ty::Ty].empty(lo.alloc))
+    mut lo.release(mut fx, ty: held, address: supply.param(2).address_value())
+} sys_release_held
 
 /// Whether the state words of a `Log`, `Random` or `Stdio` entry are a served entry's, which
 /// names a method table where others hold zero.
@@ -853,13 +868,21 @@ fn sys_served_entry(mut fx: Fx, words: Array[clif::Value, 4]) -> clif::Value {
 } sys_served_entry
 
 /// The operations of files, listeners and connections, through the entry each was opened by;
-/// a release completes whether or not that entry is revoked. A machine's runtime has only those
-/// a kind serves.
+/// a release completes whether or not that entry is revoked, and a cancelled `close` abandons its
+/// connection. A machine's runtime has only those a kind serves.
 fn resource(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let address = supply.param(0).address_value()
     let member = supply.member()
-    if member != "abandon" and member != "close" {
-        sys_check(mut lo, mut fx, supply, capability: address)
+    match member {
+        "abandon" => {
+            sys_abandon(mut lo, mut fx, address)
+            supply.done(mut lo, mut fx)
+            return
+        }
+        "close" => cancellation_point_releasing(mut lo, mut fx, supply, release: fn(mut lo1: Lowering, mut fx1: Fx) {
+            sys_abandon(mut lo1, fx: mut fx1, address)
+        })
+        else => sys_check(mut lo, mut fx, supply, capability: address)
     }
     if lo.kernel() {
         served_resource(mut lo, mut fx, supply, address)
@@ -870,19 +893,6 @@ fn resource(mut lo: Lowering, mut fx: Fx, supply: Supply) {
         served_resource(mut lo, fx: mut fx1, supply, address)
     })
     let descriptor = Held.Scalar(sys_descriptor(mut fx, address))
-    if member == "abandon" {
-        if lo.seeded() {
-            let held_at = mut fx.offset(address, offset: 8)
-            let payload = holdings_payload(mut fx, address: held_at)
-            sims_abandon(mut lo, mut fx, index: payload)
-        } else {
-            discard mut lo.platform_call(mut fx, name: "conn_abandon", args: Array[Held, 1].filled(descriptor).view())
-        }
-        let holding = mut fx.load(PTR, addr: address, offset: 8)
-        discard mut lo.call_routine(mut fx, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
-        supply.done(mut lo, mut fx)
-        return
-    }
     let path = supply.path.as_str()
     let Some(owner) = path.slice_bytes(0, end: check::last_dot(path).value_or(0)) else {
         expect false
@@ -959,6 +969,39 @@ fn resource_sim(mut lo: Lowering, mut fx: Fx, supply: Supply, owner: Str, member
     }
 } resource_sim
 
+/// Abandons the connection at an address: its peer is reset.
+fn sys_abandon(mut lo: Lowering, mut fx: Fx, address: clif::Value) {
+    release_through(mut lo, mut fx, address, given: fn(mut lo1: Lowering, mut fx1: Fx, payload: clif::Value) {
+        if lo1.seeded() {
+            sims_abandon(mut lo1, fx: mut fx1, index: payload)
+        } else {
+            let descriptor = mut fx1.b.ireduce(clif::Type.Int32, x: payload)
+            discard mut lo1.platform_call(mut fx1, name: "conn_abandon", args: Array[Held, 1].filled(Held.Scalar(descriptor)).view())
+        }
+    })
+} sys_abandon
+
+/// Releases the resource at an address and its holding: through the kind serving it, or by `given`
+/// on the holding's payload for one the platform or a sim gave.
+fn release_through(mut lo: Lowering, mut fx: Fx, address: clif::Value, given: fn(mut lo: Lowering, mut fx: Fx, payload: clif::Value)) {
+    let held_at = mut fx.offset(address, offset: 8)
+    let payload = holdings_payload(mut fx, address: held_at)
+    if lo.kernel() {
+        served_release(mut lo, mut fx, record: payload)
+    } else {
+        let served = sys_is_served(mut fx, address)
+        discard mut fx.choose_in(mut lo, condition: served, results: mem::List[clif::Type].empty(lo.alloc).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+            served_release(mut lo1, fx: mut fx1, record: payload)
+            return mem::List[clif::Value].empty(fx1.alloc)
+        }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
+            given(mut lo1, fx: mut fx1, payload)
+            return mem::List[clif::Value].empty(fx1.alloc)
+        })
+    }
+    let holding = mut fx.load(PTR, addr: address, offset: 8)
+    discard mut lo.call_routine(mut fx, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
+} release_through
+
 /// Whether the resource at an address is one a kind serves.
 fn sys_is_served(mut fx: Fx, address: clif::Value) -> clif::Value {
     let holding = mut fx.load(PTR, addr: address, offset: 8)
@@ -971,27 +1014,14 @@ fn sys_release(mut lo: Lowering, mut fx: Fx, owner_path: Str, ty: ty::Ty, addres
     if owner_path != "sys::fs::File" and owner_path != "sys::net::Listener" {
         return false
     }
-    let held_at = mut fx.offset(address, offset: 8)
-    let payload = holdings_payload(mut fx, address: held_at)
-    if lo.kernel() {
-        served_release(mut lo, mut fx, record: payload)
-    } else {
-        let served = sys_is_served(mut fx, address)
-        discard mut fx.choose_in(mut lo, condition: served, results: mem::List[clif::Type].empty(lo.alloc).view(), then: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-            served_release(mut lo1, fx: mut fx1, record: payload)
-            return mem::List[clif::Value].empty(fx1.alloc)
-        }, otherwise: fn(mut lo1: Lowering, mut fx1: Fx) -> mem::List[clif::Value] {
-            if lo1.seeded() {
-                sims_release(mut lo1, fx: mut fx1, index: payload)
-            } else {
-                let descriptor = mut fx1.b.ireduce(clif::Type.Int32, x: payload)
-                discard mut lo1.platform_call(mut fx1, name: "release", args: Array[Held, 1].filled(Held.Scalar(descriptor)).view())
-            }
-            return mem::List[clif::Value].empty(fx1.alloc)
-        })
-    }
-    let holding = mut fx.load(PTR, addr: address, offset: 8)
-    discard mut lo.call_routine(mut fx, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
+    release_through(mut lo, mut fx, address, given: fn(mut lo1: Lowering, mut fx1: Fx, payload: clif::Value) {
+        if lo1.seeded() {
+            sims_release(mut lo1, fx: mut fx1, index: payload)
+        } else {
+            let descriptor = mut fx1.b.ireduce(clif::Type.Int32, x: payload)
+            discard mut lo1.platform_call(mut fx1, name: "release", args: Array[Held, 1].filled(Held.Scalar(descriptor)).view())
+        }
+    })
     return true
 } sys_release
 

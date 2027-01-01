@@ -584,6 +584,28 @@ pub fn drop_closure(lo: &mut Lowering, fx: &mut Fx, record: Value) {
     });
 }
 
+/// Releases what a `task fn` value of a type held at an address captured, and its environment,
+/// without starting a task, on a stack with the room its task's would have; nothing when it owns a
+/// linear value, which only its code consumes.
+pub fn release_closure(lo: &mut Lowering, fx: &mut Fx, fn_ty: &FnTy, function: Value) {
+    let env = fx.load(PTR, function, 8);
+    let captures = fx.b.ins().icmp_imm_s(IntCC::NotEqual, env, 0);
+    fx.when(captures, |fx| {
+        let dropping = fx.load(PTR, env, transfer::ENV_DROP);
+        let droppable = fx.b.ins().icmp_imm_s(IntCC::NotEqual, dropping, 0);
+        fx.when(droppable, |fx| {
+            let releases =
+                fx.b.ins()
+                    .icmp_imm_s(IntCC::NotEqual, dropping, transfer::NOTHING_DROPPED as i64);
+            fx.when(releases, |fx| {
+                let signature = super::record_signature();
+                lo.call_with_room(fx, signature, dropping, &[env], super::stack_size(fn_ty));
+            });
+            lo.call_routine(fx, Routine::HeldFree, &[env]);
+        });
+    });
+}
+
 /// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure.
 fn dropped_glue(lo: &mut Lowering) -> FuncId {
     lo.glue_function(Glue::Dropped, super::record_signature(), |lo, fx| {
@@ -873,6 +895,9 @@ fn race_call(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let (live, [cell, _, _, _]) = super::executor(lo, fx, supply.param(0).address());
     let stale = fx.b.ins().bxor_imm_s(live, 1);
     fx.when(stale, |fx| {
+        for index in [1, 2] {
+            release_closure(lo, fx, &task_ty, supply.param(index).address());
+        }
         let none = fx.ptr(0);
         super::fail_cancelled(lo, fx, supply, none);
     });

@@ -651,6 +651,25 @@ fn drop_closure(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
     })
 } drop_closure
 
+/// Releases what a `task fn` value of a type held at an address captured, and its environment,
+/// without starting a task, on a stack with the room its task's would have; nothing when it owns a
+/// linear value, which only its code consumes.
+fn release_closure(mut lo: Lowering, mut fx: Fx, fn_ty: ty::FnTy, function: clif::Value) {
+    let env = mut fx.load(PTR, addr: function, offset: 8)
+    let captures = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: env, y: 0)
+    mut fx.if_true(captures, then: fn[mut lo](mut fx1: Fx) {
+        let dropping = mut fx1.load(PTR, addr: env, offset: ENV_DROP)
+        let droppable = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: dropping, y: 0)
+        mut fx1.if_true(droppable, then: fn[mut lo](mut fx2: Fx) {
+            let releases = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: dropping, y: i64.fit(NOTHING_DROPPED))
+            mut fx2.if_true(releases, then: fn[mut lo](mut fx3: Fx) {
+                discard mut lo.call_with_room(mut fx3, signature: record_signature(lo.alloc), code: dropping, args: Array[clif::Value, 1].filled(env).view(), stack: stack_size(fn_ty))
+            })
+            discard mut lo.call_routine(mut fx2, routine: Routine.HeldFree, args: Array[clif::Value, 1].filled(env).view())
+        })
+    })
+} release_closure
+
 /// The glue a task starts with in place of its entry's once `drop_closure` dropped its closure.
 fn dropped_glue(mut lo: Lowering) -> object::FuncId {
     return mut lo.glue_function(Glue.Dropped, signature: record_signature(lo.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
@@ -937,6 +956,9 @@ fn race_call(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let executor = tasks_executor(mut lo, mut fx, address: supply.param(0).address_value())
     let stale = mut fx.b.bxor_imm_s(executor.live, y: 1)
     mut fx.if_true(stale, then: fn[mut lo](mut fx1: Fx) {
+        for index in 1..<3usize {
+            release_closure(mut lo, fx: mut fx1, fn_ty: task_ty, function: supply.param(index).address_value())
+        }
         let none = mut fx1.ptr(0)
         tasks_fail_cancelled(mut lo, fx: mut fx1, supply, origin: none)
     })

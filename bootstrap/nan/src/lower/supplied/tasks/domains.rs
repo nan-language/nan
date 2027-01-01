@@ -170,6 +170,7 @@ fn run(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, sized: bool, through: bo
     let (live, _) = super::executor(lo, fx, supply.param(1 + given).address());
     let stale = fx.b.ins().bxor_imm_s(live, 1);
     fx.when(stale, |fx| {
+        scopes::release_closure(lo, fx, &body_ty, supply.param(body).address());
         let none = fx.ptr(0);
         super::fail_cancelled(lo, fx, supply, none);
     });

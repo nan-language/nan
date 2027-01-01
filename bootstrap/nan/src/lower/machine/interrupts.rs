@@ -294,7 +294,7 @@ impl Lowering<'_, '_> {
         };
         let classes = ["Irq", "Trap", "TrapWithCode", "PageFault"];
         let mut bound = Vec::new();
-        for value in self.table_entries(registry) {
+        for (_, value) in self.table_entries(registry) {
             let Val::Struct(_, fields) = &value.value else {
                 continue;
             };
@@ -324,7 +324,7 @@ impl Lowering<'_, '_> {
     /// contributes.
     pub(super) fn preempt_handler(&mut self) -> Option<Instance> {
         let registry = self.ck.db.std_item("hw", "preempt")?;
-        let value = self.table_entries(registry).into_iter().next()?;
+        let (_, value) = self.table_entries(registry).into_iter().next()?;
         let Val::Struct(_, fields) = &value.value else {
             return None;
         };

@@ -51,6 +51,16 @@ fn load_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) -> bool {
             load_unpin(mut lo, mut fx, holding: supply.param(0).scalar_value())
             supply.done(mut lo, mut fx)
         }
+        "sys::load::hold" => {
+            let version = count_on(mut fx, named: supply.param(0).scalar_value(), count: VERSION_READERS, seen: fn(mut fx1: Fx, read: clif::Value) {})
+            supply.ret(mut lo, mut fx, held: Held.Scalar(version))
+        }
+        "sys::load::unhold" => {
+            let readers = mut fx.offset(supply.param(0).scalar_value(), offset: VERSION_READERS)
+            let less = mut fx.int(PTR, value: -1)
+            discard fetch_add(mut fx, address: readers, amount: less)
+            supply.done(mut lo, mut fx)
+        }
         "sys::load::Pin.of" => {
             let count = mut fx.offset(supply.param(0).scalar_value(), offset: TARGET_PINS)
             load_counted(mut lo, mut fx, supply, count)
@@ -224,21 +234,8 @@ fn pin_version(mut lo: Lowering, mut fx: Fx, record: clif::Value) -> clif::Value
     let held_args = fx.list2(pin, b: zero)
     let held = mut lo.call_routine(mut fx, routine: Routine.Hold, args: held_args.view())
     let holding = held[0]
-    let found = mut fx.repeat(Array[clif::Value, 1].filled(zero).view(), body: fn(mut fx1: Fx, current: Slice[clif::Value]) -> Pass {
-        let version = mut fx1.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: record)
-        let readers = mut fx1.offset(version, offset: VERSION_READERS)
-        let one = mut fx1.ptr(1)
-        discard fetch_add(mut fx1, address: readers, amount: one)
-        let again = mut fx1.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: record)
-        let moved = mut fx1.b.icmp(clif::IntCC.NotEqual, x: again, y: version)
-        mut fx1.if_true(moved, then: fn(mut fx2: Fx) {
-            let less = mut fx2.int(PTR, value: -1)
-            discard fetch_add(mut fx2, address: readers, amount: less)
-        })
-        var next = mem::List[clif::Value].empty(fx1.alloc)
-        mut next.push(readers)
-        return Pass(again: moved, next: take next)
-    })
-    mut fx.store(found[0], addr: holding, offset: HOLDING_PAYLOAD)
+    let version = count_on(mut fx, named: record, count: VERSION_READERS, seen: fn(mut fx1: Fx, read: clif::Value) {})
+    let readers = mut fx.offset(version, offset: VERSION_READERS)
+    mut fx.store(readers, addr: holding, offset: HOLDING_PAYLOAD)
     return holding
 } pin_version

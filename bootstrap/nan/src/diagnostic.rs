@@ -420,6 +420,7 @@ codes! {
     RegistryEntryType = "registry.entry-type",
     RegistryGrantNotAlias = "registry.grant-not-alias",
     RegistryKeyType = "registry.key-type",
+    RegistryLoadedEmpty = "registry.loaded-empty",
     RegistryLoadedEntry = "registry.loaded-entry",
     RegistryLoadedField = "registry.loaded-field",
     RegistryNotRegistry = "registry.not-registry",

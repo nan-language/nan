@@ -54,11 +54,12 @@ const MACHINE_VALUES: [&str; 29] = [
 ];
 
 /// The other functions no test or example on the host can call.
-const HOST_UNCALLABLE: [&str; 6] = [
+const HOST_UNCALLABLE: [&str; 7] = [
     "hw::Mmio.map",
     "hw::Ports.map",
     "hw::Idt.of_vectors",
     "hw::Anchor.with",
+    "sys::load::Table.look",
     "sys::load::Table.read",
     "core::Untrusted.inspect",
 ];

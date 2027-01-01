@@ -14,7 +14,7 @@ use super::ty::{Subst, Ty};
 use crate::diagnostic::{Code, Offer};
 use crate::interp::{ConstValue, FnVal, Interpreter, Val};
 use crate::syntax::ast::{self, ItemKind};
-use crate::workspace::{Arch, Authority};
+use crate::workspace::{Arch, Authority, Kind};
 
 /// The primitive capabilities through which code installs functions that outlive the call: the
 /// root grants and IRQ-safe locks, whose devices' interrupt functions run until uninstalled.
@@ -124,9 +124,10 @@ impl Checker<'_> {
     }
 
     /// The rules of a loaded registry's entry type: it holds a function type only as the type of
-    /// one of its fields (`registry.loaded-entry`), and such a field's type demands neither
-    /// `pure` nor `notrap`, has boundary types as its parameters, result and failure, and no
-    /// `mut` parameter of a view type (`registry.loaded-field`).
+    /// one of its fields (`registry.loaded-entry`), and such a field's type does not
+    /// demand `pure`, demands `notrap` only with `terminates` and `noalloc`, has boundary types as
+    /// its parameters, result and failure, and no `mut` parameter of a view type
+    /// (`registry.loaded-field`).
     fn check_loaded_fields(
         &self,
         item: ItemId,
@@ -140,6 +141,7 @@ impl Checker<'_> {
                 Ty::Fn(fn_ty)
                     if fn_ty.limits.pure
                         || fn_ty.limits.notrap
+                            && !(fn_ty.limits.terminates && fn_ty.limits.noalloc)
                         || !self.boundary(&fn_ty.result)
                         || fn_ty
                             .fails
@@ -161,6 +163,37 @@ impl Checker<'_> {
             };
             self.report(item, registry.entry.token, code);
             return;
+        }
+    }
+
+    /// Whether a registry's entry type has a function field whose type demands `notrap`, so that
+    /// its stale gates call the first entry of the registry's table.
+    fn falls_back(&self, registry: ItemId) -> bool {
+        matches!(&self.sig(registry).kind, SigKind::Registry { entry } if !self.bare_fields(entry).is_empty())
+    }
+
+    /// The rule of a program of a bare target, whose bundles may leave gates stale: the table of
+    /// each loaded registry of its closure whose stale gates call its first entry has one
+    /// (`registry.loaded-empty`).
+    fn check_fallbacks(&self, root: PackageId, filled: &BTreeSet<ItemId>) {
+        let Some(manifest) = &self.db.package(root).source.manifest else {
+            return;
+        };
+        if manifest.entry.is_none() || self.db.target.kind() != Some(Kind::Bare) {
+            return;
+        }
+        let empty = std::iter::once(root)
+            .chain(self.dependency_closure(root))
+            .flat_map(|package| &self.db.package(package).modules)
+            .flat_map(|module| &self.db.module(*module).items)
+            .any(|item| {
+                matches!(&self.db.ast(*item).kind, ItemKind::Registry(registry) if registry.loaded)
+                    && !filled.contains(item)
+                    && self.falls_back(*item)
+            });
+        if empty {
+            let path = &self.db.package(root).source.files[0].path;
+            self.report_file(path, manifest.line, Code::RegistryLoadedEmpty);
         }
     }
 
@@ -397,7 +430,8 @@ impl Checker<'_> {
     /// The rules of the tables of a judging root's registries: two admitted contributions to
     /// one registry whose key fields compare `Equal` (`registry.duplicate-key`), or whose values
     /// of a unique field are equal (`registry.duplicate-unique`), each reported for every
-    /// contribution of the set but the one whose canonical path sorts first.
+    /// contribution of the set but the one whose canonical path sorts first; and a table left
+    /// empty whose first entry stale gates would call.
     pub fn check_tables(&self, root: PackageId) {
         let mut admitted: Vec<(String, Contribution)> = self
             .contributions(root)
@@ -407,6 +441,7 @@ impl Checker<'_> {
             .collect();
         admitted.sort_by(|a, b| a.0.cmp(&b.0));
         let registries: BTreeSet<ItemId> = admitted.iter().map(|(_, c)| c.registry).collect();
+        self.check_fallbacks(root, &registries);
         let mut interpreter = Interpreter::new(self);
         for registry in registries {
             let ItemKind::Registry(declared) = &self.db.ast(registry).kind else {

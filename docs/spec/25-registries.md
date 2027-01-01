@@ -374,7 +374,8 @@ pub const PORT_COUNT: usize = ports.len() // error: const.uninterpretable
 A **loaded registry** is a registry whose table a kernel extends while it runs: [loading](24-kernel.md#loading) a bundle adds the entries of its contributions, and unloading it removes them.
 
 - Loading compares key and unique fields itself: the key field of a loaded registry has an integer type, `bool`, `char`, `Str` or `text::Fixed[N]`, any other type being an error (`registry.key-type`), and so has each of its unique fields (`registry.unique-type`). It orders integers, `bool`, `char` and `Str` as their `Ord.cmp` does, by value or, for `Str`, by its bytes and then its length, and a `text::Fixed[N]` as the `Str` it holds.
-- Its entry type holds a function type only as the type of one of its fields (`registry.loaded-entry`). Such a field's type states neither `pure` nor `notrap`, since a call through the field of an unloaded bundle's entry traps ([loading](24-kernel.md#loading)); each of its parameter, result and failure types is a **boundary type**; and none of its `mut` parameters has a view type (`registry.loaded-field`). A boundary type is the unit type, `Never`, a type implementing `core::Encode`, a [capability kind](14-authority.md#capability-kinds), `sys::Outbox[P]` or a primitive capability other than `boot::Machine`, `boot::Kernel`, `boot::Services` and `hw::IrqShared[T]`, through which code installs functions that outlive a call.
+- Its entry type holds a function type only as the type of one of its fields (`registry.loaded-entry`). Such a field's type does not state `pure`, and states `notrap` only with `terminates` and `noalloc`; each of its parameter, result and failure types is a **boundary type**; and none of its `mut` parameters has a view type (`registry.loaded-field`). A boundary type is the unit type, `Never`, a type implementing `core::Encode`, a [capability kind](14-authority.md#capability-kinds), `sys::Outbox[P]` or a primitive capability other than `boot::Machine`, `boot::Kernel`, `boot::Services` and `hw::IrqShared[T]`, through which code installs functions that outlive a call.
+- A field whose type states `notrap` has a **fallback**: the same field of the first entry, in table order, of the table that [Tables](#tables) gives the final build, which a stale gate of the field calls in place of trapping ([loading](24-kernel.md#loading)). A program of a bare target that declares or reaches through its dependencies a loaded registry with such a field, and leaves its table empty, is an error (`registry.loaded-empty`), reported on its `package` line.
 - A path naming a loaded registry is an expression of type `sys::load::Table[E]`, where `E` is the entry type, naming the registry's table. It names a value, never a place, and reading it adds no digest fact.
 - The table's **versions** are the successive sequences of its entries: its first is the table that [Tables](#tables) gives the final build, and loading publishes each later one. A version never changes.
 
@@ -385,11 +386,13 @@ pub open struct Table[E: Any] {
 } Table
 
 pub fn Table.read[T: Any](self, body: fn(entries: Slice[E]) -> T) -> T
+pub fn Table.look[T: Any](self, t: hw::IrqsDisabled, body: fn(entries: Slice[E]) -> T limits notrap, terminates, noalloc) -> T limits notrap, terminates, noalloc
 ```
 
 - `table.read(body)` gives what `body` returns for the entries of the current version, in table order, which the read holds until `body` returns, or until the settlement of its domain when `body` never does. It traps (`trap.exhausted`) when runtime memory cannot record the read. A version a later one replaced is reclaimed once no read holds it ([loading](24-kernel.md#loading)).
+- `table.look(t, body)` is `read` for code that runs with maskable interrupts disabled, as a [policy hook](24-kernel.md#scheduling) does: it holds the version until `body` returns and draws no memory.
 - `sys::load::Table[E]` is a base type: Copy and Send, never linear, a view, Inert or AnyBits.
-- An [interpreter](21-interpreter.md#interpreter) run calling `read` is uninterpretable ([run ends](21-interpreter.md#run-ends)).
+- An [interpreter](21-interpreter.md#interpreter) run calling `read` or `look` is uninterpretable ([run ends](21-interpreter.md#run-ends)).
 
 ```nan
 pub closed struct Driver {
@@ -441,6 +444,32 @@ pub fn weight_of(name: Str) -> u8 {
 ```
 
 ```nan
+pub closed struct Placing {
+    pub id: u8
+    pub cpu: fn(last: u32) -> u32 limits notrap, terminates, noalloc, stack 2_048
+} Placing
+
+pub loaded registry placings: Placing keyed by id
+
+contribute placings staying = Placing(id: 0, cpu: last_cpu)
+
+fn last_cpu(last: u32) -> u32 {
+    return last
+} last_cpu
+
+pub fn placed(t: hw::IrqsDisabled, last: u32) -> u32 limits notrap, terminates, noalloc {
+    let table = placings
+    return table.look(t, body: fn(entries: Slice[Placing]) -> u32 limits notrap, terminates, noalloc {
+        var cpu = last
+        for placing in entries {
+            cpu = (placing.cpu)(last)
+        }
+        return cpu
+    })
+} placed
+```
+
+```nan
 pub closed struct Codec {
     pub tag: f32
     pub decode: fn(byte: u8) -> u8
@@ -465,6 +494,34 @@ pub closed struct Gauge {
 } Gauge
 
 pub loaded registry gauges: Gauge keyed by slot // error: registry.loaded-field
+```
+
+```nan
+// file: ranked/package.nan
+//! A kernel that ranks nothing of its own.
+
+package ranked { // error: registry.loaded-empty
+    language 1
+    targets x86_64-bare
+    entry main
+} ranked
+
+// file: ranked/ranked.nan
+//! Ranks values through the rankings bundles add.
+
+pub closed struct Ranking {
+    pub id: u8
+    pub rank: fn(value: u32) -> u32 limits notrap, terminates, noalloc
+} Ranking
+
+pub loaded registry rankings: Ranking keyed by id
+
+fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
+    discard k.loader()
+    discard rankings
+    loop {
+    }
+} main
 ```
 
 ```nan
@@ -586,6 +643,7 @@ contribute hw::vectors timer = hw::Vector(vector: 0x20, ist: 0, handler: hw::Vec
 | `registry.entry-type` | error | [Registries](#registries) |
 | `registry.grant-not-alias` | error | [Contributors](#contributors) |
 | `registry.key-type` | error | [Registries](#registries), [Loaded registries](#loaded-registries) |
+| `registry.loaded-empty` | error | [Loaded registries](#loaded-registries) |
 | `registry.loaded-entry` | error | [Loaded registries](#loaded-registries) |
 | `registry.loaded-field` | error | [Loaded registries](#loaded-registries) |
 | `registry.not-registry` | error | [Contributions](#contributions), [Contributors](#contributors) |

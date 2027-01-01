@@ -1,6 +1,6 @@
 # 0109. Loading bundles into a running kernel
 
-Status: accepted; exporting the load ABI only for loaded registries superseded by 0116
+Status: accepted; exporting the load ABI only for loaded registries superseded by 0116; fields never promising `notrap` superseded by 0264
 
 ## Context
 

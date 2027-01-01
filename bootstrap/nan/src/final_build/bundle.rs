@@ -283,6 +283,11 @@ pub fn bundle(
         &lowered.frames,
         &lowered.demands,
     ));
+    for (contribution, field) in &lowered.extended {
+        let contribution = checker.db.canonical(*contribution);
+        let reason = format!("{contribution} uses floats or lanes through {field}");
+        diagnostics.push(interface_error(source, &reason));
+    }
     if errors(&diagnostics) {
         return Ok(Build::failed(diagnostics));
     }

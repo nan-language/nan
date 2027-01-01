@@ -1,4 +1,4 @@
-//! Installs a root of its own, finds its interface hash in a bundle, previews the entries of the signed bundle, finding their gates stale, retires another bundle unloaded, loads the signed one, refuses it again, faults writing its code, contains a trap in its domain, replaces and unloads it, loads and unloads a nanos bundle whose scaler computes in floats, finds its domain abandoned, calls a stale gate, reclaims many loads, then traps in its code.
+//! Installs a root of its own, finds its interface hash in a bundle, previews the entries of the signed bundle, finding their gates stale, retires another bundle unloaded, loads the signed one, refuses it again, faults writing its code, contains a trap in its domain, replaces and unloads it, loads and unloads a nanos bundle whose scaler computes in floats, finds its domain abandoned, calls a stale gate, reclaims many loads, its policy's hooks ranking each task through the table's last ranking, and a ranking kept giving the kernel's own once stale, then traps in its code.
 
 registers Uart {
     data: u8 at 0x0 write
@@ -30,6 +30,12 @@ const RECLAIMED: u32 = 50
 contribute greeting::greeters incrementing = greeting::Greeter(id: 1, answer: increment)
 
 contribute greeting::scalers tripling = greeting::Scaler(name: text::Fixed[8].of("triple"), scale: triple)
+
+contribute greeting::rankings adding = greeting::Ranking(id: 1, rank: rank_added)
+
+fn rank_added(value: u32) -> u32 {
+    return value.wrapping_add(100)
+} rank_added
 
 fn increment(value: u32) -> u32 {
     return value + 1
@@ -165,6 +171,35 @@ fn answer_of(id: u32) -> fn(value: u32) -> u32 limits stack 4_096 {
     })
 } answer_of
 
+/// The function of the last ranking of the table.
+fn ranking() -> fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 {
+    let table = greeting::rankings
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 {
+        return table.look(t, body: fn(entries: Slice[greeting::Ranking]) -> fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 {
+            var last: fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 = rank_added
+            for entry in entries {
+                last = entry.rank
+            }
+            return last
+        })
+    })
+} ranking
+
+/// The function of the first ranking a prepared bundle adds.
+fn preview(prepared: sys::load::Prepared) -> fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 {
+    return prepared.entries(greeting::rankings, body: fn(entries: Slice[greeting::Ranking]) -> fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 {
+        return entries[0].rank
+    })
+} preview
+
+/// Writes a line naming the rank 10 has.
+fn ranked(text: Str, rank: fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024) {
+    say(text)
+    say(text: " ")
+    say_number(rank(10))
+    say(text: "\n")
+} ranked
+
 /// The address of the code a live gate calls, through the target record its gate record names.
 fn code_of(answer: fn(value: u32) -> u32 limits stack 4_096) -> u64 {
     let target = target_of(answer)
@@ -261,6 +296,7 @@ fn run(loader: sys::load::Loader, exec: task::Executor, alloc: mem::Alloc) fails
     if target_of(previewed) == 0 {
         say(text: "previewed gates stale\n")
     }
+    ranked(text: "previewed ranks", rank: preview(prepared))
     unverified(loader, bundle: tripler.view(), alloc).retire()
     list(text: "retired")
     let Ok(bundle) = attempt take prepared.load() else {
@@ -269,6 +305,8 @@ fn run(loader: sys::load::Loader, exec: task::Executor, alloc: mem::Alloc) fails
     var loaded = bundle
     list(text: "loaded")
     let held = answer_of(7)
+    let rank = ranking()
+    ranked(text: "loaded ranks", rank)
     match attempt unverified(loader, bundle: doubler.view(), alloc).load() {
         Ok(twice) => {
             take twice.unload()
@@ -307,12 +345,15 @@ fn run(loader: sys::load::Loader, exec: task::Executor, alloc: mem::Alloc) fails
     say(text: "held ")
     say_number(held(3))
     say(text: "\n")
+    ranked(text: "replaced ranks", rank)
     take loaded.unload()
+    ranked(text: "unloaded ranks", rank)
     list(text: "unloaded")
     let Ok(floating) = attempt unverified(loader, bundle: halver.view(), alloc).load() else {
         stop(text: "unloadable\n")
     }
     scaled(text: "scaled")
+    ranked(text: "nanos ranks", rank: ranking())
     take floating.unload()
     scaled(text: "unscaled")
     let abandoned = try await domain.contents().run(fn() -> u32 limits stack 8_192 {
@@ -381,14 +422,22 @@ const LARGE: u64 = 0x80
 const UNCACHED: u64 = 0x18
 
 /// The kernel's policy, which keeps every task on CPU 0, where the kernel's own root is
-/// installed.
+/// installed, with the key the last ranking of the table gives it.
 struct OneCpu {
 } OneCpu
 
 impl OneCpu: hw::Policy
 
 fn OneCpu.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Placement limits notrap, terminates, noalloc, stack 4_096 {
-    return hw::Placement(cpu: 0, key: 0, bound: false)
+    let table = greeting::rankings
+    let key = table.look(t, body: fn(entries: Slice[greeting::Ranking]) -> u32 limits notrap, terminates, noalloc {
+        var key: u32 = 0
+        for entry in entries {
+            key = (entry.rank)(1)
+        }
+        return key
+    })
+    return hw::Placement(cpu: 0, key: u64.widen(key), bound: false)
 } OneCpu.place
 
 fn OneCpu.steal(self, t: hw::IrqsDisabled, cpu: u32, round: u32) -> Option[hw::Steal] limits notrap, terminates, noalloc, stack 4_096 {

@@ -133,10 +133,12 @@ const TRAPPING: [&str; 38] = [
 
 /// The supplied operations that change or read an atomic count without a type with interior
 /// mutability.
-const COUNTED: [&str; 5] = [
+const COUNTED: [&str; 7] = [
     "mem::Shared.share",
     "mem::Shared.make_mut",
     "mem::Shared.is_unique",
+    "sys::load::hold",
+    "sys::load::unhold",
     "sys::load::Pin.of",
     "sys::load::Pin.share",
 ];

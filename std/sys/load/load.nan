@@ -60,10 +60,12 @@ const KIND_TABLE: u64 = 3
 const FN_BYTES: u64 = 16
 
 /// A table record: its current version, then the count of function fields and, for each, its
-/// offset and the gate calling through it.
+/// offset, the gate calling through it and a stale gate record.
 const RECORD_GATES: u64 = 8
 
 const RECORD_FIRST: u64 = 16
+
+const RECORD_FIELD: u64 = 24
 
 /// A version: its entry array's address and length, the count of reads holding it, and 1 when
 /// the loader made it.
@@ -194,20 +196,23 @@ struct Field derives Copy {
     form: u64
 } Field
 
-/// A function field of an entry: its offset, and the kernel's gate for its type.
+/// A function field of an entry: its offset, the kernel's gate for its type, and the kernel's
+/// stale gate record for it.
 struct Gate derives Copy {
     offset: u64
     glue: u64
+    stale: u64
 } Gate
 
-/// A gate record of a bundle, naming the target its function field's gate calls, zero once
-/// stale: the table record, the entry whose key names the gate, its key field and the function
-/// field.
+/// A gate record of a bundle, naming the target its function field's gate calls, the one the
+/// stale gate record names once stale: the table record, the entry whose key names the gate, its
+/// key field, the function field and the stale gate record.
 struct Word derives Copy {
     record: u64
     entry: u64
     key: Field
     offset: u64
+    stale: u64
     address: u64
 } Word
 
@@ -391,6 +396,13 @@ pub fn Table.read[T: Any](self, body: fn(entries: Slice[E]) -> T) -> T {
     return result
 } Table.read
 
+pub fn Table.look[T: Any](self, t: hw::IrqsDisabled, body: fn(entries: Slice[E]) -> T limits notrap, terminates, noalloc) -> T limits notrap, terminates, noalloc {
+    let held = hold(self.record())
+    let result = body(self.entries_of(held))
+    unhold(held)
+    return result
+} Table.look
+
 /// The job entry whose code lies at an address of the window and whose task needs `stack` bytes.
 fn Job.at(entry: u64, stack: u64) -> Job
 
@@ -423,6 +435,12 @@ fn sync(address: u64, len: u64)
 fn pin(record: u64) -> u64
 
 fn unpin(holding: u64)
+
+/// Counts a read of the current version of the table record at an address, giving the version,
+/// until `unhold`.
+fn hold(record: u64) -> u64
+
+fn unhold(held: u64)
 
 /// The address of the table's record.
 fn Table.record(self) -> u64
@@ -923,16 +941,16 @@ fn width_of(form: u64) -> u64 {
     }
 } width_of
 
-/// The gate a table record names for the function field at an offset, zero when it names none.
-fn glue_of(record: u64, offset: u64) -> u64 {
+/// The function field a table record names at an offset, none when it names none there.
+fn gate_of(record: u64, offset: u64) -> Option[Gate] {
     for index in 0..<word_at(record + RECORD_GATES) {
-        let at = record + RECORD_FIRST + index * 16
+        let at = record + RECORD_FIRST + index * RECORD_FIELD
         if word_at(at) == offset {
-            return word_at(at + 8)
+            return Some(Gate(offset: offset, glue: word_at(at + 8), stale: word_at(at + 16)))
         }
     }
-    return 0
-} glue_of
+    return None
+} gate_of
 
 /// Publishes a change of the tables under the loader's lock: removes the entries of `removed`,
 /// adds those of `added` behind gates, retargets or retires the gate records of `words`, adds
@@ -972,7 +990,7 @@ fn publish_locked(table: u64, removed: Slice[Contribution], added: Slice[Contrib
     }
     for word in words {
         if not gated(word, gatings: fields.view()) {
-            store_word(word.address, value: 0)
+            store_word(word.address, value: word_at(word.stale))
         }
     }
     mut words.retain(fn(word: Word) => gated(word, gatings: fields.view()))
@@ -1071,7 +1089,7 @@ fn gate_fields(added: Slice[Contribution], mut words: mem::List[Word], mut made:
             }
             if word == 0 {
                 word = reserve(8)
-                mut words.push(Word(record: contribution.record, entry: contribution.entry, key: contribution.key, offset: gate.offset, address: word))
+                mut words.push(Word(record: contribution.record, entry: contribution.entry, key: contribution.key, offset: gate.offset, stale: gate.stale, address: word))
             }
             mut found.push(Gating(entry: contribution.entry, offset: gate.offset, glue: gate.glue, word: word, target: target))
         }
@@ -1132,7 +1150,6 @@ fn previewed(contributions: Slice[Contribution], record: u64) -> u64 {
         bytes = 1
     }
     let array = reserve(bytes)
-    var stale: u64 = 0
     var index: u64 = 0
     for contribution in contributions {
         if contribution.record != record {
@@ -1141,11 +1158,8 @@ fn previewed(contributions: Slice[Contribution], record: u64) -> u64 {
         let to = array + index * size
         copy_memory(contribution.entry, to, len: size)
         for gate in contribution.gates {
-            if stale == 0 {
-                stale = reserve(8)
-            }
             set_word(to + gate.offset, value: gate.glue)
-            set_word(to + gate.offset + 8, value: stale)
+            set_word(to + gate.offset + 8, value: gate.stale)
         }
         index += 1
     }
@@ -1561,10 +1575,12 @@ fn Reader.gates(mut self, bytes: Slice[u8], mut found: mem::List[Gate], record: 
     let count = try mut self.uvar(bytes)
     for _ in 0..<count {
         let offset = try mut self.uvar(bytes)
-        let glue = glue_of(record, offset)
-        if record == 0 or glue == 0 {
+        if record == 0 {
             fail LoadError.Malformed
         }
-        mut found.push(Gate(offset: offset, glue: glue))
+        match gate_of(record, offset) {
+            Some(gate) => mut found.push(gate)
+            None => fail LoadError.Malformed
+        }
     }
 } Reader.gates

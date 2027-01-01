@@ -116,9 +116,9 @@ fn Checker.loaded_key(self, ty: ty::Ty) -> bool {
 } Checker.loaded_key
 
 /// The rules of a loaded registry's entry type: it holds a function type only as the type of
-/// one of its fields (`registry.loaded-entry`), and such a field's type demands neither `pure`
-/// nor `notrap`, has boundary types as its parameters, result and failure, and no `mut` parameter
-/// of a view type (`registry.loaded-field`).
+/// one of its fields (`registry.loaded-entry`), and such a field's type does not demand `pure`,
+/// demands `notrap` only with `terminates` and `noalloc`, has boundary types as its parameters,
+/// result and failure, and no `mut` parameter of a view type (`registry.loaded-field`).
 fn Checker.check_loaded_fields(self, item: ty::ItemId, declared: ast::RegistryItem, fields: Slice[FieldSig], subst: ty::Subst) {
     let types = self.types()
     for field in fields {
@@ -136,7 +136,8 @@ fn Checker.loaded_field_problem(self, field_ty: ty::Ty) -> Option[diagnostic::Co
     match types.kind(field_ty) {
         ty::TyKind.Fn(id) => {
             let fn_type = types.fn_of(id)
-            if fn_type.limit_set.pure or fn_type.limit_set.notrap or not self.boundary(fn_type.result) {
+            let bounded = fn_type.limit_set.terminates and fn_type.limit_set.noalloc
+            if fn_type.limit_set.pure or (fn_type.limit_set.notrap and not bounded) or not self.boundary(fn_type.result) {
                 return Some(diagnostic::Code.RegistryLoadedField)
             }
             match fn_type.failure {
@@ -161,6 +162,45 @@ fn Checker.loaded_field_problem(self, field_ty: ty::Ty) -> Option[diagnostic::Co
     }
     return None
 } Checker.loaded_field_problem
+
+/// Whether a registry's entry type has a function field whose type demands `notrap`, so that its
+/// stale gates call the first entry of the registry's table.
+fn Checker.falls_back(self, registry_item: ty::ItemId) -> bool {
+    let registry_sig = self.sig(registry_item)
+    return match registry_sig.contents().kind {
+        SigKind.Registry(entry: entry) => self.bare_fields(entry).len() > 0
+        else => false
+    }
+} Checker.falls_back
+
+/// The rule of a program of a bare target, whose bundles may leave gates stale: the table of each
+/// loaded registry of its closure whose stale gates call its first entry has one
+/// (`registry.loaded-empty`).
+fn Checker.check_fallbacks(self, root: ty::PackageId, filled: mem::Set[ty::ItemId]) {
+    let db = self.db()
+    let source = db.source(root)
+    let Some(manifest) = source.manifest else {
+        return
+    }
+    if manifest.entry.is_none() or db.target.kind() != Some(workspace::Kind.Bare) {
+        return
+    }
+    var packages = self.dependency_closure(root)
+    mut packages.push(root)
+    for package_id in packages {
+        for module in db.package_data(package_id).modules {
+            for item in db.module(module).items {
+                let ast::ItemKind.Registry(declared) = db.ast(item).kind else {
+                    continue
+                }
+                if declared.loaded and not filled.contains(item) and self.falls_back(item) {
+                    self.report_file(source.files[0].path.as_str(), line: manifest.line, code: diagnostic::Code.RegistryLoadedEmpty)
+                    return
+                }
+            }
+        }
+    }
+} Checker.check_fallbacks
 
 /// The primitive capabilities through which code installs functions that outlive the call: the
 /// root grants and IRQ-safe locks, whose devices' interrupt functions run until uninstalled.
@@ -569,7 +609,8 @@ fn Checker.contributes(self, contributor: ty::PackageId, registry_item: ty::Item
 /// The rules of the tables of a judging root's registries: two admitted contributions to
 /// one registry whose key fields compare `Equal` (`registry.duplicate-key`), or whose values
 /// of a unique field are equal (`registry.duplicate-unique`), each reported for every
-/// contribution of the set but the one whose canonical path sorts first.
+/// contribution of the set but the one whose canonical path sorts first; and a table left empty
+/// whose first entry stale gates would call.
 fn Checker.check_tables(self, root: ty::PackageId) {
     let db = self.db()
     let alloc = self.alloc()
@@ -584,6 +625,7 @@ fn Checker.check_tables(self, root: ty::PackageId) {
     for entry in admitted {
         discard mut registries.insert(entry.contribution.registry_item)
     }
+    self.check_fallbacks(root, filled: registries)
     var interpreter = Interpreter.new(self.share())
     for registry_item in registries.cursor() {
         self.check_table(root, registry_item, admitted: admitted.view(), mut interpreter)

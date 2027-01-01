@@ -1,6 +1,6 @@
 # 0215. Nanos contributions to loaded registries
 
-Status: accepted
+Status: accepted; a wrapper for fields promising `notrap` superseded by 0264
 
 ## Context
 

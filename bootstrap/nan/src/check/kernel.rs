@@ -47,6 +47,21 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// The names of the function fields of an entry type whose types demand `notrap`.
+    pub fn bare_fields(&self, entry: &Ty) -> Vec<String> {
+        let Ty::Item(structure, _) = entry else {
+            return Vec::new();
+        };
+        let SigKind::Struct { fields } = &self.sig(*structure).kind else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter(|field| matches!(&field.ty, Ty::Fn(fn_ty) if fn_ty.limits.notrap))
+            .map(|field| field.name.clone())
+            .collect()
+    }
+
     /// Whether an item is an entry context: an interrupt or landing fn.
     pub fn is_entry_context(&self, item: ItemId) -> bool {
         matches!(&self.db.ast(item).kind, ItemKind::Fn(function)

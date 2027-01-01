@@ -1,0 +1,117 @@
+//! What the code of a nanos bundle reaches, and which of it uses extended state: a function that a gate enters without extended state may reach none that computes in floats or lanes.
+
+/// The functions and data that code or a data object names.
+struct Refs {
+    functions: mem::List[object::FuncId]
+    objects: mem::List[object::DataId]
+} Refs
+
+/// What each function and data object names, and the functions holding a float or lanes.
+struct Reach {
+    functions: mem::HashMap[object::FuncId, Refs]
+    objects: mem::HashMap[object::DataId, Refs]
+    extended: mem::Set[object::FuncId]
+} Reach
+
+/// A function field of a contribution: the contribution, the field's name and its code.
+struct BareField {
+    contribution: ty::ItemId
+    name: text::String
+    code: object::FuncId
+} BareField
+
+/// A contribution of a nanos bundle whose code uses extended state through a function field that
+/// its gate enters without, and that field's name.
+pkg struct ExtendedField {
+    pkg contribution: ty::ItemId
+    pkg name: text::String
+} ExtendedField
+
+fn Refs.empty(alloc: mem::Alloc) -> Refs {
+    return Refs(functions: mem::List[object::FuncId].empty(alloc), objects: mem::List[object::DataId].empty(alloc))
+} Refs.empty
+
+fn Reach.empty(alloc: mem::Alloc) -> Reach {
+    return Reach(functions: mem::HashMap[object::FuncId, Refs].empty(seed: 0, alloc), objects: mem::HashMap[object::DataId, Refs].empty(seed: 0, alloc), extended: mem::Set[object::FuncId].empty(alloc))
+} Reach.empty
+
+/// Records a function built.
+fn Reach.function(mut self, id: object::FuncId, func: clif::Function, alloc: mem::Alloc) {
+    var refs = Refs.empty(alloc)
+    for index in 0..<func.ext_func_count() {
+        mut refs.functions.push(object::FuncId(index: func.ext_func(clif::FuncRef(index: index)).name.index))
+    }
+    for index in 0..<func.global_value_count() {
+        mut refs.objects.push(object::DataId(index: func.global_value_data(clif::GlobalValue(index: index)).name.index))
+    }
+    discard mut self.functions.insert(id, value: take refs)
+    for index in 0..<func.value_count() {
+        let held = func.value_type(clif::Value(index: index))
+        if held.is_float() or held.is_vector() {
+            discard mut self.extended.insert(id)
+            return
+        }
+    }
+} Reach.function
+
+/// Whether a function, or one it reaches, holds a float or lanes.
+fn Reach.extends(self, function: object::FuncId, alloc: mem::Alloc) -> bool {
+    var functions = mem::List[object::FuncId].empty(alloc)
+    var objects = mem::List[object::DataId].empty(alloc)
+    var seen = mem::Set[object::FuncId].empty(alloc)
+    var read = mem::Set[object::DataId].empty(alloc)
+    mut functions.push(function)
+    discard mut seen.insert(function)
+    loop {
+        match mut functions.pop() {
+            Some(next) => {
+                if self.extended.contains(next) {
+                    return true
+                }
+                match self.functions.get(next) {
+                    Some(refs) => gather(refs, mut functions, mut objects, mut seen, mut read)
+                    None => {}
+                }
+                continue
+            }
+            None => {}
+        }
+        let Some(next) = mut objects.pop() else {
+            return false
+        }
+        match self.objects.get(next) {
+            Some(refs) => gather(refs, mut functions, mut objects, mut seen, mut read)
+            None => {}
+        }
+    }
+} Reach.extends
+
+/// Adds the functions and data not met before that refs name.
+fn gather(refs: Refs, mut functions: mem::List[object::FuncId], mut objects: mem::List[object::DataId], mut seen: mem::Set[object::FuncId], mut read: mem::Set[object::DataId]) {
+    for function in refs.functions {
+        if mut seen.insert(function) {
+            mut functions.push(function)
+        }
+    }
+    for object in refs.objects {
+        if mut read.insert(object) {
+            mut objects.push(object)
+        }
+    }
+} gather
+
+/// Whether the image is a nanos program's bundle.
+fn Lowering.is_nanos_bundle(self) -> bool {
+    return self.imports() and self.ck.db().target.is_nanos()
+} Lowering.is_nanos_bundle
+
+/// The function fields that gates enter without extended state although their code uses it.
+fn Lowering.extended_fields(self) -> mem::List[ExtendedField] {
+    var found = mem::List[ExtendedField].empty(self.alloc)
+    for field in self.bare {
+        if self.reach.extends(field.code, alloc: self.alloc) {
+            mut found.push(ExtendedField(contribution: field.contribution, name: text::String.of(field.name.as_str(), alloc: self.alloc)))
+        }
+    }
+    return found
+} Lowering.extended_fields

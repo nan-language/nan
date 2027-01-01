@@ -7,22 +7,24 @@
 //! address of the window the loader maps, the loader's list of retirements, its list of free
 //! window tables, the export count and the address of each export, in the order its interface file lists their
 //! names. The table record of a loaded registry holds the address of its current version, then
-//! the count of its entry type's function fields and, for each, its offset and the gate calling
-//! through it. A version holds an entry array's address and length, the count of reads holding
+//! the count of its entry type's function fields and, for each, its offset, the gate calling
+//! through it and a stale gate record. A version holds an entry array's address and length, the count of reads holding
 //! it, and whether the loader made it. A gate's environment is a gate record holding the address
-//! of its target record, zero once stale; a target record holds the code of a bundle's function
-//! and the count of calls running it.
+//! of its target record, once stale zero or, for a field whose type demands `notrap`, that of the
+//! target record of the same field of the first entry of the registry's first version; a target
+//! record holds the code of a function and the count of calls running it.
 
 use std::rc::Rc;
 
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, condcodes::IntCC};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
-use super::data::Reserved;
+use super::data::{Image, Reserved};
 use super::fx::{Fx, PTR};
 use super::machine::{self, Stub};
 use super::runtime::{self, Routine, fetch_add, holdings, report};
 use super::stack::{self, Demand, Judged, Report, Site};
+use super::supplied::hw::{irq_restore, irq_save};
 use super::{Glue, Instance, Lowering, lines};
 use crate::check::Checker;
 use crate::check::db::ItemId;
@@ -145,8 +147,22 @@ fn entry_of(fx: &mut Fx, entries: &[u64], physical: Value, kind: Value) -> Value
 }
 
 /// The bytes of the stack a gate's own frame and calls use within the `stack N` of its function
-/// type; the function it calls fits in the rest.
-pub const GATE_STACK: u64 = 1_024;
+/// type, and those a gate of a type demanding `notrap`, which calls no support routine, uses; the
+/// function it calls fits in the rest.
+const GATE_STACK: u64 = 1_024;
+const BARE_GATE_STACK: u64 = 256;
+
+/// The bytes of a table record before its function fields, and of each of those: its offset, its
+/// gate and a stale gate record.
+const RECORD_HEAD: usize = 16;
+const RECORD_FIELD: usize = 24;
+
+fn gate_stack(fn_ty: &FnTy) -> u64 {
+    match fn_ty.limits.notrap {
+        true => BARE_GATE_STACK,
+        false => GATE_STACK,
+    }
+}
 
 /// The symbol of a bundle's own line tables.
 pub const BUNDLE_LINES: &str = lines::BUNDLE_SYMBOL;
@@ -277,6 +293,14 @@ pub struct Contributed {
     pub gates: Vec<u64>,
 }
 
+/// A function field of a loaded registry's entry type: its offset, the gate of its type and a
+/// stale gate record.
+struct FieldGate {
+    offset: u64,
+    gate: FuncId,
+    stale: DataId,
+}
+
 /// The load window's tables of an architecture.
 fn window_tables(arch: Arch) -> Reserved {
     Reserved {
@@ -287,6 +311,32 @@ fn window_tables(arch: Arch) -> Reserved {
         },
         align: 4_096,
     }
+}
+
+/// Counts one more at `count` bytes into the record whose address the word at `named` holds,
+/// giving that record once the word still names it after the count, `check` seeing each record
+/// read before it is counted on.
+pub fn count_on(
+    fx: &mut Fx,
+    named: Value,
+    count: u64,
+    mut check: impl FnMut(&mut Fx, Value),
+) -> Value {
+    let zero = fx.ptr(0);
+    fx.repeat(&[zero], |fx, _| {
+        let record = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), named);
+        check(fx, record);
+        let counts = fx.offset(record, count);
+        let one = fx.ptr(1);
+        fetch_add(fx, counts, one);
+        let again = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), named);
+        let moved = fx.b.ins().icmp(IntCC::NotEqual, again, record);
+        fx.when(moved, |fx| {
+            let less = fx.int(PTR, -1);
+            fetch_add(fx, counts, less);
+        });
+        (moved, vec![record])
+    })[0]
 }
 
 impl Lowering<'_, '_> {
@@ -425,20 +475,27 @@ impl Lowering<'_, '_> {
                     .expect("a table record");
                 let table = self.table(registry);
                 let gates = self.gates(registry);
-                let mut bytes = vec![0; 16 + 16 * gates.len()];
+                let mut bytes = vec![0; RECORD_HEAD + RECORD_FIELD * gates.len()];
                 bytes[8..16].copy_from_slice(&(gates.len() as u64).to_le_bytes());
-                for (index, (offset, _)) in gates.iter().enumerate() {
-                    let at = 16 + 16 * index;
-                    bytes[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+                for (index, field) in gates.iter().enumerate() {
+                    let at = RECORD_HEAD + RECORD_FIELD * index;
+                    bytes[at..at + 8].copy_from_slice(&field.offset.to_le_bytes());
                 }
                 let mut description = DataDescription::new();
                 description.define(bytes.into_boxed_slice());
                 description.set_align(8);
                 let reference = self.module.declare_data_in_data(table, &mut description);
                 description.write_data_addr(0, reference, 0);
-                for (index, (_, gate)) in gates.iter().enumerate() {
-                    let reference = self.module.declare_func_in_data(*gate, &mut description);
-                    description.write_function_addr(24 + 16 * index as u32, reference);
+                for (index, field) in gates.iter().enumerate() {
+                    let at = (RECORD_HEAD + RECORD_FIELD * index) as u32;
+                    let gate = self
+                        .module
+                        .declare_func_in_data(field.gate, &mut description);
+                    description.write_function_addr(at + 8, gate);
+                    let stale = self
+                        .module
+                        .declare_data_in_data(field.stale, &mut description);
+                    description.write_data_addr(at + 16, stale, 0);
                 }
                 self.module
                     .define_data(id, &description)
@@ -450,9 +507,8 @@ impl Lowering<'_, '_> {
         id
     }
 
-    /// The offset of each function field of a loaded registry's entry type, with the gate of its
-    /// type.
-    fn gates(&mut self, registry: ItemId) -> Vec<(u64, FuncId)> {
+    /// The function fields of a loaded registry's entry type.
+    fn gates(&mut self, registry: ItemId) -> Vec<FieldGate> {
         let SigKind::Registry { entry } = &self.ck.sig(registry).kind else {
             panic!("a registry's entry type");
         };
@@ -464,7 +520,7 @@ impl Lowering<'_, '_> {
             panic!("a struct entry type");
         };
         let mut gates = Vec::new();
-        for field in fields.clone() {
+        for (index, field) in fields.clone().iter().enumerate() {
             let Ty::Fn(fn_ty) = &field.ty else {
                 continue;
             };
@@ -472,17 +528,85 @@ impl Lowering<'_, '_> {
                 .layouts
                 .field(self.ck, &entry, None, &field.name)
                 .offset;
-            gates.push((offset, self.gate(fn_ty, registry)));
+            let fallback = match fn_ty.limits.notrap {
+                true => self.fallback(registry, index, fn_ty),
+                false => None,
+            };
+            let record = Image {
+                bytes: vec![0; 8],
+                functions: Vec::new(),
+                data: fallback.into_iter().map(|target| (0, target, 0)).collect(),
+            };
+            gates.push(FieldGate {
+                offset,
+                gate: self.gate(fn_ty, registry),
+                stale: self.define_image("stale", record, 8, false),
+            });
         }
         gates
     }
 
-    /// The gate of a function type, called with a gate record as its environment. It takes a
-    /// holding pinning the target its record names, trapping with `trap.stale-handle` when the
-    /// record names none, calls the target's code, then releases the pin. A `stack N` of the type
-    /// demands it of the gate with the target bounded by `N` less `GATE_STACK`, reported at the
-    /// registry.
+    /// The target record of the function at a field of the first entry of a loaded registry's
+    /// table, none for an empty one.
+    fn fallback(&mut self, registry: ItemId, field: usize, fn_ty: &FnTy) -> Option<DataId> {
+        let (contribution, value) = self.table_entries(registry).into_iter().next()?;
+        let Val::Struct(_, values) = &value.value else {
+            panic!("a contribution's struct value");
+        };
+        let Val::Fn(function) = &values[field] else {
+            panic!("a function field's value");
+        };
+        let code = self.contributed_code(contribution, function, fn_ty);
+        let target = Image {
+            bytes: vec![0; 16],
+            functions: vec![(0, code)],
+            data: Vec::new(),
+        };
+        Some(self.define_image("target", target, 8, true))
+    }
+
+    /// The code a gate calls for the function a contribution holds in a field of a type: entered
+    /// as code of another target enters a nanos bundle's, but for a type that demands `notrap`. A
+    /// `stack N` of the type demands of it `N` less what the gate uses, reported at the
+    /// contribution.
+    fn contributed_code(
+        &mut self,
+        contribution: ItemId,
+        function: &FnVal,
+        fn_ty: &FnTy,
+    ) -> Instance {
+        let FnVal::Function(fn_ref) = function else {
+            panic!("a closure in a contribution");
+        };
+        let value = Instance::Value(Box::new(self.callable_instance(fn_ref, true)));
+        let code = match self.ck.db.target.is_nanos() && !fn_ty.limits.notrap {
+            true => Instance::Entered(Box::new(value)),
+            false => value,
+        };
+        if let Some(stack) = fn_ty.limits.stack {
+            let id = self.instance(code.clone());
+            let span = Span::at(self.ck.db.item(contribution).ast.token);
+            self.demands.push(Demand {
+                judged: Judged::Function(id),
+                stack: stack.saturating_sub(gate_stack(fn_ty)),
+                report: Report::Fit(stack::At {
+                    item: contribution,
+                    span,
+                }),
+            });
+        }
+        code
+    }
+
+    /// The gate of a function type, called with a gate record as its environment. It pins the
+    /// target its record names, calls the target's code, then releases the pin. The pin is a
+    /// holding, which the settlement of a domain abandoned in the call releases, and the gate traps
+    /// with `trap.stale-handle` when the record names no target; but for a type demanding `notrap`,
+    /// whose records always name one, the call runs with maskable interrupts disabled, so that it
+    /// returns, and counts alone. A `stack N` of the type demands it of the gate with the target
+    /// bounded by `N` less what the gate uses, reported at the registry.
     fn gate(&mut self, fn_ty: &FnTy, registry: ItemId) -> FuncId {
+        let masked = fn_ty.limits.notrap;
         let glue = Glue::Gate(fn_ty.clone());
         let new = !self.glues.contains_key(&glue);
         let abi = self.fn_abi(fn_ty);
@@ -490,34 +614,34 @@ impl Lowering<'_, '_> {
         let bound = fn_ty
             .limits
             .stack
-            .map(|stack| stack.saturating_sub(GATE_STACK));
+            .map(|stack| stack.saturating_sub(gate_stack(fn_ty)));
         let id = self.glue_function(glue, signature.clone(), |lo, fx| {
             let params = fx.entry();
             let record = params[0];
-            let pin = fx.ptr(holdings::kind::PIN as u64);
-            let zero = fx.ptr(0);
-            let holding = lo.call_routine(fx, Routine::Hold, &[pin, zero])[0];
-            let found = fx.repeat(&[zero], |fx, _| {
-                let target = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), record);
+            let flags = match masked {
+                true => irq_save(lo, fx),
+                false => None,
+            };
+            let holding = (!masked).then(|| {
+                let pin = fx.ptr(holdings::kind::PIN as u64);
+                let zero = fx.ptr(0);
+                lo.call_routine(fx, Routine::Hold, &[pin, zero])[0]
+            });
+            let target = count_on(fx, record, 8, |fx, target| {
+                let Some(holding) = holding else {
+                    return;
+                };
                 let stale = fx.b.ins().icmp_imm_s(IntCC::Equal, target, 0);
                 fx.when(stale, |fx| {
                     lo.call_routine(fx, Routine::Unhold, &[holding]);
                     report::raise_kind(lo, fx, "trap.stale-handle")
                 });
-                let pins = fx.offset(target, 8);
-                let one = fx.ptr(1);
-                fetch_add(fx, pins, one);
-                let again = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), record);
-                let moved = fx.b.ins().icmp(IntCC::NotEqual, again, target);
-                fx.when(moved, |fx| {
-                    let less = fx.int(PTR, -1);
-                    fetch_add(fx, pins, less);
-                });
-                (moved, vec![target])
             });
-            let pins = fx.offset(found[0], 8);
-            fx.store(pins, holding, holdings::holding::PAYLOAD);
-            let code = fx.load(PTR, found[0], 0);
+            let pins = fx.offset(target, 8);
+            if let Some(holding) = holding {
+                fx.store(pins, holding, holdings::holding::PAYLOAD);
+            }
+            let code = fx.load(PTR, target, 0);
             let mut args = params.clone();
             args[0] = fx.ptr(0);
             let inst = lo.call_code(fx, signature, code, &args, bound);
@@ -529,9 +653,12 @@ impl Lowering<'_, '_> {
                 },
             ));
             let results = fx.b.inst_results(inst).to_vec();
-            lo.call_routine(fx, Routine::Unhold, &[holding]);
+            if let Some(holding) = holding {
+                lo.call_routine(fx, Routine::Unhold, &[holding]);
+            }
             let less = fx.int(PTR, -1);
             fetch_add(fx, pins, less);
+            irq_restore(lo, fx, flags);
             fx.b.ins().return_(&results);
         });
         if let (true, Some(stack)) = (new, fn_ty.limits.stack) {
@@ -548,9 +675,7 @@ impl Lowering<'_, '_> {
         id
     }
 
-    /// The entry a bundle's contribution adds to a loaded registry, lowering its value; a
-    /// `stack N` of a function field's type demands `N` less `GATE_STACK` of the code the entry
-    /// calls, reported at the contribution.
+    /// The entry a bundle's contribution adds to a loaded registry, lowering its value.
     pub fn contribute(&mut self, contribution: ItemId, registry: ItemId) -> Contributed {
         let SigKind::Registry { entry } = &self.ck.sig(registry).kind else {
             panic!("a registry's entry type");
@@ -592,25 +717,10 @@ impl Lowering<'_, '_> {
             let (Ty::Fn(fn_ty), Val::Fn(function)) = (&field_sig.ty, field_value) else {
                 continue;
             };
-            let FnVal::Function(fn_ref) = &**function else {
-                panic!("a closure in a contribution");
-            };
-            if let Some(stack) = fn_ty.limits.stack {
-                let inner = self.callable_instance(fn_ref, true);
-                let value = Instance::Value(Box::new(inner));
-                let id = self.instance(match self.ck.db.target.is_nanos() {
-                    true => Instance::Entered(Box::new(value)),
-                    false => value,
-                });
-                let span = Span::at(self.ck.db.item(contribution).ast.token);
-                self.demands.push(Demand {
-                    judged: Judged::Function(id),
-                    stack: stack.saturating_sub(GATE_STACK),
-                    report: Report::Fit(stack::At {
-                        item: contribution,
-                        span,
-                    }),
-                });
+            let code = self.contributed_code(contribution, function, fn_ty);
+            if fn_ty.limits.notrap {
+                let id = self.instance(code);
+                self.bare.push((contribution, field_sig.name.clone(), id));
             }
             let offset = self
                 .layouts

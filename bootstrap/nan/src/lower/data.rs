@@ -12,6 +12,7 @@ use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use super::body::Held;
 use super::fx::{Fx, PTR};
 use super::layout::{Shape, Tag};
+use super::reach::Refs;
 use super::{Instance, Lowering};
 use crate::check::db::ItemId;
 use crate::check::sig::SigKind;
@@ -43,10 +44,10 @@ pub struct Reserved {
 }
 
 /// The bytes of a value with the addresses it holds: each a function's or data's, at an offset.
-struct Image {
-    bytes: Vec<u8>,
-    functions: Vec<(u32, Instance)>,
-    data: Vec<(u32, DataId, i64)>,
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub functions: Vec<(u32, Instance)>,
+    pub data: Vec<(u32, DataId, i64)>,
 }
 
 impl Lowering<'_, '_> {
@@ -56,7 +57,7 @@ impl Lowering<'_, '_> {
     }
 
     /// A data object holding bytes, named after `kind`.
-    fn define_image(&mut self, kind: &str, image: Image, align: u64, writable: bool) -> DataId {
+    pub fn define_image(&mut self, kind: &str, image: Image, align: u64, writable: bool) -> DataId {
         let name = format!("_NSdata_{kind}{}", self.data.next);
         self.data.next += 1;
         let id = self
@@ -66,18 +67,24 @@ impl Lowering<'_, '_> {
         let mut description = DataDescription::new();
         description.define(image.bytes.into_boxed_slice());
         description.set_align(align.max(1));
+        let mut reached = Refs::default();
         for (offset, instance) in image.functions {
             let function = self.instance(instance);
+            reached.functions.push(function);
             let reference = self.module.declare_func_in_data(function, &mut description);
             description.write_function_addr(offset, reference);
         }
         for (offset, target, addend) in image.data {
+            reached.data.push(target);
             let reference = self.module.declare_data_in_data(target, &mut description);
             description.write_data_addr(offset, reference, addend);
         }
         self.module
             .define_data(id, &description)
             .expect("defining data");
+        if let Some(reach) = &mut self.reach {
+            reach.data(id, reached);
+        }
         id
     }
 
@@ -242,7 +249,8 @@ impl Lowering<'_, '_> {
     }
 
     /// The entry a contribution adds to a loaded registry: its value, the code of each function
-    /// field entered as code of another target enters a nanos bundle's code.
+    /// field but one whose type demands `notrap` entered as code of another target enters a nanos
+    /// bundle's code.
     pub(super) fn entry_data(&mut self, contribution: ItemId, ty: &Ty) -> DataId {
         if !self.ck.db.target.is_nanos() {
             return self.const_data(contribution, ty);
@@ -252,8 +260,16 @@ impl Lowering<'_, '_> {
             .const_value(contribution)
             .expect("a contribution's value");
         let (mut image, align) = self.value_image(&value, ty);
-        for (_, function) in &mut image.functions {
-            *function = Instance::Entered(Box::new(function.clone()));
+        let bare: Vec<u64> = self
+            .ck
+            .bare_fields(ty)
+            .iter()
+            .map(|name| self.layouts.field(self.ck, ty, None, name).offset)
+            .collect();
+        for (offset, function) in &mut image.functions {
+            if !bare.contains(&u64::from(*offset)) {
+                *function = Instance::Entered(Box::new(function.clone()));
+            }
         }
         self.define_data("const", image, align)
     }
@@ -657,7 +673,7 @@ impl Lowering<'_, '_> {
             functions: Vec::new(),
             data: Vec::new(),
         };
-        for (index, value) in entries.iter().enumerate() {
+        for (index, (_, value)) in entries.iter().enumerate() {
             let mut extents = HashMap::new();
             let at = index as u64 * layout.size;
             self.write_val(value, &value.value, &entry, at, &mut image, &mut extents);
@@ -680,9 +696,9 @@ impl Lowering<'_, '_> {
         id
     }
 
-    /// The values of a registry's admitted contributions in table order: by canonical path, each
+    /// A registry's admitted contributions with their values in table order: by canonical path, each
     /// inserted before the first entry whose key is greater.
-    pub(super) fn table_entries(&mut self, registry: ItemId) -> Vec<Rc<ConstValue>> {
+    pub(super) fn table_entries(&mut self, registry: ItemId) -> Vec<(ItemId, Rc<ConstValue>)> {
         let ItemKind::Registry(declared) = &self.ck.db.ast(registry).kind else {
             panic!("a registry item");
         };
@@ -710,16 +726,16 @@ impl Lowering<'_, '_> {
         contributions.sort();
         contributions.dedup();
         let mut interpreter = Interpreter::new(self.ck);
-        let mut table: Vec<Rc<ConstValue>> = Vec::new();
+        let mut table: Vec<(ItemId, Rc<ConstValue>)> = Vec::new();
         for (_, item) in contributions {
             let Some(value) = self.ck.const_value(item) else {
                 continue;
             };
             let at = table
                 .iter()
-                .position(|known| interpreter.field_order(known, &value, key).is_gt())
+                .position(|(_, known)| interpreter.field_order(known, &value, key).is_gt())
                 .unwrap_or(table.len());
-            table.insert(at, value);
+            table.insert(at, (item, value));
         }
         table
     }

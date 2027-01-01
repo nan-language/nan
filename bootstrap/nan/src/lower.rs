@@ -30,6 +30,7 @@ pub mod load;
 pub mod machine;
 mod nested;
 mod place;
+mod reach;
 mod release;
 mod runtime;
 mod shares;
@@ -321,6 +322,9 @@ pub struct Lowered {
     /// For a nanos program's bundle, the stack its job's task needs, and its component entries.
     pub job: Option<u64>,
     pub components: Vec<ComponentEntry>,
+    /// The contributions of a nanos bundle whose code uses extended state through a function field
+    /// that its gate enters without, each with that field's name.
+    pub extended: Vec<(ItemId, String)>,
 }
 
 /// A component entry of a nanos program's bundle: its name, the stack its task needs and the
@@ -425,6 +429,11 @@ pub struct Lowering<'c, 'a> {
     sims: Option<DataId>,
     /// For a bundle, the entries it adds to loaded registries.
     contributed: Vec<load::Contributed>,
+    /// For a bundle, the code of each function field of its contributions whose type demands
+    /// `notrap`.
+    pub bare: Vec<(ItemId, String, FuncId)>,
+    /// For a nanos bundle, what its code reaches.
+    reach: Option<reach::Reach>,
     /// For an image whose task stacks grow, its grown calls.
     growth: Option<grown::Growth>,
     /// The nested calls it makes.
@@ -575,6 +584,17 @@ pub fn lower_bundle(ck: &Checker, bundle: &Bundle) -> Lowered {
         })
         .collect();
     lowering.drain();
+    let bare = std::mem::take(&mut lowering.bare);
+    let extended = bare
+        .into_iter()
+        .filter(|(_, _, code)| {
+            lowering
+                .reach
+                .as_ref()
+                .is_some_and(|reach| reach.extended(*code))
+        })
+        .map(|(contribution, field, _)| (contribution, field))
+        .collect();
     let lowered = lowering.finish(None);
     let job = job
         .map(|(entry, stack)| stack.unwrap_or_else(|| stack::grown_start(&lowered.frames, entry)));
@@ -589,6 +609,7 @@ pub fn lower_bundle(ck: &Checker, bundle: &Bundle) -> Lowered {
     Lowered {
         job,
         components,
+        extended,
         ..lowered
     }
 }
@@ -614,7 +635,6 @@ impl<'c, 'a> Lowering<'c, 'a> {
         Lowering {
             ck,
             module: ObjectModule::new(builder),
-            linking,
             layouts: Layouts::new(),
             isa,
             level,
@@ -651,6 +671,10 @@ impl<'c, 'a> Lowering<'c, 'a> {
             test,
             sims: None,
             contributed: Vec::new(),
+            bare: Vec::new(),
+            reach: (ck.db.target.is_nanos() && matches!(linking, load::Linking::Bundle))
+                .then(reach::Reach::default),
+            linking,
             growth: ck.db.target.is_nanos().then(grown::Growth::default),
             nested: nested::Nested::default(),
             runtime_image: None,
@@ -978,6 +1002,9 @@ impl<'c, 'a> Lowering<'c, 'a> {
                 texts.push((name, context.func.display().to_string()));
             }
         });
+        if let Some(reach) = &mut self.reach {
+            reach.function(id, &context.func);
+        }
         let sites = self.sites(&context.func, recorded);
         if let Err(error) = self.module.define_function(id, &mut context) {
             panic!(
@@ -1211,6 +1238,7 @@ impl<'c, 'a> Lowering<'c, 'a> {
             contributed,
             job: None,
             components: Vec::new(),
+            extended: Vec::new(),
         }
     }
 }

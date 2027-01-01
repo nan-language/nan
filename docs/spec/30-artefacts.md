@@ -216,8 +216,8 @@ A **bundle** is the `.nbun` file that `nan build <package> --against <interface 
 - The bundle build of a nanos program lowers its **job entry**, which [`nanos::run`](14-authority.md#jobs) calls: it decodes the job's input, runs the entry function, and encodes its result, renders its failure or reports its cancellation, through the job adapters of `nanos`. The entry function's `limits stack N`, when it states one, bounds the job entry's stack use, the adapter's and the extended state's included ([floating point](24-kernel.md#floating-point)), reported on the entry function's head; otherwise the job's stack [grows](17-suspension-io.md#grown-stacks).
 - The bundle build of a nanos program listing component entries lowers, for each, its **component entry**, which [`nanos::hold`](14-authority.md#component-instances) and `nanos::hold_isolated` call: it runs the instance task through the component adapter of `nanos`, on a stack that grows.
 
-- A bundle build checks the package's dependency closure and release-checks its releases as a final build does. It is an error (`target.bundle-interface`), reported on the package's `package` line with a `note` reason, when the interface file cannot be read or does not decode, when it records another toolchain hash or a target the package does not declare, when a package of the closure has another code root than the interface file records under its name, when an interrupt fn of a package outside the kernel's final closure states a larger `stack N` than the file's part 5, when the bundle's code reaches a support routine or runtime data the kernel does not export, and when a nanos program's closure contributes to a loaded registry an entry with a function field whose parameter, result or failure type holds a float, which kernel code passes otherwise than nanos code does.
-- A `stack N` of the type of a loaded registry's function field demands `N` less 1 KiB of each function a contribution names for it, the rest left to its gate, reported at the contribution, and demands `N` of the gate in the kernel's final build, reported at the registry.
+- A bundle build checks the package's dependency closure and release-checks its releases as a final build does. It is an error (`target.bundle-interface`), reported on the package's `package` line with a `note` reason, when the interface file cannot be read or does not decode, when it records another toolchain hash or a target the package does not declare, when a package of the closure has another code root than the interface file records under its name, when an interrupt fn of a package outside the kernel's final closure states a larger `stack N` than the file's part 5, when the bundle's code reaches a support routine or runtime data the kernel does not export, and when a nanos program's closure contributes to a loaded registry an entry with a function field whose parameter, result or failure type holds a float, which kernel code passes otherwise than nanos code does, or with one whose type states `notrap` and whose function holds a float or lanes, in its code or in what it calls, since a [policy hook](24-kernel.md#scheduling) calling it owns no extended state.
+- A `stack N` of the type of a loaded registry's function field demands `N` less 1 KiB, or less 256 bytes where the type states `notrap`, of each function a contribution names for it, and in the kernel's final build of the field's [fallback](25-registries.md#loaded-registries), the rest left to its gate, reported at the contribution, and demands `N` of the gate in the kernel's final build, reported at the registry.
 - The [user-mode runtime](24-kernel.md#isolated-spaces) a kernel's final build holds is an unsigned bundle built against the kernel's own interface file, imports none, and whose job entry is the runtime's start, with the stack that start runs on.
 - A [test image](22-testing.md#emulator-runs) of a nanos target is an unsigned bundle of the same form against no interface file, which imports and exports nothing and holds the support routines its runs need, lowered for user mode; its runtime's start takes the address of the start record of a [test run](14-authority.md#jobs) in place of a job's.
 - A bundle build also writes `<package>.narts` beside the bundle: the artefacts of the bundle's final closure, std included, as the content of a [host section](#host-sections) `.nan` holds them; and `<package>.ntree`, their tree hash, as the host section `.nan.tree` holds it.
@@ -303,11 +303,11 @@ wrote .nan/images/x86_64-nanos/hello.ntree
 ok build .: files 6, errors 0, incomplete 0
 ```
 
-A nanos program adds entries to the loaded registries of the kernel it is built against, its function fields entered as the [floating point](24-kernel.md#floating-point) rules state, unless one of them would pass a float:
+A nanos program adds entries to the loaded registries of the kernel it is built against, its function fields entered as the [floating point](24-kernel.md#floating-point) rules state, unless one of them would pass a float, or compute in floats where its type states `notrap`:
 
 ```nan
 // file: meters/package.nan
-//! The scalers and gauges a kernel holds and its bundles add.
+//! The scalers, gauges and ceilings a kernel holds and its bundles add.
 
 package meters {
     language 1
@@ -315,7 +315,7 @@ package meters {
 } meters
 
 // file: meters/meters.nan
-//! The tables of scalers and gauges, keyed by id.
+//! The tables of scalers, gauges and ceilings, keyed by id.
 
 /// A scaler: its id and the value it scales a value to.
 pub closed struct Scaler {
@@ -332,6 +332,14 @@ pub closed struct Gauge {
 } Gauge
 
 pub loaded registry gauges: Gauge keyed by id
+
+/// A ceiling: its id and whether it allows a value.
+pub closed struct Ceiling {
+    pub id: u32
+    pub allows: fn(value: u32) -> bool limits notrap, terminates, noalloc, stack 1_024
+} Ceiling
+
+pub loaded registry ceilings: Ceiling keyed by id
 
 // file: kernel/package.nan
 //! A kernel exporting its load ABI.
@@ -350,9 +358,16 @@ fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
     discard k.loader()
     discard meters::scalers
     discard meters::gauges
+    discard meters::ceilings
     loop {
     }
 } main
+
+contribute meters::ceilings unlimited = meters::Ceiling(id: 0, allows: any)
+
+fn any(value: u32) -> bool {
+    return true
+} any
 
 // file: scaled/package.nan
 //! A job adding a meter.
@@ -401,6 +416,30 @@ fn main(take world: nanos::World, take input: u32) -> u32 fails task::Cancelled 
     world.log.info("gauged", value: input)
     return input
 } main
+
+// file: limited/package.nan
+//! A job adding a meter.
+
+package limited {
+    language 1
+    targets x86_64-nanos
+    entry main
+    dep meters "../meters"
+} limited
+
+// file: limited/limited.nan
+//! Ceiling 1, comparing floats, and a job.
+
+contribute meters::ceilings halving = meters::Ceiling(id: 1, allows: below)
+
+fn below(value: u32) -> bool {
+    return f64.widen(value) < 0.5
+} below
+
+fn main(take world: nanos::World, take input: u32) -> u32 fails task::Cancelled uses wait {
+    world.log.info("limited", value: input)
+    return input
+} main
 ```
 
 ```text
@@ -422,6 +461,12 @@ error target.bundle-interface gauged/package.nan:3 gauged
     package gauged {
     because note - - the entries it adds to meters::gauges pass a float through read
 failed build gauged --against .nan/images/x86_64-bare/kernel.nlif: files 0, errors 1, incomplete 0
+$ nan build limited --against .nan/images/x86_64-bare/kernel.nlif
+failed build limited --against .nan/images/x86_64-bare/kernel.nlif: files 0, errors 1, incomplete 0
+error target.bundle-interface limited/package.nan:3 limited
+    package limited {
+    because note - - limited::halving uses floats or lanes through allows
+failed build limited --against .nan/images/x86_64-bare/kernel.nlif: files 0, errors 1, incomplete 0
 ```
 
 ## Host symbol names

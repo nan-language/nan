@@ -93,8 +93,24 @@ const X64_USER_BLOCK: u64 = 0x8000_0000_0000_0087
 const A64_USER_PAGE: u64 = 0x0020_0000_0000_0F4B
 
 /// The bytes of the stack a gate's own frame and calls use within the `stack N` of its function
-/// type; the function it calls fits in the rest.
+/// type, and those a gate of a type demanding `notrap`, which calls no support routine, uses; the
+/// function it calls fits in the rest.
 const GATE_STACK: u64 = 1_024
+
+const BARE_GATE_STACK: u64 = 256
+
+fn reserved_stack(limit_set: ty::LimitSet) -> u64 {
+    return match limit_set.notrap {
+        true => BARE_GATE_STACK
+        false => GATE_STACK
+    }
+} reserved_stack
+
+/// The bytes of a table record before its function fields, and of each of those: its offset, its
+/// gate and a stale gate record.
+const GATES_START: usize = 16
+
+const GATE_SIZE: usize = 24
 
 /// The prefix of the symbol of a loaded registry's table record, before its canonical path.
 const LOAD_RECORD: Str = "_NSloaded_"
@@ -422,10 +438,10 @@ fn Lowering.loaded_record(mut self, registry_item: ty::ItemId) -> object::DataId
     let id = mut self.module.declare_data(name.as_str(), linkage: object::Linkage.Local, writable: true, tls: false)
     let table = mut self.table(registry_item)
     let gates = mut self.gates(registry_item)
-    var bytes = mem::Bytes.zeroed(16 + 16 * gates.len(), alloc: self.alloc)
+    var bytes = mem::Bytes.zeroed(GATES_START + GATE_SIZE * gates.len(), alloc: self.alloc)
     write_le(mut bytes, at: 8, value: u64.widen(gates.len()), size: 8, big: false)
     for index in 0..<gates.len() {
-        write_le(mut bytes, at: 16 + 16 * index, value: gates[index].offset, size: 8, big: false)
+        write_le(mut bytes, at: GATES_START + GATE_SIZE * index, value: gates[index].offset, size: 8, big: false)
     }
     var description = object::DataDescription.new(self.alloc)
     mut description.define(take bytes)
@@ -433,22 +449,26 @@ fn Lowering.loaded_record(mut self, registry_item: ty::ItemId) -> object::DataId
     let reference = mut description.import_data(table)
     mut description.write_data_addr(0, data: reference, addend: 0)
     for index in 0..<gates.len() {
+        let at = u32.fit(GATES_START + GATE_SIZE * index)
         let gate_reference = mut description.import_function(gates[index].gate)
-        mut description.write_function_addr(24 + 16 * u32.fit(index), function: gate_reference)
+        mut description.write_function_addr(at + 8, function: gate_reference)
+        let stale_reference = mut description.import_data(gates[index].stale)
+        mut description.write_data_addr(at + 16, data: stale_reference, addend: 0)
     }
     mut self.module.define_data(id, take description)
     discard mut self.data.records.insert(registry_item, value: id)
     return id
 } Lowering.loaded_record
 
-/// A function field of a loaded registry's entry type: its offset and the gate of its type.
+/// A function field of a loaded registry's entry type: its offset, the gate of its type and a
+/// stale gate record.
 struct FieldGate derives Copy {
     offset: u64
     gate: object::FuncId
+    stale: object::DataId
 } FieldGate
 
-/// The offset of each function field of a loaded registry's entry type, with the gate of its
-/// type.
+/// The function fields of a loaded registry's entry type.
 fn Lowering.gates(mut self, registry_item: ty::ItemId) -> mem::List[FieldGate] {
     var gates = mem::List[FieldGate].empty(self.alloc)
     let sig = self.ck.sig(registry_item)
@@ -471,16 +491,98 @@ fn Lowering.gates(mut self, registry_item: ty::ItemId) -> mem::List[FieldGate] {
         }
         let field_name = text::String.of(fields[index].name.as_str(), alloc: self.alloc)
         let field = mut self.layouts.field(self.ck, ty: entry, variant: None, label: field_name.as_str())
+        var stale = Image.of_bytes(mem::Bytes.zeroed(8, alloc: self.alloc), alloc: self.alloc)
+        if self.ck.types().fn_of(fn_ty).limit_set.notrap {
+            match mut self.fallback(registry_item, field: index, fn_ty) {
+                Some(target) => mut stale.data.push(DataAddress(offset: 0, target: target, addend: 0))
+                None => {}
+            }
+        }
         let gate = mut self.gate(fn_ty, registry_item)
-        mut gates.push(FieldGate(offset: field.offset, gate: gate))
+        let record = mut self.define_image("stale", image: take stale, align: 8, writable: false)
+        mut gates.push(FieldGate(offset: field.offset, gate: gate, stale: record))
     }
     return gates
 } Lowering.gates
 
-/// The gate of a function type, called with a gate record as its environment. It takes a
-/// holding pinning the target its record names, trapping with `trap.stale-handle` when the record
-/// names none, calls the target's code, then releases the pin. A `stack N` of the type demands it
-/// of the gate with the target bounded by `N` less `GATE_STACK`, reported at the registry.
+/// The target record of the function at a field of the first entry of a loaded registry's table,
+/// none for an empty one.
+fn Lowering.fallback(mut self, registry_item: ty::ItemId, field: usize, fn_ty: ty::FnTyId) -> Option[object::DataId] {
+    let entries = mut self.table_entries(registry_item)
+    if entries.len() == 0 {
+        return None
+    }
+    let check::Val.Struct(item: _, fields: values) = entries[0].value.contents().value else {
+        expect false
+        return None
+    }
+    expect field < values.contents().len()
+    let check::Val.Fn(function) = values.contents()[field] else {
+        expect false
+        return None
+    }
+    let code = mut self.contributed_code(entries[0].item, function: function.contents(), fn_ty)
+    var target = Image.of_bytes(mem::Bytes.zeroed(16, alloc: self.alloc), alloc: self.alloc)
+    mut target.functions.push(FunctionAddress(offset: 0, instance: take code))
+    return Some(mut self.define_image("target", image: take target, align: 8, writable: true))
+} Lowering.fallback
+
+/// The code a gate calls for the function a contribution holds in a field of a type: entered as
+/// code of another target enters a nanos bundle's, but for a type that demands `notrap`. A
+/// `stack N` of the type demands of it `N` less what the gate uses, reported at the contribution.
+fn Lowering.contributed_code(mut self, contribution: ty::ItemId, function: check::FnVal, fn_ty: ty::FnTyId) -> Instance {
+    let limit_set = self.ck.types().fn_of(fn_ty).limit_set
+    let check::FnVal.Function(fn_ref) = function else {
+        expect false
+        return Instance.Release(self.ck.types().intern(ty::TyKind.Unit))
+    }
+    let inner = mut self.callable_instance(fn_ref, as_value: true)
+    var code = Instance.value_of(take inner, alloc: self.alloc)
+    if self.ck.db().target.is_nanos() and not limit_set.notrap {
+        code = Instance.entered_of(take code, alloc: self.alloc)
+    }
+    match limit_set.stack {
+        Some(stack) => {
+            let id = mut self.instance(code.copy(self.alloc))
+            let span = nir::Span.at(self.ck.db().ast(contribution).token)
+            mut self.demands.push(Demand(judged: Judged.Function(id), stack: stack.saturating_sub(reserved_stack(limit_set)), report: StackReport.Fit(At(item: contribution, span: span))))
+        }
+        None => {}
+    }
+    return code
+} Lowering.contributed_code
+
+/// Counts one more at `count` bytes into the record whose address the word at `named` holds,
+/// giving that record once the word still names it after the count, `seen` called with each record
+/// read before it is counted on.
+fn count_on(mut fx: Fx, named: clif::Value, count: u64, seen: fn(mut fx: Fx, read: clif::Value)) -> clif::Value {
+    let zero = mut fx.ptr(0)
+    let found = mut fx.repeat(Array[clif::Value, 1].filled(zero).view(), body: fn(mut fx1: Fx, current: Slice[clif::Value]) -> Pass {
+        let record = mut fx1.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: named)
+        seen(mut fx1, read: record)
+        let counts = mut fx1.offset(record, offset: count)
+        let one = mut fx1.ptr(1)
+        discard fetch_add(mut fx1, address: counts, amount: one)
+        let again = mut fx1.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: named)
+        let moved = mut fx1.b.icmp(clif::IntCC.NotEqual, x: again, y: record)
+        mut fx1.if_true(moved, then: fn(mut fx2: Fx) {
+            let less = mut fx2.int(PTR, value: -1)
+            discard fetch_add(mut fx2, address: counts, amount: less)
+        })
+        var next = mem::List[clif::Value].empty(fx1.alloc)
+        mut next.push(record)
+        return Pass(again: moved, next: take next)
+    })
+    return found[0]
+} count_on
+
+/// The gate of a function type, called with a gate record as its environment. It pins the target
+/// its record names, calls the target's code, then releases the pin. The pin is a holding, which
+/// the settlement of a domain abandoned in the call releases, and the gate traps with
+/// `trap.stale-handle` when the record names no target; but for a type demanding `notrap`, whose
+/// records always name one, the call runs with maskable interrupts disabled, so that it returns,
+/// and counts alone. A `stack N` of the type demands it of the gate with the target bounded by `N`
+/// less what the gate uses, reported at the registry.
 fn Lowering.gate(mut self, fn_ty: ty::FnTyId, registry_item: ty::ItemId) -> object::FuncId {
     let fresh = self.glues.get(Glue.Gate(fn_ty)).is_none()
     let fn_type = ty::copy_fn_ty(self.ck.types().fn_of(fn_ty), alloc: self.alloc)
@@ -489,42 +591,41 @@ fn Lowering.gate(mut self, fn_ty: ty::FnTyId, registry_item: ty::ItemId) -> obje
     var bound: Option[u64] = None
     match stack_limit {
         Some(stack) => {
-            bound = Some(stack.saturating_sub(GATE_STACK))
+            bound = Some(stack.saturating_sub(reserved_stack(fn_type.limit_set)))
         }
         None => {}
     }
+    let masked = fn_type.limit_set.notrap
     let id = mut self.glue_function(Glue.Gate(fn_ty), signature: abi.signature(self.alloc), build: fn(mut lo1: Lowering, mut fx1: Fx) {
         let params = mut fx1.entry()
         expect params.len() > 0
         let record = params[0]
-        let pin = mut fx1.ptr(u64.fit(HOLDINGS_KIND_PIN))
-        let zero = mut fx1.ptr(0)
-        let held_args = fx1.list2(pin, b: zero)
-        let held = mut lo1.call_routine(mut fx1, routine: Routine.Hold, args: held_args.view())
-        let holding = held[0]
-        let found = mut fx1.repeat(Array[clif::Value, 1].filled(zero).view(), body: fn[mut lo1](mut fx2: Fx, current: Slice[clif::Value]) -> Pass {
-            let target = mut fx2.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: record)
-            let stale = mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: target, y: 0)
+        var flags: Option[clif::Value] = None
+        var holding: Option[clif::Value] = None
+        if masked {
+            flags = irq_save(mut lo1, fx: mut fx1)
+        } else {
+            let pin = mut fx1.ptr(u64.fit(HOLDINGS_KIND_PIN))
+            let zero = mut fx1.ptr(0)
+            let held_args = fx1.list2(pin, b: zero)
+            holding = Some((mut lo1.call_routine(mut fx1, routine: Routine.Hold, args: held_args.view()))[0])
+        }
+        let target = count_on(mut fx1, named: record, count: TARGET_PINS, seen: fn[mut lo1](mut fx2: Fx, read: clif::Value) {
+            let Some(held) = holding else {
+                return
+            }
+            let stale = mut fx2.b.icmp_imm_s(clif::IntCC.Equal, x: read, y: 0)
             mut fx2.if_true(stale, then: fn[mut lo1](mut fx3: Fx) {
-                discard mut lo1.call_routine(mut fx3, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
+                discard mut lo1.call_routine(mut fx3, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(held).view())
                 raise_kind(mut lo1, fx: mut fx3, kind: "trap.stale-handle")
             })
-            let pins = mut fx2.offset(target, offset: 8)
-            let one = mut fx2.ptr(1)
-            discard fetch_add(mut fx2, address: pins, amount: one)
-            let again = mut fx2.b.atomic_load(PTR, flags: clif::MemFlags.owned(), p: record)
-            let moved = mut fx2.b.icmp(clif::IntCC.NotEqual, x: again, y: target)
-            mut fx2.if_true(moved, then: fn(mut fx3: Fx) {
-                let less = mut fx3.int(PTR, value: -1)
-                discard fetch_add(mut fx3, address: pins, amount: less)
-            })
-            var next = mem::List[clif::Value].empty(fx2.alloc)
-            mut next.push(target)
-            return Pass(again: moved, next: take next)
         })
-        let pins = mut fx1.offset(found[0], offset: 8)
-        mut fx1.store(pins, addr: holding, offset: HOLDING_PAYLOAD)
-        let code = mut fx1.load(PTR, addr: found[0], offset: 0)
+        let pins = mut fx1.offset(target, offset: TARGET_PINS)
+        match holding {
+            Some(held) => mut fx1.store(pins, addr: held, offset: HOLDING_PAYLOAD)
+            None => {}
+        }
+        let code = mut fx1.load(PTR, addr: target, offset: 0)
         var args = mem::List[clif::Value].empty(fx1.alloc)
         mut args.push(mut fx1.ptr(0))
         for index in 1..<params.len() {
@@ -533,9 +634,15 @@ fn Lowering.gate(mut self, fn_ty: ty::FnTyId, registry_item: ty::ItemId) -> obje
         let inst = mut lo1.call_code(mut fx1, signature: abi.signature(lo1.alloc), code, args: args.view(), stack: bound)
         mut fx1.sites.push(CallSite(inst: inst, site: Site(kind: StackKind.Bounded(bound), at: None)))
         let results = fx1.b.inst_results(inst, alloc: fx1.alloc)
-        discard mut lo1.call_routine(mut fx1, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
+        match holding {
+            Some(held) => {
+                discard mut lo1.call_routine(mut fx1, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(held).view())
+            }
+            None => {}
+        }
         let less = mut fx1.int(PTR, value: -1)
         discard fetch_add(mut fx1, address: pins, amount: less)
+        irq_restore(mut lo1, fx: mut fx1, flags)
         mut fx1.b.ret(results.view())
     })
     match stack_limit {
@@ -550,9 +657,7 @@ fn Lowering.gate(mut self, fn_ty: ty::FnTyId, registry_item: ty::ItemId) -> obje
     return id
 } Lowering.gate
 
-/// The entry a bundle's contribution adds to a loaded registry, lowering its value; a `stack N`
-/// of a function field's type demands `N` less `GATE_STACK` of the code the entry calls,
-/// reported at the contribution.
+/// The entry a bundle's contribution adds to a loaded registry, lowering its value.
 fn Lowering.contributed_entry(mut self, contribution: ty::ItemId, registry_item: ty::ItemId) -> image::LoadedEntry {
     let sig = self.ck.sig(registry_item)
     let check::SigKind.Registry(entry: entry) = sig.contents().kind else {
@@ -603,22 +708,10 @@ fn Lowering.contributed_entry(mut self, contribution: ty::ItemId, registry_item:
         let check::Val.Fn(function) = values.contents()[index] else {
             continue
         }
-        let check::FnVal.Function(fn_ref) = function.contents() else {
-            expect false
-            continue
-        }
-        match self.ck.types().fn_of(fn_ty).limit_set.stack {
-            Some(stack) => {
-                let inner = mut self.callable_instance(fn_ref, as_value: true)
-                var judged = Instance.value_of(take inner, alloc: self.alloc)
-                if self.ck.db().target.is_nanos() {
-                    judged = Instance.entered_of(take judged, alloc: self.alloc)
-                }
-                let id = mut self.instance(take judged)
-                let span = nir::Span.at(self.ck.db().ast(contribution).token)
-                mut self.demands.push(Demand(judged: Judged.Function(id), stack: stack.saturating_sub(GATE_STACK), report: StackReport.Fit(At(item: contribution, span: span))))
-            }
-            None => {}
+        let code = mut self.contributed_code(contribution, function: function.contents(), fn_ty)
+        if self.ck.types().fn_of(fn_ty).limit_set.notrap {
+            let id = mut self.instance(take code)
+            mut self.bare.push(BareField(contribution: contribution, name: text::String.of(fields[index].name.as_str(), alloc: self.alloc), code: id))
         }
         let gate_field = mut self.layouts.field(self.ck, ty: entry, variant: None, label: fields[index].name.as_str())
         mut gates.push(gate_field.offset)

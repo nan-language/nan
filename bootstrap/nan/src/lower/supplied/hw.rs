@@ -19,6 +19,7 @@ use super::Supply;
 use crate::check::ty::Ty;
 
 pub use cpu::word;
+pub use guard::{irq_restore, irq_save};
 pub use physical::{region, region_cell, region_chunks};
 pub use windows::dma_access;
 

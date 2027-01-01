@@ -194,6 +194,9 @@ pkg struct Lowered {
     /// with the stack its task needs.
     pkg job: Option[u64]
     pkg components: mem::List[image::ComponentEntry]
+    /// The function fields of a nanos bundle's contributions that use extended state although
+    /// their gates enter them without.
+    pkg extended: mem::List[ExtendedField]
 } Lowered
 
 /// Two entities lowered with one host symbol name, as diagnostics name them: the one named
@@ -320,6 +323,10 @@ struct Lowering {
     sims: Option[object::DataId]
     /// For a bundle, the entries it adds to loaded registries.
     contributed: mem::List[image::LoadedEntry]
+    /// For a bundle, the code of each function field of its contributions whose type demands
+    /// `notrap`, and for a nanos bundle what its code reaches.
+    bare: mem::List[BareField]
+    reach: Reach
     /// For a kernel running nanos jobs in isolated spaces, the image of their user-mode runtime.
     runtime_image: Option[mem::Bytes]
     /// Whether the symbol name and text of each function defined are kept, and those kept.
@@ -497,7 +504,9 @@ pkg fn lower_bundle(ck: check::Checker, bundle: BundleProgram) -> Lowered {
         mut entries.push(mut lowering.component_entry(component.name.as_str(), state: component.state))
     }
     mut lowering.drain()
+    let extended = lowering.extended_fields()
     var lowered = take lowering.finish(None)
+    lowered.extended = extended
     match job {
         Some(entry) => {
             lowered.job = Some(entry.stack.value_or(grown_start(lowered.frames.view(), function: entry.id, alloc)))
@@ -573,6 +582,8 @@ fn Lowering.new(take ck: check::Checker, take prefixes: mem::HashMap[text::Strin
         test_runtime: take test_runtime,
         sims: None,
         contributed: mem::List[image::LoadedEntry].empty(alloc),
+        bare: mem::List[BareField].empty(alloc),
+        reach: Reach.empty(alloc),
         runtime_image: None,
         dumping: false,
         dumped: mem::List[LoweredFunction].empty(alloc),
@@ -947,6 +958,9 @@ fn Lowering.define(mut self, id: object::FuncId, take signature: clif::Signature
         let dumped_text = built.display(self.alloc)
         mut self.dumped.push(LoweredFunction(name: take dumped_name, text: take dumped_text))
     }
+    if self.is_nanos_bundle() {
+        mut self.reach.function(id, func: built, alloc: self.alloc)
+    }
     let sites = self.sites(built, take recorded)
     mut self.lines.function(id, flags, alloc: self.alloc)
     mut self.frames.push(Frame(function: id, name: text::String.empty(self.alloc), size: 0, params: mem::List[ParamStack].empty(self.alloc), sites: take sites))
@@ -1159,7 +1173,7 @@ fn Lowering.finish(take self, closure: Option[object::ClosureSections]) -> Lower
     }
     let codes = self.module.codes_entry()
     let image_bytes = take self.module.finish(closure, alloc: self.alloc)
-    return Lowered(object: take image_bytes, frames: take self.frames, demands: take self.demands, collisions: take collisions, dumped: take self.dumped, codes: take codes, contributed: take self.contributed, job: None, components: mem::List[image::ComponentEntry].empty(self.alloc))
+    return Lowered(object: take image_bytes, frames: take self.frames, demands: take self.demands, collisions: take collisions, dumped: take self.dumped, codes: take codes, contributed: take self.contributed, job: None, components: mem::List[image::ComponentEntry].empty(self.alloc), extended: mem::List[ExtendedField].empty(self.alloc))
 } Lowering.finish
 
 /// The calling convention of every lowered function.

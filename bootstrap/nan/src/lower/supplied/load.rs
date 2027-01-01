@@ -5,11 +5,12 @@
 //! runtime's image, the entries mapping an isolated space, the running root its tables share and
 //! the untagging of its root.
 
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, condcodes::IntCC};
+use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC};
 
 use super::super::Lowering;
 use super::super::body::Held;
 use super::super::fx::{Fx, PTR};
+use super::super::load;
 use super::super::machine::Stub;
 use super::super::runtime::{Routine, fetch_add, holdings, report};
 use super::super::transfer;
@@ -61,21 +62,20 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
             let pin = fx.ptr(holdings::kind::PIN as u64);
             let zero = fx.ptr(0);
             let holding = lo.call_routine(fx, Routine::Hold, &[pin, zero])[0];
-            let found = fx.repeat(&[zero], |fx, _| {
-                let version = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), record);
-                let readers = fx.offset(version, READERS);
-                let one = fx.ptr(1);
-                fetch_add(fx, readers, one);
-                let again = fx.b.ins().atomic_load(PTR, MemFlagsData::trusted(), record);
-                let moved = fx.b.ins().icmp(IntCC::NotEqual, again, version);
-                fx.when(moved, |fx| {
-                    let less = fx.int(PTR, -1);
-                    fetch_add(fx, readers, less);
-                });
-                (moved, vec![readers])
-            });
-            fx.store(found[0], holding, holdings::holding::PAYLOAD);
+            let version = load::count_on(fx, record, READERS, |_, _| {});
+            let readers = fx.offset(version, READERS);
+            fx.store(readers, holding, holdings::holding::PAYLOAD);
             supply.ret(lo, fx, Held::Scalar(holding));
+        }
+        "sys::load::hold" => {
+            let version = load::count_on(fx, supply.param(0).scalar(), READERS, |_, _| {});
+            supply.ret(lo, fx, Held::Scalar(version));
+        }
+        "sys::load::unhold" => {
+            let readers = fx.offset(supply.param(0).scalar(), READERS);
+            let less = fx.int(PTR, -1);
+            fetch_add(fx, readers, less);
+            supply.done(lo, fx);
         }
         "sys::load::unpin" => {
             unpin(lo, fx, supply.param(0).scalar());

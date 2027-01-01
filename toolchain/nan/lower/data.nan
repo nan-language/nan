@@ -58,6 +58,12 @@ struct ExtentKey derives Copy, Eq, Hash {
     element: ty::Ty
 } ExtentKey
 
+/// An entry of a registry's table: the contribution adding it and its value.
+struct TableValue {
+    item: ty::ItemId
+    value: mem::Shared[check::ConstValue]
+} TableValue
+
 /// A contribution of a registry's table with its canonical path.
 struct Contributed {
     path: text::String
@@ -94,17 +100,23 @@ fn Lowering.define_image(mut self, kind: Str, take image: Image, align: u64, wri
         data_align = 1
     }
     mut description.set_align(data_align)
+    var reached = Refs.empty(self.alloc)
     for address in take functions {
         let FunctionAddress(offset: offset, instance: instance) = address
         let function = mut self.instance(take instance)
+        mut reached.functions.push(function)
         let reference = mut description.import_function(function)
         mut description.write_function_addr(offset, function: reference)
     }
     for address in addresses {
+        mut reached.objects.push(address.target)
         let reference = mut description.import_data(address.target)
         mut description.write_data_addr(address.offset, data: reference, addend: address.addend)
     }
     mut self.module.define_data(id, take description)
+    if self.is_nanos_bundle() {
+        discard mut self.reach.objects.insert(id, value: take reached)
+    }
     return id
 } Lowering.define_image
 
@@ -316,7 +328,8 @@ fn Lowering.value_image(mut self, value: mem::Shared[check::ConstValue], ty: ty:
 } Lowering.value_image
 
 /// The entry a contribution adds to a loaded registry: its value, the code of each function
-/// field entered as code of another target enters a nanos bundle's code.
+/// field but one whose type demands `notrap` entered as code of another target enters a nanos
+/// bundle's code.
 fn Lowering.entry_data(mut self, contribution: ty::ItemId, ty: ty::Ty) -> object::DataId {
     if not self.ck.db().target.is_nanos() {
         return mut self.const_data(contribution, ty)
@@ -326,9 +339,18 @@ fn Lowering.entry_data(mut self, contribution: ty::ItemId, ty: ty::Ty) -> object
         return object::DataId(index: 0)
     }
     var image = mut self.value_image(value, ty)
+    var bare = mem::List[u64].empty(self.alloc)
+    for name in self.ck.bare_fields(ty) {
+        let field = mut self.layouts.field(self.ck, ty, variant: None, label: name.as_str())
+        mut bare.push(field.offset)
+    }
     var functions = mem::List[FunctionAddress].empty(self.alloc)
     for function in image.functions {
-        mut functions.push(FunctionAddress(offset: function.offset, instance: Instance.entered_of(function.instance.copy(self.alloc), alloc: self.alloc)))
+        var instance = function.instance.copy(self.alloc)
+        if bare.position(fn(offset: u64) => offset == u64.widen(function.offset)).is_none() {
+            instance = Instance.entered_of(take instance, alloc: self.alloc)
+        }
+        mut functions.push(FunctionAddress(offset: function.offset, instance: take instance))
     }
     image.functions = functions
     let held_layout = mut self.layout_of(ty)
@@ -702,7 +724,7 @@ fn Lowering.table(mut self, registry_item: ty::ItemId) -> object::DataId {
     for index in 0..<entries.len() {
         var extents = mem::HashMap[ExtentKey, object::DataId].empty(seed: 0, alloc: self.alloc)
         let at = u64.widen(index) * laid.size
-        mut self.write_val(constant: entries[index], value: entries[index].contents().value, ty: entry, offset: at, mut image, mut extents)
+        mut self.write_val(constant: entries[index].value, value: entries[index].value.contents().value, ty: entry, offset: at, mut image, mut extents)
     }
     let array = mut self.define_data("table", take image, align: laid.align)
     var record_bytes = view_record(u64.widen(entries.len()), alloc: self.alloc)
@@ -720,10 +742,10 @@ fn Lowering.table(mut self, registry_item: ty::ItemId) -> object::DataId {
     return id
 } Lowering.table
 
-/// The values of a registry's admitted contributions in table order: by canonical path, each
+/// A registry's admitted contributions with their values in table order: by canonical path, each
 /// inserted before the first entry whose key is greater.
-fn Lowering.table_entries(mut self, registry_item: ty::ItemId) -> mem::List[mem::Shared[check::ConstValue]] {
-    var table = mem::List[mem::Shared[check::ConstValue]].empty(self.alloc)
+fn Lowering.table_entries(mut self, registry_item: ty::ItemId) -> mem::List[TableValue] {
+    var table = mem::List[TableValue].empty(self.alloc)
     let ast::ItemKind.Registry(declared) = self.ck.db().ast(registry_item).kind else {
         expect false
         return table
@@ -755,12 +777,12 @@ fn Lowering.table_entries(mut self, registry_item: ty::ItemId) -> mem::List[mem:
         }
         var at = table.len()
         for index in 0..<table.len() {
-            if mut interpreter.field_order(table[index].contents(), right: value.contents(), index: key) == core::Ordering.Greater {
+            if mut interpreter.field_order(table[index].value.contents(), right: value.contents(), index: key) == core::Ordering.Greater {
                 at = index
                 break
             }
         }
-        mut table.insert(at, take value)
+        mut table.insert(at, value: TableValue(item: contributed.item, value: take value))
     }
     return table
 } Lowering.table_entries

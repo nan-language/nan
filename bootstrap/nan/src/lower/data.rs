@@ -1,7 +1,7 @@
 //! Read-only data: the bytes of text and byte-string literals, the values of consts and
-//! contributions laid out as their types are, and registry tables; and the writable data of
-//! zeros a machine image reserves for its support routines. An image writes no data at run time
-//! but the support routines'.
+//! contributions laid out as their types are, and registry tables; and the writable data: the
+//! first version of each loaded registry's table, whose reads are counted in it, and the zeros a
+//! machine image reserves for its support routines. An image writes no other data at run time.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -52,11 +52,16 @@ struct Image {
 impl Lowering<'_, '_> {
     /// A read-only data object holding bytes, named after `kind`.
     fn define_data(&mut self, kind: &str, image: Image, align: u64) -> DataId {
+        self.define_image(kind, image, align, false)
+    }
+
+    /// A data object holding bytes, named after `kind`.
+    fn define_image(&mut self, kind: &str, image: Image, align: u64, writable: bool) -> DataId {
         let name = format!("_NSdata_{kind}{}", self.data.next);
         self.data.next += 1;
         let id = self
             .module
-            .declare_data(&name, Linkage::Local, false, false)
+            .declare_data(&name, Linkage::Local, writable, false)
             .expect("a data object");
         let mut description = DataDescription::new();
         description.define(image.bytes.into_boxed_slice());
@@ -661,7 +666,7 @@ impl Lowering<'_, '_> {
         let loaded = matches!(&self.ck.db.ast(registry).kind, ItemKind::Registry(declared) if declared.loaded);
         let mut record = vec![0; if loaded { 32 } else { 16 }];
         record[8..16].copy_from_slice(&(entries.len() as u64).to_le_bytes());
-        let id = self.define_data(
+        let id = self.define_image(
             "registry",
             Image {
                 bytes: record,
@@ -669,6 +674,7 @@ impl Lowering<'_, '_> {
                 data: vec![(0, array, 0)],
             },
             8,
+            loaded,
         );
         self.data.tables.insert(registry, id);
         id

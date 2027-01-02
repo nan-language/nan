@@ -498,13 +498,14 @@ pub fn prepare_task(
     }
 }
 
-/// Records in a task's record the executor it runs on, with that executor's share and serial
-/// executor.
+/// Records in a task's record the executor it runs on, with that executor's share, serial
+/// executor and outermost account.
 pub fn record_executor(lo: &mut Lowering, fx: &mut Fx, record: Value, exec: Value) {
     fx.store(exec, record, task::EXECUTOR);
-    let (share, serial) = tables::executor_terms(lo, fx, exec);
+    let [share, serial, account] = tables::executor_terms(lo, fx, exec);
     fx.store(share, record, task::SHARE);
     fx.store(serial, record, task::SERIAL);
+    fx.store(account, record, task::ACCOUNT);
 }
 
 /// The glue running a task's entry, a function value of a type taking at most the argument the

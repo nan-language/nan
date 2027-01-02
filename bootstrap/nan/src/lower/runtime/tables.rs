@@ -13,20 +13,21 @@
 //! of the clock it records, its resolution in nanoseconds, zero standing for one, and its share,
 //! packed; its entry also counts the nanoseconds its tasks and those of the executors deriving
 //! from it ran, and names the serial executor whose turn its tasks run in, which a serial
-//! executor's entry keeps with its waiting tasks, its seed and its picks. A `Clock`
-//! entry's state is the nanosecond of the clock that delays count from which its readings count,
-//! negative when they run ahead of that clock, then its resolution in nanoseconds, zero standing
-//! for one; it also heads the deadlines in flight that `task::within` calls armed through it,
-//! linked through their timers. A `WallClock` entry's state is how many nanoseconds the wall clock
-//! reads ahead of the clock that delays count, which a host's wall clock reads from the platform
-//! instead, then its resolution. An entry of a capability kind holds its minter's state record,
-//! then its record when it fits two words, else the address of a block it owns holding the record,
-//! then the record's size in its fourth word, zero for one held in place, and after its state words
-//! the kind's method table for `sys::Crossing`, zero for a kind that does not cross. A served
-//! `Log`, `Random`, `Stdio` or crossed entry derives from an entry of the kind serving it and holds
-//! that entry's handle, then the method table of the kind for its service interface. A served `Fs`
-//! or `Net` entry holds that handle in place of its directory or network, and the method table
-//! after its state words, zero for an entry no kind serves.
+//! executor's entry keeps with its waiting tasks, its seed and its picks, and the executor of the
+//! outermost account it is or derives from, zero for none. A `Clock` entry's state is the
+//! nanosecond of the clock that delays count from which its readings count, negative when they run
+//! ahead of that clock, then its resolution in nanoseconds, zero standing for one; it also heads
+//! the deadlines in flight that `task::within` calls armed through it, linked through their
+//! timers. A `WallClock` entry's state is how many nanoseconds the wall clock reads ahead of the
+//! clock that delays count, which a host's wall clock reads from the platform instead, then its
+//! resolution. An entry of a capability kind holds its minter's state record, then its record when
+//! it fits two words, else the address of a block it owns holding the record, then the record's
+//! size in its fourth word, zero for one held in place, and after its state words the kind's
+//! method table for `sys::Crossing`, zero for a kind that does not cross. A served `Log`,
+//! `Random`, `Stdio` or crossed entry derives from an entry of the kind serving it and holds that
+//! entry's handle, then the method table of the kind for its service interface. A served `Fs` or
+//! `Net` entry holds that handle in place of its directory or network, and the method table after
+//! its state words, zero for an entry no kind serves.
 
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, condcodes::IntCC, types};
 
@@ -41,7 +42,7 @@ use crate::workspace::Kind;
 
 /// The capability table's capacity.
 pub const ENTRIES: u64 = 65_536;
-pub const ENTRY_RECORD: u64 = 96;
+pub const ENTRY_RECORD: u64 = 104;
 
 pub mod entry {
     pub const GENERATION: u64 = 0;
@@ -57,6 +58,7 @@ pub mod entry {
     pub const WAITING: u64 = 72;
     pub const SEED: u64 = 80;
     pub const PICKS: u64 = 88;
+    pub const ACCOUNT: u64 = 96;
 }
 
 /// The links of a deadline's timer in its clock entry's deadlines and the clock's handle, after
@@ -143,6 +145,8 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
                     }
                     let serial = fx.load(PTR, source, entry::SERIAL);
                     fx.store(serial, record, entry::SERIAL);
+                    let account = fx.load(PTR, source, entry::ACCOUNT);
+                    fx.store(account, record, entry::ACCOUNT);
                     let index = fx.b.ins().band_imm_s(params[0], 0xFFFF_FFFF);
                     let index = fx.b.ins().iadd_imm_s(index, 1);
                     let index = fx.b.ins().ireduce(types::I32, index);
@@ -796,16 +800,15 @@ fn read_live(
     (fx.b.ins().band(same, live), words, table)
 }
 
-/// The share and the serial executor's handle of the executor's entry a handle names, read
-/// without the lock; a root grant's share and none for a stale handle.
-pub fn executor_terms(lo: &mut Lowering, fx: &mut Fx, handle: Value) -> (Value, Value) {
-    let (live, [share, serial]) = executor_words(lo, fx, handle, [EXECUTOR_SHARE, entry::SERIAL]);
+/// The share, the serial executor's handle and the outermost account's of the executor's entry
+/// a handle names, read without the lock; a root grant's share and none for a stale handle.
+pub fn executor_terms(lo: &mut Lowering, fx: &mut Fx, handle: Value) -> [Value; 3] {
+    let words = [EXECUTOR_SHARE, entry::SERIAL, entry::ACCOUNT];
+    let (live, [share, serial, account]) = executor_words(lo, fx, handle, words);
     let root = fx.ptr(ROOT_SHARE);
     let none = fx.ptr(0);
-    (
-        fx.b.ins().select(live, share, root),
-        fx.b.ins().select(live, serial, none),
-    )
+    [(share, root), (serial, none), (account, none)]
+        .map(|(word, stale)| fx.b.ins().select(live, word, stale))
 }
 
 /// The share of the executor's entry a handle names, read without the lock, or `stale` for a
@@ -908,7 +911,7 @@ fn new_entry(lo: &mut Lowering, fx: &mut Fx, kind: Value) -> Value {
     let zero32 = fx.int(types::I32, 0);
     fx.store(zero32, record, entry::SOURCE);
     let zero = fx.ptr(0);
-    for word in 0..10 {
+    for word in 0..11 {
         fx.store(zero, record, entry::STATE + 8 * word);
     }
     let generation = fx.load(types::I32, record, entry::GENERATION);

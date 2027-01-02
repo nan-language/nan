@@ -130,55 +130,26 @@ fn space_clock_now(mut lo: Lowering, mut fx: Fx) -> clif::Value {
 } space_clock_now
 
 /// A reading of the kernel's clock as the runtime switches to the task at `record`, through a
-/// `SWITCH` call naming its account: the handle of the executor deriving directly from a root
-/// executor that the task's executor is or derives from, zero for a task of a root executor or of
-/// a stale one. Gives the latest reading once a reading fails.
+/// `SWITCH` call naming the outermost account whose executor the task's executor is or derives
+/// from, zero for none and for a task of a stale executor. Gives the latest reading once a
+/// reading fails.
 fn space_switched(mut lo: Lowering, mut fx: Fx, record: clif::Value) -> clif::Value {
     let state_address = mut lo.state(mut fx)
     let lock = mut fx.offset(state_address, offset: STATE_LOCK)
     discard mut lo.call_routine(mut fx, routine: Routine.Lock, args: fx.list1(lock).view())
     let handle = mut fx.load(PTR, addr: record, offset: TASK_EXECUTOR)
     let entry = live_entry(mut lo, mut fx, handle)
-    let none = mut fx.ptr(0)
-    let found = mut fx.repeat(fx.list3(handle, b: entry, c: none).view(), body: fn[mut lo](mut fx1: Fx, state: Slice[clif::Value]) -> Pass {
-        expect state.len() > 1
-        let current = state[0]
-        let record1 = state[1]
-        let present = mut fx1.b.icmp_imm_s(clif::IntCC.NotEqual, x: record1, y: 0)
-        let next = mut fx1.choose_in(mut lo, condition: present, results: fx1.types4(clif::Type.Int8, b: PTR, c: PTR, d: PTR).view(), then: fn(mut lo1: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            let source_word = mut fx2.load(clif::Type.Int32, addr: record1, offset: TABLES_ENTRY_SOURCE)
-            let source = mut fx2.b.uextend(PTR, x: source_word)
-            let derived = mut fx2.b.icmp_imm_s(clif::IntCC.NotEqual, x: source, y: 0)
-            return mut fx2.choose_in(mut lo1, condition: derived, results: fx2.types4(clif::Type.Int8, b: PTR, c: PTR, d: PTR).view(), then: fn(mut lo2: Lowering, mut fx3: Fx) -> mem::List[clif::Value] {
-                let index = mut fx3.b.iadd_imm_s(source, y: -1)
-                let parent = entry_at(mut lo2, fx: mut fx3, handle: index)
-                let above = mut fx3.load(clif::Type.Int32, addr: parent, offset: TABLES_ENTRY_SOURCE)
-                let deeper = mut fx3.b.icmp_imm_s(clif::IntCC.NotEqual, x: above, y: 0)
-                let generation_word = mut fx3.load(clif::Type.Int32, addr: parent, offset: TABLES_ENTRY_GENERATION)
-                let generation = mut fx3.b.uextend(PTR, x: generation_word)
-                let shifted = mut fx3.b.ishl_imm_s(generation, y: 32)
-                let parent_handle = mut fx3.b.bor(shifted, y: index)
-                let next_handle = mut fx3.b.select(deeper, x: parent_handle, y: current)
-                let next_record = mut fx3.b.select(deeper, x: parent, y: record1)
-                let zero = mut fx3.ptr(0)
-                let found_handle = mut fx3.b.select(deeper, x: zero, y: current)
-                return fx3.list4(deeper, b: next_handle, c: next_record, d: found_handle)
-            }, otherwise: fn(mut lo2: Lowering, mut fx3: Fx) -> mem::List[clif::Value] {
-                let stop = mut fx3.int(clif::Type.Int8, value: 0)
-                let unfound = mut fx3.ptr(0)
-                return fx3.list4(stop, b: current, c: record1, d: unfound)
-            })
-        }, otherwise: fn(mut lo1: Lowering, mut fx2: Fx) -> mem::List[clif::Value] {
-            let stop = mut fx2.int(clif::Type.Int8, value: 0)
-            let unfound = mut fx2.ptr(0)
-            return fx2.list4(stop, b: current, c: record1, d: unfound)
-        })
-        expect next.len() > 3
-        return Pass(again: next[0], next: fx1.list3(next[1], b: next[2], c: next[3]))
+    let live = mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: entry, y: 0)
+    let found = mut fx.choose(live, results: fx.types1(PTR).view(), then: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let account = mut fx1.load(PTR, addr: entry, offset: TABLES_ENTRY_ACCOUNT)
+        return fx1.list1(account)
+    }, otherwise: fn(mut fx1: Fx) -> mem::List[clif::Value] {
+        let none = mut fx1.ptr(0)
+        return fx1.list1(none)
     })
-    expect found.len() > 2
+    expect found.len() == 1
     discard mut lo.call_routine(mut fx, routine: Routine.Unlock, args: fx.list1(lock).view())
-    let reading = space_call(mut lo, mut fx, number: SPACE_SWITCH, args: fx.list1(found[2]).view())
+    let reading = space_call(mut lo, mut fx, number: SPACE_SWITCH, args: fx.list1(found[0]).view())
     return space_latest(mut lo, mut fx, reading)
 } space_switched
 

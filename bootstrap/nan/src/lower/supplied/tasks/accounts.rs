@@ -87,7 +87,8 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
 
 /// Returns the account owning an entry derived from the executor at the operation's first
 /// parameter, which `fill` completes under the lock before any task reads it; for `serial`, the
-/// entry names itself as its tasks' serial executor. An account of a stale executor holds that
+/// entry names itself as its tasks' serial executor, and as their outermost account when the
+/// executor derives from none. An account of a stale executor holds that
 /// executor's handle.
 fn derive(
     lo: &mut Lowering,
@@ -108,6 +109,10 @@ fn derive(
         if supply.path == "task::Executor.serial" {
             fx.store(derived, record, entry::SERIAL);
         }
+        let account = fx.load(PTR, record, entry::ACCOUNT);
+        let outermost = fx.b.ins().icmp_imm_s(IntCC::Equal, account, 0);
+        let account = fx.b.ins().select(outermost, derived, account);
+        fx.store(account, record, entry::ACCOUNT);
         fill(lo, fx, record);
         lo.call_routine(fx, Routine::Unlock, &[lock]);
     });

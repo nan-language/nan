@@ -244,8 +244,9 @@ impl Lowering<'_, '_> {
         }
     }
 
-    /// An `hw::TaskView` of a task in a slot: its record's address, its executor's handle and
-    /// share, read from the executor while it is live, the CPU it last ran on, the nanoseconds it ran and the earliest of its deadlines.
+    /// An `hw::TaskView` of a task in a slot: its record's address, its executor's handle, its
+    /// outermost account's, its executor's share, read from the executor while it is live, the
+    /// CPU it last ran on, the nanoseconds it ran and the earliest of its deadlines.
     fn task_view(&mut self, fx: &mut Fx, view_ty: &Ty, record: Value) -> Held {
         let layout = self.layout(view_ty);
         let slot = fx.slot(layout.size, layout.align);
@@ -255,6 +256,11 @@ impl Lowering<'_, '_> {
         let executor = fx.load(PTR, record, task::EXECUTOR);
         let at = field(self, "executor").offset;
         fx.store(executor, slot, at);
+        let owner = field(self, "account");
+        let account = fx.load(PTR, record, task::ACCOUNT);
+        let owned = fx.b.ins().icmp_imm_s(IntCC::NotEqual, account, 0);
+        let account_at = fx.offset(slot, owner.offset);
+        self.write_option(fx, &owner.ty, account_at, owned, Held::Scalar(account));
         let share = field(self, "share");
         let started = fx.load(PTR, record, task::SHARE);
         let packed = tables::executor_share(self, fx, executor, started);

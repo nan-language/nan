@@ -138,53 +138,22 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
 }
 
 /// A reading of the kernel's clock as the runtime switches to the task at `record`, through a
-/// `SWITCH` call naming its account: the handle of the executor deriving directly from a root
-/// executor that the task's executor is or derives from, zero for a task of a root executor or of
-/// a stale one. Gives the latest reading once a reading fails.
+/// `SWITCH` call naming the outermost account whose executor the task's executor is or derives
+/// from, zero for none and for a task of a stale executor. Gives the latest reading once a
+/// reading fails.
 pub fn switched(lo: &mut Lowering, fx: &mut Fx, record: Value) -> Value {
     let state_address = lo.state(fx);
     let lock = fx.offset(state_address, state::LOCK);
     lo.call_routine(fx, Routine::Lock, &[lock]);
     let handle = fx.load(PTR, record, tasks::task::EXECUTOR);
     let entry = tables::live_entry(lo, fx, handle);
-    let none = fx.ptr(0);
-    let found = fx.repeat(&[handle, entry, none], |fx, state| {
-        let [handle, entry] = [state[0], state[1]];
-        let present = fx.b.ins().icmp_imm_s(IntCC::NotEqual, entry, 0);
-        let next = fx.choose_in(
-            lo,
-            present,
-            &[types::I8, PTR, PTR, PTR],
-            |lo, fx| {
-                let source = fx.load(types::I32, entry, tables::entry::SOURCE);
-                let source = fx.b.ins().uextend(PTR, source);
-                let derived = fx.b.ins().icmp_imm_s(IntCC::NotEqual, source, 0);
-                fx.choose_in(
-                    lo,
-                    derived,
-                    &[types::I8, PTR, PTR, PTR],
-                    |lo, fx| {
-                        let index = fx.b.ins().iadd_imm_s(source, -1);
-                        let parent = tables::entry_at(lo, fx, index);
-                        let above = fx.load(types::I32, parent, tables::entry::SOURCE);
-                        let deeper = fx.b.ins().icmp_imm_s(IntCC::NotEqual, above, 0);
-                        let generation = fx.load(types::I32, parent, tables::entry::GENERATION);
-                        let generation = fx.b.ins().uextend(PTR, generation);
-                        let generation = fx.b.ins().ishl_imm_s(generation, 32);
-                        let parent_handle = fx.b.ins().bor(generation, index);
-                        let next_handle = fx.b.ins().select(deeper, parent_handle, handle);
-                        let next_entry = fx.b.ins().select(deeper, parent, entry);
-                        let zero = fx.ptr(0);
-                        let found = fx.b.ins().select(deeper, zero, handle);
-                        vec![deeper, next_handle, next_entry, found]
-                    },
-                    |_, fx| vec![fx.int(types::I8, 0), handle, entry, fx.ptr(0)],
-                )
-            },
-            |_, fx| vec![fx.int(types::I8, 0), handle, entry, fx.ptr(0)],
-        );
-        (next[0], next[1..].to_vec())
-    })[2];
+    let live = fx.b.ins().icmp_imm_s(IntCC::NotEqual, entry, 0);
+    let found = fx.choose(
+        live,
+        &[PTR],
+        |fx| vec![fx.load(PTR, entry, tables::entry::ACCOUNT)],
+        |fx| vec![fx.ptr(0)],
+    )[0];
     lo.call_routine(fx, Routine::Unlock, &[lock]);
     let reading = call(lo, fx, SWITCH, &[found]);
     latest(lo, fx, reading)

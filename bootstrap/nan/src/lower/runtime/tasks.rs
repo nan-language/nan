@@ -116,7 +116,10 @@ pub mod task {
     pub const SEGMENT: u64 = 368;
     /// Its header's block.
     pub const HEADER: u64 = 376;
-    pub const SIZE: u64 = 416;
+    /// The handle of the outermost account's executor that the executor it was started on is or
+    /// derives from, zero for none.
+    pub const ACCOUNT: u64 = 416;
+    pub const SIZE: u64 = 432;
 }
 
 /// The offsets of an executor thread record's fields: the scheduler's saved context, the task

@@ -1,9 +1,9 @@
-//! Capability tables: the entry each Copy capability's handle names, with its generation, its kind, the entry it derives from and the authority it records, and the minting of the root grant's capabilities; the outbox table's slots are entries of the same table. A capability handle is the entry's index in its low 32 bits and its generation in its high 32. An entry record is its generation, whether it is live (2 while its revocation spreads), its kind, its source's index plus one (the next free entry's for a free one), and four words of state; the second and third words of a `Fs` or `Net` entry hold the address and length of a text the entry owns. A live entry's state never changes once its handle is returned, so an operation reads its words through a snapshot that rechecks the handle once they are read; a text, which revocation frees, is read only under the lock. An outbox's state is its runner's record, its key and whether it is a keyed task's. An executor's state is its cell, the handle of the clock it records, its resolution in nanoseconds, zero standing for one, and its share, packed; its entry also counts the nanoseconds its tasks and those of the executors deriving from it ran, and names the serial executor whose turn its tasks run in, which a serial executor's entry keeps with its waiting tasks, its seed and its picks. A `Clock` entry's state is the nanosecond of the clock that delays count from which its readings count, negative when they run ahead of that clock, then its resolution in nanoseconds, zero standing for one; it also heads the deadlines in flight that `task::within` calls armed through it, linked through their timers. A `WallClock` entry's state is how many nanoseconds the wall clock reads ahead of the clock that delays count, which a host's wall clock reads from the platform instead, then its resolution. An entry of a capability kind holds its minter's state record, then its record when it fits two words, else the address of a block it owns holding the record, then the record's size in its fourth word, zero for one held in place, and after its state words the kind's method table for `sys::Crossing`, zero for a kind that does not cross. A served `Log`, `Random`, `Stdio` or crossed entry derives from an entry of the kind serving it and holds that entry's handle, then the method table of the kind for its service interface. A served `Fs` or `Net` entry holds that handle in place of its directory or network, and the method table after its state words, zero for an entry no kind serves.
+//! Capability tables: the entry each Copy capability's handle names, with its generation, its kind, the entry it derives from and the authority it records, and the minting of the root grant's capabilities; the outbox table's slots are entries of the same table. A capability handle is the entry's index in its low 32 bits and its generation in its high 32. An entry record is its generation, whether it is live (2 while its revocation spreads), its kind, its source's index plus one (the next free entry's for a free one), and four words of state; the second and third words of a `Fs` or `Net` entry hold the address and length of a text the entry owns. A live entry's state never changes once its handle is returned, so an operation reads its words through a snapshot that rechecks the handle once they are read; a text, which revocation frees, is read only under the lock. An outbox's state is its runner's record, its key and whether it is a keyed task's. An executor's state is its cell, the handle of the clock it records, its resolution in nanoseconds, zero standing for one, and its share, packed; its entry also counts the nanoseconds its tasks and those of the executors deriving from it ran, and names the serial executor whose turn its tasks run in, which a serial executor's entry keeps with its waiting tasks, its seed and its picks, and the executor of the outermost account it is or derives from, zero for none. A `Clock` entry's state is the nanosecond of the clock that delays count from which its readings count, negative when they run ahead of that clock, then its resolution in nanoseconds, zero standing for one; it also heads the deadlines in flight that `task::within` calls armed through it, linked through their timers. A `WallClock` entry's state is how many nanoseconds the wall clock reads ahead of the clock that delays count, which a host's wall clock reads from the platform instead, then its resolution. An entry of a capability kind holds its minter's state record, then its record when it fits two words, else the address of a block it owns holding the record, then the record's size in its fourth word, zero for one held in place, and after its state words the kind's method table for `sys::Crossing`, zero for a kind that does not cross. A served `Log`, `Random`, `Stdio` or crossed entry derives from an entry of the kind serving it and holds that entry's handle, then the method table of the kind for its service interface. A served `Fs` or `Net` entry holds that handle in place of its directory or network, and the method table after its state words, zero for an entry no kind serves.
 
 /// The capability table's capacity.
 const TABLES_ENTRIES: u64 = 65_536
 
-const TABLES_ENTRY_RECORD: u64 = 96
+const TABLES_ENTRY_RECORD: u64 = 104
 
 const TABLES_ENTRY_GENERATION: u64 = 0
 
@@ -30,6 +30,8 @@ const TABLES_ENTRY_WAITING: u64 = 72
 const TABLES_ENTRY_SEED: u64 = 80
 
 const TABLES_ENTRY_PICKS: u64 = 88
+
+const TABLES_ENTRY_ACCOUNT: u64 = 96
 
 /// The links of a deadline's timer in its clock entry's deadlines and the clock's handle, after
 /// its timeout's time.
@@ -191,6 +193,8 @@ fn tables_define(mut lo: Lowering, mut fx: Fx, routine: Routine)
                 }
                 let serial = mut fx1.load(PTR, addr: source, offset: TABLES_ENTRY_SERIAL)
                 mut fx1.store(serial, addr: record, offset: TABLES_ENTRY_SERIAL)
+                let account = mut fx1.load(PTR, addr: source, offset: TABLES_ENTRY_ACCOUNT)
+                mut fx1.store(account, addr: record, offset: TABLES_ENTRY_ACCOUNT)
                 let low = mut fx1.b.band_imm_s(params[0], y: 0xFFFF_FFFF)
                 let plus = mut fx1.b.iadd_imm_s(low, y: 1)
                 let index = mut fx1.b.ireduce(clif::Type.Int32, x: plus)
@@ -842,14 +846,15 @@ fn read_live(mut lo: Lowering, mut fx: Fx, handle: clif::Value, table: bool) -> 
     return Snapshot(live: mut fx.b.band(same, y: live), words: words, table: method_table)
 } read_live
 
-/// An executor's share and the handle of its serial executor.
+/// An executor's share and the handles of its serial executor and of its outermost account's.
 struct ExecutorTerms {
     share: clif::Value
     serial: clif::Value
+    account: clif::Value
 } ExecutorTerms
 
-/// The share and the serial executor's handle of the executor's entry a handle names, read
-/// without the lock; a root grant's share and none for a stale handle.
+/// The share, the serial executor's handle and the outermost account's of the executor's entry
+/// a handle names, read without the lock; a root grant's share and none for a stale handle.
 fn executor_terms(mut lo: Lowering, mut fx: Fx, handle: clif::Value) -> ExecutorTerms {
     let record = entry_at(mut lo, mut fx, handle)
     let flags = clif::MemFlags.owned()
@@ -857,12 +862,15 @@ fn executor_terms(mut lo: Lowering, mut fx: Fx, handle: clif::Value) -> Executor
     let share = mut fx.b.atomic_load(PTR, flags, p: share_at)
     let serial_at = mut fx.offset(record, offset: TABLES_ENTRY_SERIAL)
     let serial = mut fx.b.atomic_load(PTR, flags, p: serial_at)
+    let account_at = mut fx.offset(record, offset: TABLES_ENTRY_ACCOUNT)
+    let account = mut fx.b.atomic_load(PTR, flags, p: account_at)
     let live = executor_live(mut fx, record, handle)
     let root = mut fx.ptr(ROOT_SHARE)
     let none = mut fx.ptr(0)
     let share_held = mut fx.b.select(live, x: share, y: root)
     let serial_held = mut fx.b.select(live, x: serial, y: none)
-    return ExecutorTerms(share: share_held, serial: serial_held)
+    let account_held = mut fx.b.select(live, x: account, y: none)
+    return ExecutorTerms(share: share_held, serial: serial_held, account: account_held)
 } executor_terms
 
 /// The share of the executor's entry a handle names, read without the lock, or `stale` for a
@@ -949,7 +957,7 @@ fn tables_new_entry(mut lo: Lowering, mut fx: Fx, kind: clif::Value) -> clif::Va
     let zero32 = mut fx.int(clif::Type.Int32, value: 0)
     mut fx.store(zero32, addr: record, offset: TABLES_ENTRY_SOURCE)
     let zero = mut fx.ptr(0)
-    for word in 0u64..<10 {
+    for word in 0u64..<11 {
         mut fx.store(zero, addr: record, offset: TABLES_ENTRY_STATE + 8 * word)
     }
     let generation = mut fx.load(clif::Type.Int32, addr: record, offset: TABLES_ENTRY_GENERATION)

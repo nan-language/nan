@@ -1,4 +1,4 @@
-//! Runs every task bound to CPU 0 in 1 ms slices keyed by deadline or weighted time but those of class 3, which CPU 0 steals from CPU 1 by halves while CPU 1 steals from CPU 0 before, idling in `mwait`, waking from a sleep, ordering tasks by deadline, sharing the CPU by weight, passing a serial executor's turn by seed, running tasks of class 1, seen under their account's id, in slices of 1 ns, which end before they run, placing a running task under the class its account's share takes as it runs, and giving the sleeps of class 2 a slack.
+//! Runs every task bound to CPU 0 in 1 ms slices keyed by deadline or weighted time but those of class 3, which CPU 0 steals from CPU 1 by halves while CPU 1 steals from CPU 0 before, idling in `mwait`, waking from a sleep, ordering tasks by deadline, sharing the CPU by weight, passing a serial executor's turn by seed, running tasks of class 1, seen under their account's id, in slices of 1 ns, which end before they run, placing a running task under the class its account's share takes as it runs, seeing the account of a task on every executor deriving from it, and giving the sleeps of class 2 a slack.
 
 registers Uart {
     data: u8 at 0x0 write
@@ -21,7 +21,8 @@ const LAX_SLACK_NS: u64 = 2_000_000_000
 
 /// What the policy records: of the steal run, whether it is armed and CPU 0 has stolen, up to three
 /// tasks of class 3 that ran on CPU 0, and the switches of other tasks onto another CPU; the
-/// executor of the task of class 1 it last placed; and the end of the earliest window of a deadline
+/// executor and account of the task of class 1 it last placed; whether it placed a task of no
+/// account; and the end of the earliest window of a deadline
 /// a CPU last idled until.
 struct Probe {
     armed: core::atomic::AtomicBool
@@ -29,6 +30,8 @@ struct Probe {
     seen: mem::List[core::atomic::AtomicU64]
     strays: core::atomic::AtomicU64
     brief: core::atomic::AtomicU64
+    owner: core::atomic::AtomicU64
+    unowned: core::atomic::AtomicBool
     until: core::atomic::AtomicU64
 } Probe
 
@@ -48,6 +51,10 @@ fn Paced.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Placement l
     }
     if task.share.class == 1 {
         discard self.probe.contents().brief.swap(task.executor)
+        discard self.probe.contents().owner.swap(task.account.value_or(0))
+    }
+    if task.account == None {
+        discard self.probe.contents().unowned.swap(true)
     }
     return hw::Placement(cpu: 0, key: key, bound: true)
 } Paced.place
@@ -158,7 +165,7 @@ fn slots(count: u64, alloc: mem::Alloc) -> mem::List[core::atomic::AtomicU64] {
 fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
     let alloc = k.alloc()
     let clock = k.clock()
-    let probe = mem::Shared.of(Probe(armed: core::atomic::AtomicBool.of(false), stole: core::atomic::AtomicBool.of(false), seen: slots(count: 3, alloc), strays: core::atomic::AtomicU64.of(0), brief: core::atomic::AtomicU64.of(0), until: core::atomic::AtomicU64.of(0)), alloc)
+    let probe = mem::Shared.of(Probe(armed: core::atomic::AtomicBool.of(false), stole: core::atomic::AtomicBool.of(false), seen: slots(count: 3, alloc), strays: core::atomic::AtomicU64.of(0), brief: core::atomic::AtomicU64.of(0), owner: core::atomic::AtomicU64.of(0), unowned: core::atomic::AtomicBool.of(false), until: core::atomic::AtomicU64.of(0)), alloc)
     mut k.policy(Paced(probe: probe.share()))
     take k.anchor(0u8, run: fn[take probe](exec: task::Executor) fails task::Cancelled uses wait limits stack 65_536 {
         try await clock.sleep_ns(1_000_000)
@@ -240,6 +247,7 @@ fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
             say(text: "brief account\n")
         }
         try await reshare_run(exec, clock, probe: probe.contents())
+        try await derived_run(exec, probe: probe.contents())
         try await steal_run(exec, clock, probe: probe.contents())
         try await slack_run(exec, clock, probe: probe.contents())
     })
@@ -314,6 +322,47 @@ fn spin_until_placed(clock: sys::Clock, probe: Probe, placed: u64) {
         }
     }
 } spin_until_placed
+
+/// Runs a task of class 1 on each of the executors deriving from an account of class 0, and one on
+/// an account of a coarser root executor, then writes which the policy saw under the outermost
+/// account.
+fn derived_run(exec: task::Executor, probe: Probe) fails task::Cancelled uses wait {
+    let program = exec.split(task::Share(weight: 1, class: 0, reserve_ppm: 0))
+    defer take program.close()
+    let part = program.executor().split(task::Share(weight: 1, class: 1, reserve_ppm: 0))
+    defer take part.close()
+    let serial = part.executor().serial(7)
+    defer take serial.close()
+    try await owned_run(part.executor(), probe, owner: program.id(), name: "split\n")
+    try await owned_run(serial.executor(), probe, owner: program.id(), name: "serial\n")
+    let Ok(coarse) = attempt serial.executor().coarse(1_000) else {
+        return
+    }
+    try await owned_run(coarse, probe, owner: program.id(), name: "coarse\n")
+    let Ok(root) = attempt exec.coarse(1_000) else {
+        return
+    }
+    let apart = root.split(task::Share(weight: 1, class: 1, reserve_ppm: 0))
+    defer take apart.close()
+    try await owned_run(apart.executor(), probe, owner: apart.id(), name: "apart\n")
+    if probe.unowned.load() {
+        say(text: "unowned root\n")
+    }
+} derived_run
+
+/// Runs a task of class 1 on `exec`, then writes `name` when the policy saw it under the account
+/// `owner`.
+fn owned_run(exec: task::Executor, probe: Probe, owner: u64, name: Str) fails task::Cancelled uses wait {
+    discard probe.owner.swap(0)
+    try await task::scope(exec, body: fn(s: task::Scope) {
+        discard s.spawn(fn() limits stack 4_096 {
+        })
+    })
+    if probe.owner.load() == owner {
+        say(text: "owned ")
+        say(text: name)
+    }
+} owned_run
 
 /// Runs four tasks of class 3 spinning on CPU 1, from which CPU 0 steals once, then writes how
 /// many of them ran on CPU 0 and whether every other task stayed bound to it.

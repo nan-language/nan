@@ -147,7 +147,7 @@ impl Checker<'_> {
         let (owner, member) = path.rsplit_once('.').unwrap_or((path.as_str(), ""));
         match (owner, member) {
             ("hw::Mmio" | "hw::Ports", "map")
-            | ("hw::IoSpace", "physical")
+            | ("hw::IoSpace", "physical" | "expose")
             | ("hw::PciFunction", "attach_physical")
             | ("hw::IrqShared", "install" | "install_on" | "install_msi" | "install_platform") => {
                 Some(Authority::Device)
@@ -155,8 +155,9 @@ impl Checker<'_> {
             ("hw::IrqShared", "uninstall" | "limit" | "unmask")
             | (
                 "hw::Mmio" | "hw::Ports" | "hw::Dma" | "hw::DmaShared" | "hw::Iommu"
-                | "hw::IoDomain" | "hw::PciFunction" | "hw::PciKeeper" | "hw::PciPort"
-                | "hw::dma_fence",
+                | "hw::IoDomain" | "hw::IoSpace" | "hw::PciFunction" | "hw::PciKeeper"
+                | "hw::PciPort" | "hw::LentPci" | "hw::PciLoan" | "hw::PciWindow"
+                | "hw::PciDoorbell" | "hw::dma_fence",
                 _,
             ) => Some(Authority::Confined),
             ("hw::Ring0", _) => Some(Authority::Priv),

@@ -1,0 +1,266 @@
+//! PCI functions lent to the jobs and instances of an isolated space: what their kernel serves of each by the handle its claim gives, until it ends or the space gives it back.
+
+/// The operation of an `hw::LentPci` claiming its function, and the words its answer holds: that
+/// its kernel serves the function, its handle, its segment, its requester id, its group's, then
+/// each BAR's CPU address, size and kind.
+const CLAIM: u64 = 0
+
+const CLAIM_LENT: u64 = 1
+
+const CLAIM_BARS: usize = 5
+
+const BAR_COUNT: usize = 6
+
+/// The kinds of a BAR: of 32-bit memory and of 64-bit memory, `BAR_UNASSIGNED` added to that of one
+/// given no address.
+const BAR_NARROW: u64 = 1
+
+const BAR_WIDE: u64 = 3
+
+const BAR_UNASSIGNED: u64 = 4
+
+/// The operations of the handle of a lent function, each of three words.
+const DEVICE_REMOVED: u64 = 0
+
+const DEVICE_CONFIG: u64 = 1
+
+const DEVICE_RESET: u64 = 2
+
+const DEVICE_POWER: u64 = 3
+
+const DEVICE_LINK_POWER: u64 = 4
+
+const DEVICE_MAP: u64 = 5
+
+const DEVICE_UNMAP: u64 = 6
+
+const DEVICE_EXPOSE: u64 = 7
+
+const DEVICE_CONCEAL: u64 = 8
+
+const DEVICE_RING: u64 = 9
+
+const DEVICE_SILENCE: u64 = 10
+
+const DEVICE_RELEASE: u64 = 11
+
+const WORDS_BYTES: usize = 24
+
+/// The failures of those operations telling an `hw::PciError` or an `hw::MsiError`, its position
+/// added, and that no room is left to expose a buffer.
+const PCI_FAILURES: u64 = 0xFFFF_FFFF_FFFF_F100
+
+const MSI_FAILURES: u64 = 0xFFFF_FFFF_FFFF_F200
+
+const UNEXPOSED: u64 = 0xFFFF_FFFF_FFFF_F300
+
+/// Serves an operation of the capability of a crossing kind the space holds for the job or instance
+/// numbered `job`: claims what an `hw::LentPci` lends, and serves another as `kind_invoked` does.
+fn Driven.kind_served(mut self, mut space: sys::load::Space, capability: sys::Handle, operation: u64, args: Untrusted[mem::Bytes], target: u64, capacity: u64, table: Table, job: u64, alloc: mem::Alloc) -> u64 {
+    if operation == CLAIM {
+        match sys::CapabilityId[hw::LentPci](id: 0).of_handle(capability) {
+            Some(loan) => return mut self.claimed(mut space, loan, target, capacity, table, job, alloc)
+            None => {}
+        }
+    }
+    return kind_invoked(mut space, capability, operation, args, target, capacity, table, job, alloc)
+} Driven.kind_served
+
+/// Claims for the job or instance numbered `job` the function `loan` lends, which the space holds
+/// from then on, writing what the space keeps of it at `target`; `INVALID`, giving the function
+/// back, when there is none to claim or the answer does not fit.
+fn Driven.claimed(mut self, mut space: sys::load::Space, loan: hw::LentPci, target: u64, capacity: u64, table: Table, job: u64, alloc: mem::Alloc) -> u64 {
+    let Some(found) = mut self.jobs.get_mut(job) else {
+        return STALE
+    }
+    var running = found
+    let Some(function) = loan.claim(alloc) else {
+        return INVALID
+    }
+    var words = described(function)
+    let Some(device) = mut space.hold(take function, alloc) else {
+        return INVALID
+    }
+    let Some(handle) = table.add(job, holding: Holding.Device(device)) else {
+        mut space.let_go(device)
+        return INVALID
+    }
+    words[1] = handle
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Array[u64, 23]].encode(words, out: mut bytes)
+    let written = encoded(Carrying(bytes: take bytes, handles: mem::List[Carried].empty(alloc)), alloc)
+    let len = u64.widen(written.len())
+    if len > capacity or written_back(mut space, address: target, bytes: written, count: len) != len {
+        mut space.let_go(device)
+        table.taken(handle)
+        return INVALID
+    }
+    mut running.devices.push(device)
+    return len
+} Driven.claimed
+
+/// What a claim's answer holds of a function, its handle left 0.
+fn described(function: hw::PciFunction) -> Array[u64, 23] {
+    var words = Array[u64, 23].filled(0)
+    let address = function.address()
+    words[0] = CLAIM_LENT
+    words[2] = u64.widen(address.segment)
+    words[3] = requester_of(address)
+    words[4] = requester_of(function.group())
+    for index in 0..<BAR_COUNT {
+        match function.bar(u8.fit(index)) {
+            Some(bar) => {
+                let at = CLAIM_BARS + index * 3
+                var kind = BAR_NARROW
+                if bar.wide {
+                    kind = BAR_WIDE
+                }
+                if bar.address.is_none() {
+                    kind += BAR_UNASSIGNED
+                }
+                words[at] = bar.address.value_or(0)
+                words[at + 1] = bar.size
+                words[at + 2] = kind
+            }
+            None => {}
+        }
+    }
+    return words
+} described
+
+fn requester_of(address: hw::PciAddress) -> u64 {
+    return (u64.widen(address.bus) << 8) | (u64.widen(address.device) << 3) | u64.widen(address.function)
+} requester_of
+
+/// Serves an operation of the function numbered `device` that the space holds by `handle`, whose
+/// doorbells wake the task running the space.
+fn device_served(mut space: sys::load::Space, device: u64, handle: u64, operation: u64, args: Untrusted[mem::Bytes], door: Door, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> u64 {
+    if operation == DEVICE_RELEASE {
+        mut space.let_go(device)
+        door.table.taken(handle)
+        return 0
+    }
+    let Some(words) = device_words(args.view()) else {
+        return INVALID
+    }
+    let word = words[0]
+    let second = words[1]
+    if operation == DEVICE_UNMAP {
+        mut space.unmap_window(device, address: word)
+        return 0
+    }
+    if operation == DEVICE_CONCEAL {
+        mut space.conceal(device, address: word)
+        return 0
+    }
+    if operation == DEVICE_SILENCE {
+        mut space.remove_doorbell(device, name: word)
+        return 0
+    }
+    if operation == DEVICE_MAP {
+        return match attempt mut space.map_window(device, index: u8.truncate(word.min(0xFF)), offset: second, bytes: words[2], mut frames) {
+            Ok(address) => address
+            Err(error) => pci_failure(error)
+        }
+    }
+    if operation == DEVICE_EXPOSE {
+        return match mut space.expose(device, address: word, bytes: second, alloc) {
+            Some(bus) => bus.value
+            None => UNEXPOSED
+        }
+    }
+    if operation == DEVICE_RING {
+        return doorbell_added(mut space, device, entry: word, cpu: second, name: words[2], door)
+    }
+    let answer = mut space.with_function(device, body: fn(mut function: hw::PciFunction) => function_served(mut function, operation, word))
+    return answer.value_or(STALE)
+} device_served
+
+/// Adds a doorbell to the function numbered `device` that wakes the task running the space, which
+/// then tells the space's runtime `name`.
+fn doorbell_added(mut space: sys::load::Space, device: u64, entry: u64, cpu: u64, name: u64, door: Door) -> u64 {
+    if entry > 0xFFFF or cpu >= u64.widen(hw::cpu_count()) {
+        return msi_failure(hw::MsiError.Unsupported)
+    }
+    return match attempt mut space.add_doorbell(device, name, entry: u16.truncate(entry), cpu: u32.truncate(cpu), signal: door.woken.share(), value: WOKE_ORDERS) {
+        Ok(_) => 0
+        Err(error) => msi_failure(error)
+    }
+} doorbell_added
+
+/// Serves an operation on a function that reaches nothing of the space.
+fn function_served(mut function: hw::PciFunction, operation: u64, word: u64) -> u64 {
+    if operation == DEVICE_REMOVED {
+        if function.removed() {
+            return 1
+        }
+        return 0
+    }
+    if operation == DEVICE_CONFIG {
+        return u64.widen(function.config_read(u8.truncate(word & 0xFC)))
+    }
+    let done = if operation == DEVICE_RESET {
+        attempt mut function.reset()
+    } else if operation == DEVICE_LINK_POWER {
+        attempt mut function.link_power(on: word != 0)
+    } else if operation == DEVICE_POWER and word == 0 {
+        attempt mut function.set_power(hw::PowerState.On)
+    } else if operation == DEVICE_POWER {
+        attempt mut function.set_power(hw::PowerState.Suspended)
+    } else {
+        Err(hw::PciError.Unsupported)
+    }
+    return match done {
+        Ok(_) => 0
+        Err(error) => pci_failure(error)
+    }
+} function_served
+
+/// The three words of an operation, none for arguments of another length.
+validator fn device_words(raw: Untrusted[Slice[u8]]) -> Option[Array[u64, 3]] {
+    let bytes = raw.inspect()
+    if bytes.len() != WORDS_BYTES {
+        return None
+    }
+    var words = Array[u64, 3].filled(0)
+    for index in 0usize..<3 {
+        words[index] = bytes.u64_le(index * 8)
+    }
+    return Some(words)
+} device_words
+
+fn pci_failure(error: hw::PciError) -> u64 {
+    return PCI_FAILURES + match error {
+        hw::PciError.NotMemory => 0
+        hw::PciError.Misaligned => 1
+        hw::PciError.TooSmall => 2
+        hw::PciError.Taken => 3
+        hw::PciError.Unmapped => 4
+        hw::PciError.Removed => 5
+        hw::PciError.Unsupported => 6
+        hw::PciError.Unresponsive => 7
+    }
+} pci_failure
+
+fn msi_failure(error: hw::MsiError) -> u64 {
+    return MSI_FAILURES + match error {
+        hw::MsiError.Exhausted => 0
+        hw::MsiError.Unreachable => 1
+        hw::MsiError.Unsupported => 2
+    }
+} msi_failure
+
+/// The order posting the signal of a doorbell that rang, none when none did or the record does not
+/// fit `capacity`; its entry is that of any of `jobs`.
+fn ring_order(mut space: sys::load::Space, jobs: mem::Map[u64, Running], capacity: u64) -> Option[Start] {
+    if u64.widen(START_BYTES) > capacity {
+        return None
+    }
+    for entry in jobs {
+        let Some(name) = mut space.take_ring() else {
+            return None
+        }
+        return Some(Start(order: ORDER_RING, id: 0, job: entry.value().job, input: name, input_len: 0, bell: 0, ports: 0, port_count: 0, held: 0, runner: 0, granted: 0, granted_len: 0, budget: 0, headed: 0, header: Array[u8, 32].filled(0)))
+    }
+    return None
+} ring_order

@@ -214,7 +214,7 @@ pub open struct Isolation derives Send {
 struct Door {
     table: Table
     asks: task::Cown[Asks]
-    woken: hw::Signal[u64]
+    woken: mem::Shared[hw::Signal[u64]]
     next: core::atomic::AtomicU64
     carries: task::Cown[mem::List[Carry]]
     moves: task::Cown[Option[task::Sender[Moving]]]
@@ -224,7 +224,7 @@ struct Door {
 /// The door of an isolation whose own capabilities are those of `services`, `moves` sending to the
 /// task keeping the frames moving into its space while it takes any.
 fn Door.of(services: Services, take moves: Option[task::Sender[Moving]], alloc: mem::Alloc) -> Door {
-    return Door(table: Table.of(services, alloc), asks: task::Cown.of(Asks(open: true, list: mem::List[Ask].empty(alloc)), alloc), woken: hw::Signal[u64].empty(), next: core::atomic::AtomicU64.of(1), carries: task::Cown.of(mem::List[Carry].empty(alloc), alloc), moves: task::Cown.of(take moves, alloc), tokens: core::atomic::AtomicU64.of(1))
+    return Door(table: Table.of(services, alloc), asks: task::Cown.of(Asks(open: true, list: mem::List[Ask].empty(alloc)), alloc), woken: mem::Shared.of(hw::Signal[u64].empty(), alloc), next: core::atomic::AtomicU64.of(1), carries: task::Cown.of(mem::List[Carry].empty(alloc), alloc), moves: task::Cown.of(take moves, alloc), tokens: core::atomic::AtomicU64.of(1))
 } Door.of
 
 /// Where an instance runs in an isolated space: the capability reaching the door of its isolation,
@@ -309,10 +309,10 @@ struct Reading {
 } Reading
 
 /// The record from which a space's runtime starts a job or instance, or abandons one: what it
-/// orders, the number of the job or instance, its entry, where its input lies and its length, the
-/// address of its link's doorbell, where the records of its link's channels lie and their count,
-/// 1 when it is the instance of a component entry that the link's first channel carries, 0 for a
-/// job, the handle of its runner capability, where the encoding of what crossed into the space's
+/// orders, the number of the job or instance, its entry, where its input lies, or the name of the
+/// doorbell that rang, and its length, the address of its link's doorbell, where the records of
+/// its link's channels lie and their count, 1 when it is the instance of a component entry that the
+/// link's first channel carries, 0 for a job, the handle of its runner capability, where the encoding of what crossed into the space's
 /// table for its world lies and its length, the bytes of the frames it lent, and 1 when its tasks
 /// start under a header, 0 for none, with that header's bytes.
 struct Start derives Copy {
@@ -347,6 +347,7 @@ enum Holding derives Copy {
     Runner
     Kind(sys::Handle)
     Bridge
+    Device(u64)
 } Holding
 
 /// An entry of a space's table: the number of the job or instance it was added for, 0 for the
@@ -568,7 +569,7 @@ fn Isolation.wake(self, why: u64) {
 /// Wakes the task running the space of the isolation of a door.
 fn Door.wake(self, why: u64) {
     hw::without_irqs(fn(t: hw::IrqsDisabled) {
-        self.woken.post(t, value: why)
+        self.woken.contents().post(t, value: why)
     })
 } Door.wake
 
@@ -595,8 +596,8 @@ const WOKE_RUNG: u64 = 1
 const WOKE_ORDERS: u64 = 2
 
 /// The operation of the orders handle, which takes the kernel's next order, and the orders it
-/// gives: starting a job or instance, abandoning one, and telling one of the end of a bridge it
-/// holds or of the reply to a waiting call it made.
+/// gives: starting a job or instance, abandoning one, telling one of the end of a bridge it holds
+/// or of the reply to a waiting call it made, and posting the signal of a doorbell of a function.
 const TAKE: u64 = 0
 
 const ORDER_START: u64 = 0
@@ -604,6 +605,8 @@ const ORDER_START: u64 = 0
 const ORDER_ABANDON: u64 = 1
 
 const ORDER_NOTICE: u64 = 2
+
+const ORDER_RING: u64 = 3
 
 /// The handles of a space's table holding the standard streams and file system of its services,
 /// its test runs and its kernel's orders.
@@ -1101,6 +1104,7 @@ struct Running {
     runner: sys::Runner
     ids: mem::Map[u64, Carried]
     frames: mem::List[u64]
+    devices: mem::List[u64]
     halted: mem::Shared[core::atomic::AtomicBool]
     breached: Option[Breach]
     abandoning: bool
@@ -1205,7 +1209,7 @@ fn driven(cpu: hw::Ring0, tenant: u64, clock: sys::Clock, services: Services, is
                     discard attempt await forgotten(isolation)
                     return
                 }
-                match attempt await isolation.door.contents().woken.wait() {
+                match attempt await isolation.door.contents().woken.contents().wait() {
                     Ok(_) => {}
                     Err(cancelled) => {
                         spaces_released(take placing, mut frames)
@@ -1309,7 +1313,7 @@ fn turned(cpu: hw::Ring0, tenant: u64, clock: sys::Clock, services: Services, is
     }
     match held.waiting {
         Some(woke) => {
-            held.state.regs[register(ROLE_RESULT)] = Untrusted.of(woke | held.orders())
+            held.state.regs[register(ROLE_RESULT)] = Untrusted.of(woke | held.orders(running))
             held.waiting = None
         }
         None => {}
@@ -1512,7 +1516,7 @@ fn admitted(cpu: hw::Ring0, tenant: u64, isolation: Isolation, take joining: Joi
     for address in ports {
         mut unmapping.push(address)
     }
-    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, halted: take halted, breached: None, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
+    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, devices: mem::List[u64].empty(alloc), halted: take halted, breached: None, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
     mut held.pending.push(Pending(id: id, bundle: take bundle, component: take component, input: take input, header: header, held: instance, frames: take addresses, keys: take keys, channels: take channels, runner: acting, granting: take granted, bridging: holding_back))
     mut placing.push(Placed(space: take returned_space, driving: take held))
 } admitted
@@ -1616,8 +1620,8 @@ fn Driven.charge(self) -> Option[Charge] {
 } Driven.charge
 
 /// `WOKE_ORDERS` when the kernel has orders for the space's runtime, 0 otherwise.
-fn Driven.orders(self) -> u64 {
-    if self.abandons.len() > 0 or self.startable().is_some() or self.noticeable().is_some() {
+fn Driven.orders(self, space: sys::load::Space) -> u64 {
+    if space.ringing() or self.abandons.len() > 0 or self.startable().is_some() or self.noticeable().is_some() {
         return WOKE_ORDERS
     }
     return 0
@@ -1636,10 +1640,10 @@ fn Driven.startable(self) -> Option[usize] {
 
 /// Whether the kernel can still give the space's runtime an order while it has none to take: the
 /// start of an instance once the ends of its bridges are open, what the other end of a bridge the
-/// space holds wrote or read, or the result of a message a job or instance sent through its runner
-/// capability.
-fn Driven.wakeable(self) -> bool {
-    if self.bridges.len() > 0 {
+/// space holds wrote or read, the result of a message a job or instance sent through its runner
+/// capability, or the ring of a doorbell.
+fn Driven.wakeable(self, space: sys::load::Space) -> bool {
+    if self.bridges.len() > 0 or space.has_doorbells() {
         return true
     }
     for start in self.pending {
@@ -1687,8 +1691,8 @@ fn Driven.ended_all(mut self, mut space: sys::load::Space, kind: u64, report: St
     self.abandons = mem::List[u64].empty(alloc)
 } Driven.ended_all
 
-/// Ends the job or instance numbered `id`, unmapping its link's frames and those of its bridges'
-/// ends, leaving the image of its bundle, whose frames go back to `frames`, taking back the entries
+/// Ends the job or instance numbered `id`, giving back the functions it claimed, unmapping its
+/// link's frames and those of its bridges' ends, leaving the image of its bundle, whose frames go back to `frames`, taking back the entries
 /// of the space's table added for it and closing those ends: `Abandoned` once its holder abandoned
 /// it, `Trapped` with the trap `Breach.trapping` gives once it wrote a breach, and as `otherwise`
 /// says otherwise. The space owes it the frames it lent, less those its
@@ -1696,6 +1700,9 @@ fn Driven.ended_all(mut self, mut space: sys::load::Space, kind: u64, report: St
 fn Driven.job_ended(mut self, mut space: sys::load::Space, id: u64, take otherwise: Outcome, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) {
     let Some(running) = mut self.jobs.remove(id) else {
         return
+    }
+    for device in running.devices {
+        mut space.let_go(device)
     }
     for address in running.frames {
         mut space.unshare(address)
@@ -1757,13 +1764,13 @@ fn Driven.served(mut self, cpu: hw::Ring0, tenant: u64, clock: sys::Clock, servi
             } else if number == CALL_WAIT {
                 self.runs = 0
                 let deadline = user_word(self.state.regs[register(0)])
-                if self.orders() != 0 {
+                if self.orders(space) != 0 {
                     answer = WOKE_ORDERS
-                } else if deadline == 0 and not self.wakeable() {
+                } else if deadline == 0 and not self.wakeable(space) {
                     mut self.ended_all(mut space, kind: ABANDONED, report: "", mut frames, alloc)
                     return
                 } else {
-                    self.waiting = Some(try await slept_until(clock, deadline, rang: isolation.door.contents().woken))
+                    self.waiting = Some(try await slept_until(clock, deadline, rang: isolation.door.contents().woken.contents()))
                     return
                 }
             } else if number == CALL_DRAW {
@@ -1891,7 +1898,8 @@ fn Driven.invoked(mut self, cpu: hw::Ring0, tenant: u64, clock: sys::Clock, serv
             }
         }
         Holding.Runner => return try await mut self.runner_invoked(isolation, mut space, handle, job: entry.job, operation, args, target, capacity, mut frames)
-        Holding.Kind(capability) => return kind_invoked(mut space, capability, operation, args, target, capacity, table: isolation.door.contents().table, job: entry.job, alloc)
+        Holding.Kind(capability) => return mut self.kind_served(mut space, capability, operation, args, target, capacity, table: isolation.door.contents().table, job: entry.job, alloc)
+        Holding.Device(device) => return device_served(mut space, device, handle, operation, args, door: isolation.door.contents(), mut frames, alloc)
         Holding.Bridge => return try await mut self.bridge_invoked(mut space, handle, operation, args, target, capacity, mut frames, alloc)
     }
     return INVALID
@@ -1987,10 +1995,15 @@ fn every_halted(jobs: mem::Map[u64, Running]) -> bool {
 } every_halted
 
 /// Serves the taking of the kernel's next order: writes at `target` the record ordering the space's
-/// runtime to abandon a job or instance, to start one as `Driven.started` does, or telling one what
+/// runtime to post the signal of a doorbell, to abandon a job or instance, to start one as
+/// `Driven.started` does, or telling one what
 /// its kernel tells it, with what it is told after it, and gives its length, which is past
 /// `capacity` when the order does not fit, then writing nothing; `INVALID` when there is no order.
 fn Driven.order_taken(mut self, mut space: sys::load::Space, target: u64, capacity: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> u64 {
+    match ring_order(mut space, jobs: self.jobs, capacity) {
+        Some(record) => return written_back(mut space, address: target, bytes: record_bytes(record, count: START_BYTES, alloc), count: u64.widen(START_BYTES))
+        None => {}
+    }
     if self.abandons.len() > 0 {
         let id = self.abandons[0]
         let Some(running) = self.jobs.get(id) else {
@@ -3221,8 +3234,8 @@ fn trap_of(kind: u64, report: Str, alloc: mem::Alloc) -> sys::Trap
 
 /// The first task of a space's runtime: takes each order of its kernel, waiting for its kernel to
 /// have orders, starting each job or instance it orders on a task of its own, in a domain of its own
-/// run, abandoning the domain of each it orders abandoned, and telling each what its kernel tells
-/// it.
+/// run, abandoning the domain of each it orders abandoned, telling each what its kernel tells it and
+/// posting the signal of each doorbell that rang.
 pkg fn isolated() fails task::Cancelled uses wait limits stack 16_384 {
     let granted = space_base()
     let alloc = granted.alloc
@@ -3235,6 +3248,10 @@ pkg fn isolated() fails task::Cancelled uses wait limits stack 16_384 {
                 continue
             }
             let record = order.record
+            if record.order == ORDER_RING {
+                doorbell_rang(record.input)
+                continue
+            }
             if record.order == ORDER_ABANDON {
                 let found = await when mut domains => mut domains.remove(record.id)
                 match found {
@@ -4428,3 +4445,7 @@ fn wait_orders() fails task::Cancelled uses wait
 
 /// The number of a trap's kind.
 fn trap_number(trap: sys::Trap) -> u64 limits pure, notrap, terminates
+
+/// Posts the signal of the doorbell of a name its kernel gives, before any other task of the space
+/// runs.
+fn doorbell_rang(name: u64)

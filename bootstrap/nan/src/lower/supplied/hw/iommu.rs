@@ -1,8 +1,9 @@
 //! The operations std's `hw` supplies to its IOMMU and PCI code: the unit record the runtime
 //! state names, its lock and invalidation, chunks, runtime records and holdings, cache line
 //! write-backs, the platform's tables, the entry root, the kernel clock, PCI configuration
-//! accesses, and the calls of that code the runtime makes for the kernel's accessors, DMA
-//! buffers, register windows over BARs and settlement.
+//! accesses, the system calls on a PCI function lent to an isolated space, and the calls of that
+//! code the runtime makes for the kernel's accessors, DMA buffers, register windows over BARs and
+//! settlement.
 
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, condcodes::IntCC};
 
@@ -11,7 +12,7 @@ use super::super::super::call::Invoked;
 use super::super::super::fx::{Fx, PTR};
 use super::super::super::machine::Stub;
 use super::super::super::runtime::system::map_chunks;
-use super::super::super::runtime::{Routine, report, state};
+use super::super::super::runtime::{Routine, report, space, state};
 use super::super::super::{Instance, Lowering};
 use super::super::Supply;
 use crate::nir::{Callable, FnRef, Role};
@@ -148,9 +149,29 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
             config(lo, fx, supply, Some(supply.param(3).scalar()), 2);
             supply.done(lo, fx);
         }
+        "space_call" => {
+            let given = match lo.user() || lo.portable() {
+                true => space_call(lo, fx, supply),
+                false => fx.int(PTR, -1),
+            };
+            supply.ret(lo, fx, Held::Scalar(given));
+        }
         _ => return false,
     }
     true
+}
+
+/// An invocation of the capability a handle names with an operation and its three words.
+fn space_call(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> Value {
+    let words = fx.slot(3 * 8, 8);
+    for index in 0..3 {
+        let word = supply.param(2 + index).scalar();
+        fx.store(word, words, 8 * index as u64);
+    }
+    let length = fx.ptr(3 * 8);
+    let handle = supply.param(0).scalar();
+    let operation = supply.param(1).scalar();
+    space::call(lo, fx, space::INVOKE, &[handle, operation, words, length])
 }
 
 /// A PCI configuration access of `width` bytes: through the ECAM a nonzero first parameter

@@ -76,10 +76,12 @@ const A64_READ_ONLY: u64 = 0x0060_0000_0000_0F8B
 const A64_WRITABLE: u64 = 0x0060_0000_0000_0F0B
 
 /// The bits of user-mode entries by kind: a page of code, of read-only data and of writable data,
-/// a table and a writable 2 MiB block. On x86_64 present, user and execute-disable, the pages and
-/// the block writable but code, the table writable and the block large; on AArch64 a page, table
-/// or block descriptor, the access flag, inner-shareable normal write-back memory, non-global and
-/// accessible at EL0, read-only but writable data, execute-never at EL1 and, for data, at EL0.
+/// a table, a writable 2 MiB block and a page of device registers. On x86_64 present, user and
+/// execute-disable, the pages and the block writable but code, the table writable, the block large
+/// and the device page uncached; on AArch64 a page, table or block descriptor, the access flag,
+/// inner-shareable normal write-back memory but device registers, non-global and accessible at
+/// EL0, read-only but writable data and registers, execute-never at EL1 and, for data and
+/// registers, at EL0.
 const X64_USER_CODE: u64 = 0x5
 
 const X64_USER_READ_ONLY: u64 = 0x8000_0000_0000_0005
@@ -89,6 +91,8 @@ const X64_USER_WRITABLE: u64 = 0x8000_0000_0000_0007
 const X64_USER_TABLE: u64 = 0x7
 
 const X64_USER_BLOCK: u64 = 0x8000_0000_0000_0087
+
+const X64_USER_DEVICE: u64 = 0x8000_0000_0000_001F
 
 const A64_USER_PAGE: u64 = 0x0020_0000_0000_0F4B
 
@@ -766,23 +770,26 @@ fn Lowering.window_entry(mut self, mut fx: Fx, physical: clif::Value, kind: clif
 } Lowering.window_entry
 
 /// The entry of a kind mapping a page, table or 2 MiB block at a physical address for user mode,
-/// `kind` being 0 for code, 1 for read-only data, 2 for writable data, 3 for a table and 4 for a
-/// writable block; non-global, so that a space's translations end with its tag's.
+/// `kind` being 0 for code, 1 for read-only data, 2 for writable data, 3 for a table, 4 for a
+/// writable block and 5 for a page of device registers; non-global, so that a space's translations
+/// end with its tag's.
 fn Lowering.user_entry(mut self, mut fx: Fx, physical: clif::Value, kind: clif::Value) -> clif::Value {
-    var entries = Array[u64, 4].filled(X64_USER_CODE)
+    var entries = Array[u64, 5].filled(X64_USER_CODE)
     entries[1] = X64_USER_READ_ONLY
     entries[2] = X64_USER_WRITABLE
     entries[3] = X64_USER_TABLE
-    var block = X64_USER_BLOCK
+    entries[4] = X64_USER_BLOCK
+    var device = X64_USER_DEVICE
     if self.ck.db().target.arch() == Some(workspace::Arch.Aarch64) {
         entries[0] = A64_USER_PAGE | 0x80
         entries[1] = A64_USER_PAGE | 0x80 | (1 << 54)
         entries[2] = A64_USER_PAGE | (1 << 54)
         entries[3] = WINDOW_TABLE
-        block = (A64_USER_PAGE & ~0x2) | (1 << 54)
+        entries[4] = (A64_USER_PAGE & ~0x2) | (1 << 54)
+        device = (A64_USER_PAGE & ~0x1C) | (1 << 54)
     }
-    var bits = mut fx.ptr(block)
-    for index in 0usize..<4 {
+    var bits = mut fx.ptr(device)
+    for index in 0usize..<5 {
         let this = mut fx.b.icmp_imm_s(clif::IntCC.Equal, x: kind, y: i64.fit(index))
         let value = mut fx.ptr(entries[index])
         bits = mut fx.b.select(this, x: value, y: bits)

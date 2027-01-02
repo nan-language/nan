@@ -1,0 +1,452 @@
+//! Lends the virtio entropy device to the job of a nanos bundle, which drives it by its registers, its DMA and its doorbell, held by an I/O domain: in an isolated space, then there by a job that traps waiting for its bytes, whose function the kernel takes back, then there again, in the kernel's own space, and once the loan has ended.
+
+registers Uart {
+    data: u8 at 0x0 write
+} Uart
+
+registers Selector {
+    key: u16 at 0x0 write
+} Selector
+
+registers Data {
+    byte: u8 at 0x0 read
+} Data
+
+/// The fw_cfg key of the file directory, and the bytes of a file's name in it.
+const DIRECTORY: u16 = 0x19
+
+const NAME_BYTES: usize = 56
+
+/// What the job is asked and what it answers, as it declares them.
+pub closed enum Ask derives Encode {
+    Draw
+    Trap
+} Ask
+
+pub closed struct Drawn derives Encode {
+    pub bytes: u32
+    pub rung: u64
+    pub taken: bool
+    pub reset: bool
+} Drawn
+
+/// The device and vendor ids of a modern virtio entropy device.
+const ENTROPY_DEVICE: u32 = 0x1044_1AF4
+
+/// The serial port serving the jobs' logs, their standard streams closed and their random source
+/// giving nothing.
+struct Console {
+} Console
+
+impl Console: sys::Kind[u8, u8]
+
+impl Console: sys::LogService
+
+impl Console: sys::StdioService
+
+impl Console: sys::RandomService
+
+fn Console.log(self, level: sys::LogLevel, message: Str, value: Str) limits stack 4_096 {
+    say(text: message)
+    say(text: ": ")
+    say(text: value)
+    say(text: "\n")
+} Console.log
+
+fn Console.read_in(self, mut buf: SliceMut[u8]) -> usize fails sys::StdioError limits stack 4_096 {
+    fail sys::StdioError.Closed
+} Console.read_in
+
+fn Console.write_out(self, data: Slice[u8]) limits stack 4_096 {
+} Console.write_out
+
+fn Console.write_err(self, data: Slice[u8]) limits stack 4_096 {
+} Console.write_err
+
+fn Console.fill(self, mut buf: SliceMut[u8]) limits stack 4_096 {
+} Console.fill
+
+fn say(text: Str) {
+    say_bytes(text.as_bytes())
+} say
+
+fn say_bytes(bytes: Slice[u8]) {
+    var uart = trusted "the board decodes port 0x3F8 to its first 16550 UART and nothing else maps it" { hw::Ports[Uart].map(0x3F8) }
+    for byte in bytes {
+        mut uart.write(Uart.data, value: byte)
+    }
+    take uart.unmap()
+} say_bytes
+
+fn say_number(value: u64) {
+    var digits = Array[u8, 20].filled(0)
+    var count: usize = 0
+    var left = value
+    loop {
+        digits[count] = b'0' + u8.truncate(left % 10)
+        count += 1
+        left = left / 10
+        if left == 0 {
+            break
+        }
+    }
+    var uart = trusted "the board decodes port 0x3F8 to its first 16550 UART and nothing else maps it" { hw::Ports[Uart].map(0x3F8) }
+    while count > 0 {
+        count -= 1
+        mut uart.write(Uart.data, value: digits[count])
+    }
+    take uart.unmap()
+} say_number
+
+/// Reads a big-endian number of `count` bytes from the fw_cfg data port.
+fn read_be(mut data: hw::Ports[Data], count: u32) -> u64 {
+    var value: u64 = 0
+    for _ in 0..<count {
+        value = (value << 8) | u64.widen(mut data.read(Data.byte))
+    }
+    return value
+} read_be
+
+/// The fw_cfg file of a name: its key and size, a zero key when there is none.
+struct Found derives Copy {
+    key: u16
+    size: u64
+} Found
+
+fn find_file(mut data: hw::Ports[Data], name: Str) -> Found {
+    var found = Found(key: 0, size: 0)
+    for _ in 0..<read_be(mut data, count: 4) {
+        let size = read_be(mut data, count: 4)
+        let key = u16.truncate(read_be(mut data, count: 2))
+        discard read_be(mut data, count: 2)
+        var same = true
+        for index in 0..<NAME_BYTES {
+            let byte = mut data.read(Data.byte)
+            var wanted: u8 = 0
+            if index < name.as_bytes().len() {
+                wanted = name.as_bytes()[index]
+            }
+            same = same and byte == wanted
+        }
+        if same {
+            found = Found(key: key, size: size)
+        }
+    }
+    return found
+} find_file
+
+/// The bytes of the fw_cfg file of a name, empty when there is none.
+fn fw_file(name: Str, alloc: mem::Alloc) -> mem::Bytes {
+    var selector = trusted "the board decodes port 0x510 to the fw_cfg selector" { hw::Ports[Selector].map(0x510) }
+    var data = trusted "the board decodes port 0x511 to the fw_cfg data port" { hw::Ports[Data].map(0x511) }
+    mut selector.write(Selector.key, value: DIRECTORY)
+    let found = find_file(mut data, name)
+    var bytes = mem::Bytes.empty(alloc)
+    if found.key != 0 {
+        mut selector.write(Selector.key, value: found.key)
+        for _ in 0..<found.size {
+            mut bytes.push(mut data.read(Data.byte))
+        }
+    }
+    take selector.unmap()
+    take data.unmap()
+    return bytes
+} fw_file
+
+fn stop(text: Str) -> Never {
+    say(text)
+    loop {
+    }
+} stop
+
+/// The kernel's policy, which keeps every task on CPU 0 with 1 ms slices.
+struct OneCpu {
+} OneCpu
+
+impl OneCpu: hw::Policy
+
+fn OneCpu.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Placement limits notrap, terminates, noalloc, stack 4_096 {
+    return hw::Placement(cpu: 0, key: 0, bound: false)
+} OneCpu.place
+
+fn OneCpu.steal(self, t: hw::IrqsDisabled, cpu: u32, round: u32) -> Option[hw::Steal] limits notrap, terminates, noalloc, stack 4_096 {
+    return None
+} OneCpu.steal
+
+fn OneCpu.slice(self, t: hw::IrqsDisabled, cpu: u32, task: hw::TaskView) -> u64 limits notrap, terminates, noalloc, stack 4_096 {
+    return 1_000_000
+} OneCpu.slice
+
+fn OneCpu.idle(self, t: hw::IrqsDisabled, cpu: u32, until_ns: Option[u64]) -> hw::Idle limits notrap, terminates, noalloc, stack 4_096 {
+    return hw::Idle.Halt
+} OneCpu.idle
+
+/// The frames the isolated space takes, and those each job lends it.
+const SPACE_FRAMES: usize = 4_096
+
+const LOAN_FRAMES: usize = 8_192
+
+/// The bytes of usable memory the kernel's heap grows by.
+const HEAP_BYTES: u64 = 16_777_216
+
+/// What the kernel serves every job.
+struct Grants derives Copy {
+    clock: sys::Clock
+    console: Console
+    exec: task::Executor
+    alloc: mem::Alloc
+} Grants
+
+fn services(grants: Grants) -> nanos::Services {
+    let Ok(log) = attempt sys::Log.served(grants.console) else {
+        stop(text: "no log\n")
+    }
+    let Ok(stdio) = attempt sys::Stdio.served(grants.console) else {
+        stop(text: "no stdio\n")
+    }
+    let Ok(random) = attempt sys::Random.served(grants.console) else {
+        stop(text: "no random\n")
+    }
+    return nanos::Services(clock: grants.clock, log: log, stdio: stdio, random: random, fs: sys::Fs.denied(), net: sys::Net.denied())
+} services
+
+fn device_caps(loan: hw::PciLoan, alloc: mem::Alloc) -> nanos::Caps {
+    var caps = nanos::Caps.empty(alloc)
+    mut nanos::Cap[hw::LentPci].put(mut caps, key: "device", capability: loan.lent())
+    return caps
+} device_caps
+
+fn encoded(ask: Ask, alloc: mem::Alloc) -> mem::Bytes {
+    var bytes = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Ask].encode(ask, out: mut bytes)
+    return bytes
+} encoded
+
+fn released(take functions: mem::List[hw::PciFunction]) {
+    for function in take functions {
+        take function.release()
+    }
+} released
+
+/// The modern virtio entropy device of a list, the others released.
+fn entropy_of(take functions: mem::List[hw::PciFunction]) -> hw::PciFunction {
+    var others = functions
+    loop {
+        let Some(function) = mut others.pop() else {
+            break
+        }
+        if function.config_read(0) == ENTROPY_DEVICE {
+            released(take others)
+            return function
+        }
+        take function.release()
+    }
+    released(take others)
+    stop(text: "no entropy device\n")
+} entropy_of
+
+/// The last frame of a list, or a stop when none is left.
+fn next_frame(mut frames: mem::List[hw::PhysFrame[4_096]]) -> hw::PhysFrame[4_096] {
+    let Some(frame) = mut frames.pop() else {
+        stop(text: "out of frames\n")
+    }
+    return frame
+} next_frame
+
+fn frames_taken(mut frames: mem::List[hw::PhysFrame[4_096]], count: usize, alloc: mem::Alloc) -> mem::List[hw::PhysFrame[4_096]] {
+    var taken = mem::List[hw::PhysFrame[4_096]].empty(alloc)
+    for _ in 0..<count {
+        mut taken.push(next_frame(mut frames))
+    }
+    return taken
+} frames_taken
+
+/// Gives up the frames and the CPU's privileges, which the frames hold from now on.
+fn given_up(take cpu: hw::Ring0, take frames: mem::List[hw::PhysFrame[4_096]]) {
+    var left = frames
+    let holder = next_frame(mut left)
+    let base = holder.base()
+    mut left.push(take holder)
+    trusted "the frame holds the privileges, and no value owns them from now on" { hw::Ptr[hw::Ring0].of_addr(usize.widen(base + 8)).write(take cpu) }
+    for frame in take left {
+        let own = frame.base()
+        trusted "the frame holds itself, and no value owns it from now on" { hw::Ptr[hw::PhysFrame[4_096]].of_addr(usize.widen(own)).write(take frame) }
+    }
+} given_up
+
+fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
+    let alloc = k.alloc()
+    let clock = k.clock()
+    let Some(loader) = k.loader() else {
+        stop(text: "no loader\n")
+    }
+    let Some(cpu) = mut k.ring0() else {
+        stop(text: "no ring0\n")
+    }
+    var regions = mut k.regions()
+    var frames = mem::List[hw::PhysFrame[4_096]].empty(alloc)
+    let Some(region) = mut regions.pop() else {
+        stop(text: "no usable memory\n")
+    }
+    var heap = region
+    let Some(rest) = mut heap.split(at: heap.base() + HEAP_BYTES) else {
+        stop(text: "too little memory\n")
+    }
+    k.grow_heap(take heap)
+    take rest.frames(mut frames)
+    let Some(iommu) = mut k.iommu() else {
+        stop(text: "no iommu\n")
+    }
+    let function = entropy_of(mut k.pci_functions())
+    mut k.policy(OneCpu())
+    take k.anchor(0u8, run: fn[take loader, take cpu, take frames, take iommu, take function](exec: task::Executor) fails task::Cancelled uses wait limits stack 262_144 {
+        let consoles = sys::Minter[Console, u8, u8].of(0, alloc)
+        let grants = Grants(clock: clock, console: consoles.mint(0), exec: exec, alloc: alloc)
+        var pool = frames
+        discard attempt await lent(cpu, loader, grants, iommu, take function, frames: mut pool)
+        take consoles.close()
+        take iommu.release()
+        given_up(take cpu, frames: take pool)
+    })
+} main
+
+/// Lends a function to jobs of the entropy bundle, one after the other.
+fn lent(
+    cpu: hw::Ring0,
+    loader: sys::load::Loader,
+    grants: Grants,
+    iommu: hw::Iommu,
+    take function: hw::PciFunction,
+    mut frames: mem::List[hw::PhysFrame[4_096]],
+    ) fails task::Cancelled uses wait {
+    let alloc = grants.alloc
+    let Ok(domain) = attempt iommu.domain() else {
+        take function.release()
+        stop(text: "no domain\n")
+    }
+    defer take domain.close()
+    var given = function
+    let Some(held) = mut given.keeper() else {
+        take given.release()
+        return
+    }
+    take given.release()
+    var keeper = held
+    defer take keeper.release()
+    let loan = keeper.lend(domain.space(), alloc)
+    let bundle = fw_file(name: "opt/nan/entropy", alloc)
+    discard attempt await isolated_draws(cpu, loader, bundle: bundle.view(), caps: device_caps(loan, alloc), mut keeper, grants, mut frames)
+    discard attempt await own_draw(loader, bundle: bundle.view(), caps: device_caps(loan, alloc), name: "own space", grants)
+    let stale = device_caps(loan, alloc)
+    take loan.end()
+    discard attempt await own_draw(loader, bundle: bundle.view(), caps: take stale, name: "ended loan", grants)
+} lent
+
+/// Runs in one isolated space a job that draws, one that traps, whose function the kernel then takes
+/// back and hands over again, and one that draws.
+fn isolated_draws(
+    cpu: hw::Ring0,
+    loader: sys::load::Loader,
+    bundle: Slice[u8],
+    caps: nanos::Caps,
+    mut keeper: hw::PciKeeper,
+    grants: Grants,
+    mut frames: mem::List[hw::PhysFrame[4_096]],
+    ) fails task::Cancelled uses wait {
+    let alloc = grants.alloc
+    let Ok(job) = trusted "the harness built the bundle against this kernel" { attempt loader.isolate_unverified(bundle, alloc) } else {
+        stop(text: "unloadable\n")
+    }
+    let link = nanos::Link.of(next_frame(mut frames), alloc)
+    var extended = Some(hw::ExtendedState.of(next_frame(mut frames)))
+    var held = frames_taken(mut frames, count: SPACE_FRAMES, alloc)
+    var loan = frames_taken(mut frames, count: LOAN_FRAMES, alloc)
+    discard attempt await nanos::isolate(cpu, tenant: 1, services: services(grants), frames: mut held, mut extended, exec: grants.exec, alloc, body: fn[mut loan, mut keeper](space: nanos::Isolation) fails task::Cancelled uses wait {
+        report(name: "isolated", outcome: attempt await nanos::run_isolated(space, job, link, services: services(grants), caps, input: encoded(Ask.Draw, alloc), frames: mut loan, exec: grants.exec, alloc), alloc)
+        report(name: "trapping", outcome: attempt await nanos::run_isolated(space, job, link, services: services(grants), caps, input: encoded(Ask.Trap, alloc), frames: mut loan, exec: grants.exec, alloc), alloc)
+        match mut keeper.reclaim() {
+            Some(function) => {
+                say(text: "the kernel took the function back\n")
+                take function.release()
+            }
+            None => say(text: "the function is not back\n")
+        }
+        report(name: "isolated again", outcome: attempt await nanos::run_isolated(space, job, link, services: services(grants), caps, input: encoded(Ask.Draw, alloc), frames: mut loan, exec: grants.exec, alloc), alloc)
+    })
+    for frame in take held {
+        mut frames.push(take frame)
+    }
+    for frame in take loan {
+        mut frames.push(take frame)
+    }
+    match extended {
+        Some(owned) => mut frames.push(take owned.into_frame())
+        None => {
+        }
+    }
+    take link.release(mut frames)
+} isolated_draws
+
+/// Runs a job that draws in the kernel's space.
+fn own_draw(
+    loader: sys::load::Loader,
+    bundle: Slice[u8],
+    take caps: nanos::Caps,
+    name: Str,
+    grants: Grants,
+    ) fails task::Cancelled uses wait {
+    let alloc = grants.alloc
+    let Ok(prepared) = trusted "the harness built the bundle against this kernel" { attempt loader.prepare_unverified(bundle, alloc) } else {
+        stop(text: "unverified\n")
+    }
+    let Ok(loaded) = attempt take prepared.load() else {
+        stop(text: "unloadable\n")
+    }
+    defer take loaded.unload()
+    let served = services(grants)
+    let world = nanos::World(alloc: alloc, exec: grants.exec, clock: grants.clock, random: served.random, log: served.log, stdio: served.stdio, fs: served.fs, net: served.net, caps: take caps)
+    match attempt await nanos::run(loaded.share(), take world, input: encoded(Ask.Draw, alloc), domain: sys::Abandoner.new(), exec: grants.exec, alloc) {
+        Ok(ended) => report(name, outcome: Ok(take ended), alloc)
+        Err(_) => say(text: "did not run\n")
+    }
+} own_draw
+
+/// Writes how a run ended and what it drew.
+fn report(name: Str, take outcome: Result[nanos::Ended, nanos::IsolatedError], alloc: mem::Alloc) {
+    say(text: name)
+    match outcome {
+        Ok(nanos::Ended.Returned(bytes)) => match attempt mem::wire::Codec[Drawn].decode(Untrusted.of(bytes.view()), alloc) {
+            Ok(drawn) => {
+                say(text: ": drew ")
+                say_flag(drawn.bytes > 0)
+                say(text: ", rung ")
+                say_number(drawn.rung)
+                say(text: ", window taken ")
+                say_flag(drawn.taken)
+                say(text: ", reset ")
+                say_flag(drawn.reset)
+                say(text: "\n")
+            }
+            Err(_) => say(text: ": undecodable\n")
+        }
+        Ok(nanos::Ended.Failed(rendered)) => {
+            say(text: " failed ")
+            say(text: rendered.as_str())
+            say(text: "\n")
+        }
+        Ok(nanos::Ended.Trapped(trap)) => {
+            var text = text::String.empty(alloc)
+            mut text.write(Dyn[Render].view(trap), budget: 4_096)
+            say(text: " ")
+            say(text: text.as_str())
+        }
+        else => say(text: " ended otherwise\n")
+    }
+} report
+
+fn say_flag(value: bool) {
+    match value {
+        true => say(text: "true")
+        false => say(text: "false")
+    }
+} say_flag

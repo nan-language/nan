@@ -1,8 +1,8 @@
 //! Jobs a kernel runs from the bundles of nanos programs: the call of a loaded bundle's job entry,
 //! the rendering of a job's failure into a buffer, and the `host::World` a host-compatible entry
 //! receives; in an isolated space, the runtime's own grants, its calls of the job entry, the
-//! system calls through which it reaches its kernel and the waits on its doorbell and on its
-//! kernel's orders; and for its kernel, the registers of those calls and the traps a space
+//! system calls through which it reaches its kernel, the waits on its doorbell and on its kernel's
+//! orders and the rings of its PCI functions; and for its kernel, the registers of those calls and the traps a space
 //! reports.
 
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, Value, condcodes::IntCC};
@@ -14,6 +14,7 @@ use super::super::runtime::tables::mint_base;
 use super::super::runtime::tasks::{operation, trap_record};
 use super::super::runtime::{Routine, report, space};
 use super::super::trap::{KINDS, kind_number};
+use super::hw::iommu::call_hw;
 use super::sys::view;
 use super::{Supply, render, sims};
 use crate::check::ty::Ty;
@@ -99,6 +100,10 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
             let record = word_of(fx, supply.param(0));
             let kind = fx.load(PTR, record, trap_record::KIND);
             supply.ret(lo, fx, Held::Scalar(kind));
+        }
+        "nanos::doorbell_rang" => {
+            call_hw(lo, fx, "lent_rung", &[supply.param(0)]);
+            supply.done(lo, fx);
         }
         "nanos::trap_of" => trap_of(lo, fx, supply),
         "nanos::register" => {

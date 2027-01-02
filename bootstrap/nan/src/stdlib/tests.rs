@@ -21,7 +21,7 @@ fn std_checks_without_diagnostics() {
 }
 
 /// The types of the values only machine targets give.
-const MACHINE_VALUES: [&str; 29] = [
+const MACHINE_VALUES: [&str; 33] = [
     "boot::Machine",
     "boot::Kernel",
     "boot::HeapMeter",
@@ -44,6 +44,10 @@ const MACHINE_VALUES: [&str; 29] = [
     "hw::PciFunction",
     "hw::PciPort",
     "hw::PciKeeper",
+    "hw::LentPci",
+    "hw::PciLoan",
+    "hw::PciWindow",
+    "hw::PciDoorbell",
     "hw::Region",
     "hw::PhysFrame",
     "hw::UserFrame",
@@ -54,9 +58,11 @@ const MACHINE_VALUES: [&str; 29] = [
 ];
 
 /// The other functions no test or example on the host can call.
-const HOST_UNCALLABLE: [&str; 7] = [
+const HOST_UNCALLABLE: [&str; 9] = [
     "hw::Mmio.map",
     "hw::Ports.map",
+    "hw::IoSpace.expose",
+    "hw::IoSpace.conceal",
     "hw::Idt.of_vectors",
     "hw::Anchor.with",
     "sys::load::Table.look",

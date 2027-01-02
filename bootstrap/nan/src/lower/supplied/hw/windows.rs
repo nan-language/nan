@@ -101,6 +101,15 @@ pub fn dma(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             let pointer = fx.load(PTR, place, 0);
             let sret = supply.sret.expect("a bus address's slot");
             fx.store(pointer, sret, 0);
+            if lo.machine() {
+                let mapping = fx.load(PTR, place, 8);
+                let mapped = fx.b.ins().icmp_imm_s(IntCC::NotEqual, mapping, 0);
+                fx.when(mapped, |fx| {
+                    let delta = fx.load(PTR, mapping, MAPPING_DELTA);
+                    let bus = fx.b.ins().iadd(pointer, delta);
+                    fx.store(bus, sret, 0);
+                });
+            }
             supply.ret(lo, fx, Held::Address(sret));
         }
         member => panic!("no lowering of a DMA buffer's {member}"),
@@ -145,8 +154,10 @@ fn map_pages(
     (pages, mapping.scalar())
 }
 
-/// The bytes of a page an I/O domain maps.
+/// The bytes of a page an I/O domain maps, and the offset in a mapping's record of what the bus
+/// addresses of its pages add to their own.
 const PAGE: u64 = 4_096;
+const MAPPING_DELTA: u64 = 40;
 
 /// The bit of a window's word set when the window reaches a simulated block, which a machine
 /// test image holds beside windows mapped over devices; no port, physical address or block's

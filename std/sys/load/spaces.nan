@@ -41,8 +41,8 @@ pub open struct Isolated derives Send {
 /// maps from the start of the user window up to the user frames it shares, laid out as `plan`
 /// gives, the pages of its boot area it has drawn and those of the images it joined after its boot
 /// area, and the tables of pages it took for them, each in order of index, a bit per page for user
-/// frames, set while it maps one there, and the bundles whose images it maps, in order of address;
-/// the tables mapping the entry area follow those of the window.
+/// frames, set while it maps one there, the bundles whose images it maps, in order of address, and
+/// the functions lent to it; the tables mapping the entry area follow those of the window.
 pub open linear struct Space derives Send {
     tenant: u64
     root: hw::PageTableRoot
@@ -53,6 +53,7 @@ pub open linear struct Space derives Send {
     shared: u64
     plan: Plan
     images: mem::List[Image]
+    devices: Devices
 } Space
 
 /// The image of a bundle a space maps: the bundle's bytes, its first page and the first page past
@@ -431,6 +432,7 @@ pub fn Space.draw(mut self, address: u64, len: u64, mut frames: mem::List[hw::Ph
 
 pub fn Space.give_back(mut self, address: u64, len: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) fails DrawError {
     let range = try self.boot_pages(address, len)
+    mut self.cut(range)
     var unmapped = false
     for index in range.low..<range.end {
         let at = self.drawn_from(index)
@@ -468,6 +470,7 @@ pub fn Space.adopt(mut self, address: u64, take moved: mem::List[hw::PhysFrame[4
         given_back(take moved, mut frames)
         fail DrawError.Exhausted
     }
+    mut self.cut(range)
     var given = moved
     for index in range.low..<range.end {
         discard attempt mut self.table_for(index, mut frames)
@@ -487,10 +490,11 @@ pub fn Space.adopt(mut self, address: u64, take moved: mem::List[hw::PhysFrame[4
     untag(self.root)
 } Space.adopt
 
-/// Gives back every frame the space took.
+/// Lets go of every function lent to the space, then gives back every frame it took.
 pub fn Space.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]]) {
-    let Space(tenant: _, root: root, tables: tables, pages: pages, drawn: drawn, taken_tables: taken_tables, shared: _, plan: _, images: _) = self
+    let Space(tenant: _, root: root, tables: tables, pages: pages, drawn: drawn, taken_tables: taken_tables, shared: _, plan: _, images: _, devices: devices) = self
     untag(root)
+    devices_ended(take devices, mut frames)
     mut frames.push(take root.into_frame())
     given_back(take tables, mut frames)
     given_back(take pages, mut frames)
@@ -597,7 +601,8 @@ fn Space.drawn_from(self, index: u64) -> usize {
     return low
 } Space.drawn_from
 
-/// The address of the runtime's export of an index, failing for one it does not define.
+/// The address of the runtime's export of an index, zero, which no space maps, for the data of a
+/// kernel's interrupts and CPUs, which it does not define.
 fn runtime_export(image: Slice[u8], runtime: Parts, index: u64) -> u64 fails LoadError {
     var reader = Reader(at: runtime.exports.start, end: runtime.exports.start + runtime.exports.len)
     let count = try mut reader.uvar(image)
@@ -608,8 +613,11 @@ fn runtime_export(image: Slice[u8], runtime: Parts, index: u64) -> u64 fails Loa
         discard try mut reader.uvar(image)
     }
     let offset = try mut reader.uvar(image)
-    if offset == 0 or offset > runtime.size {
+    if offset > runtime.size {
         fail LoadError.Interface
+    }
+    if offset == 0 {
+        return 0
     }
     return USER_WINDOW + offset - 1
 } runtime_export
@@ -680,7 +688,7 @@ fn mapped(plan: Plan, reach: Reach, tenant: u64, mut frames: mem::List[hw::PhysF
     for index in 0u64..<count {
         write_entry(tables[1].base() + index * 8, value: user_entry(tables[usize.widen(index) + 2].base(), kind: USER_TABLE))
     }
-    let space = Space(tenant: tenant, root: hw::PageTableRoot.of(take root), tables: take tables, pages: take pages, drawn: mem::List[Drawn].empty(alloc), taken_tables: mem::List[Drawn].empty(alloc), shared: 0, plan: plan, images: mem::List[Image].empty(alloc))
+    let space = Space(tenant: tenant, root: hw::PageTableRoot.of(take root), tables: take tables, pages: take pages, drawn: mem::List[Drawn].empty(alloc), taken_tables: mem::List[Drawn].empty(alloc), shared: 0, plan: plan, images: mem::List[Image].empty(alloc), devices: Devices.none(alloc))
     for index in 0u64..<plan.shared {
         write_entry(space.entry_of(index), value: user_entry(space.pages[usize.widen(index)].base(), kind: space.kind_of(index)))
     }

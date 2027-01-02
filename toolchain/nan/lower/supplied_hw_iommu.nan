@@ -1,4 +1,4 @@
-//! The operations std's `hw` supplies to its IOMMU and PCI code: the unit record the runtime state names, its lock and invalidation, chunks, runtime records and holdings, cache line write-backs, the platform's tables, the entry root, the kernel clock, PCI configuration accesses, and the calls of that code the runtime makes for the kernel's accessors, DMA buffers, register windows over BARs and settlement.
+//! The operations std's `hw` supplies to its IOMMU and PCI code: the unit record the runtime state names, its lock and invalidation, chunks, runtime records and holdings, cache line write-backs, the platform's tables, the entry root, the kernel clock, PCI configuration accesses, the system calls on a PCI function lent to an isolated space, and the calls of that code the runtime makes for the kernel's accessors, DMA buffers, register windows over BARs and settlement.
 
 /// The configuration ports of PCI configuration mechanism #1: the address, whose high bit
 /// enables it, and the data.
@@ -161,10 +161,30 @@ fn pci_lower(mut lo: Lowering, mut fx: Fx, supply: Supply, name: Str) -> bool {
             discard pci_config(mut lo, mut fx, supply, write: Some(supply.param(3).scalar_value()), width: 2)
             supply.done(mut lo, mut fx)
         }
+        "space_call" => {
+            let given = if lo.user() or lo.portable() {
+                lent_call(mut lo, mut fx, supply)
+            } else {
+                mut fx.int(PTR, value: -1)
+            }
+            supply.ret(mut lo, mut fx, held: Held.Scalar(given))
+        }
         else => return false
     }
     return true
 } pci_lower
+
+/// An invocation of the capability a handle names with an operation and its three words.
+fn lent_call(mut lo: Lowering, mut fx: Fx, supply: Supply) -> clif::Value {
+    let words = mut fx.slot(24, align: 8)
+    for index in 0usize..<3 {
+        let word = supply.param(2 + index).scalar_value()
+        mut fx.store(word, addr: words, offset: u64.widen(index) * 8)
+    }
+    let length = mut fx.ptr(24)
+    let args = fx.list4(supply.param(0).scalar_value(), b: supply.param(1).scalar_value(), c: words, d: length)
+    return space_call(mut lo, mut fx, number: SPACE_INVOKE, args: args.view())
+} lent_call
 
 /// A PCI configuration access of `width` bytes: through the ECAM a nonzero first parameter
 /// names, or on x86_64 through the configuration ports, which a lock keeps to one CPU at a time.

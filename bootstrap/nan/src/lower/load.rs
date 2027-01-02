@@ -94,25 +94,28 @@ const A64_ENTRIES: [u64; 4] = [
 ];
 
 /// The bits of user-mode entries by kind: a page of code, of read-only data and of writable
-/// data, a table and a writable 2 MiB block. On x86_64 present, user and execute-disable, the
-/// pages and the block writable but code, the table writable and the block large; on AArch64 a
-/// page, table or block descriptor, the access flag, inner-shareable normal write-back memory,
-/// non-global and accessible at EL0, read-only but writable data, execute-never at EL1 and, for
-/// data, at EL0.
-const X64_USER_ENTRIES: [u64; 5] = [
+/// data, a table, a writable 2 MiB block and a page of device registers. On x86_64 present, user
+/// and execute-disable, the pages and the block writable but code, the table writable, the block
+/// large and the device page uncached; on AArch64 a page, table or block descriptor, the access
+/// flag, inner-shareable normal write-back memory but device registers, non-global and accessible
+/// at EL0, read-only but writable data and registers, execute-never at EL1 and, for data and
+/// registers, at EL0.
+const X64_USER_ENTRIES: [u64; 6] = [
     0x5,
     0x8000_0000_0000_0005,
     0x8000_0000_0000_0007,
     0x7,
     0x8000_0000_0000_0087,
+    0x8000_0000_0000_001F,
 ];
 const A64_USER_PAGE: u64 = 0x3 | 0x400 | 0x300 | (2 << 2) | 0x800 | 0x40 | 1 << 53;
-const A64_USER_ENTRIES: [u64; 5] = [
+const A64_USER_ENTRIES: [u64; 6] = [
     A64_USER_PAGE | 0x80,
     A64_USER_PAGE | 0x80 | 1 << 54,
     A64_USER_PAGE | 1 << 54,
     0x3,
     (A64_USER_PAGE & !0x2) | 1 << 54,
+    (A64_USER_PAGE & !0x1C) | 1 << 54,
 ];
 
 /// The address bits of an x86_64 CR3 value and of an AArch64 `TTBR0_EL1` value.
@@ -772,8 +775,8 @@ impl Lowering<'_, '_> {
     }
 
     /// The entry of a kind mapping a page, table or 2 MiB block at a physical address for user
-    /// mode, `kind` being 0 for code, 1 for read-only data, 2 for writable data, 3 for a table
-    /// and 4 for a writable block; non-global, so that a space's translations end with its tag's.
+    /// mode, `kind` being 0 for code, 1 for read-only data, 2 for writable data, 3 for a table,
+    /// 4 for a writable block and 5 for a page of device registers; non-global, so that a space's translations end with its tag's.
     pub fn user_entry(&mut self, fx: &mut Fx, physical: Value, kind: Value) -> Value {
         let entries = match self.ck.db.target.arch() {
             Some(Arch::Aarch64) => A64_USER_ENTRIES,

@@ -967,6 +967,111 @@ pub fn reclaimed(mut keeper: hw::PciKeeper) -> Option[hw::PciFunction] {
 } reclaimed
 ```
 
+## Lent functions
+
+A kernel **lends** a PCI function through its keeper to whoever holds an `hw::LentPci`, a capability of a [crossing kind](14-authority.md#crossing-kinds), so that a driver drives it by the same code in the kernel's space and in an [isolated space](#isolated-spaces).
+
+```nan-api
+// module: hw
+
+pub open struct LentPci {
+} LentPci
+
+pub open linear struct PciLoan derives Send {
+} PciLoan
+
+pub open linear struct PciDoorbell derives Send {
+} PciDoorbell
+
+pub open linear struct PciWindow derives Send {
+} PciWindow
+
+pub fn PciKeeper.lend(self, space: IoSpace, alloc: mem::Alloc) -> PciLoan
+
+pub fn PciLoan.lent(self) -> LentPci
+
+pub fn PciLoan.end(take self)
+
+pub fn LentPci.claim(self, alloc: mem::Alloc) -> Option[PciFunction]
+
+pub fn PciFunction.space(self) -> Option[IoSpace]
+
+pub fn PciFunction.doorbell(mut self, entry: u16, cpu: u32, take signal: mem::Shared[Signal[u64]], value: u64) -> PciDoorbell fails MsiError
+
+pub fn PciDoorbell.release(take self)
+
+pub fn PciFunction.window(mut self, index: u8, offset: u64, bytes: u64) -> PciWindow fails PciError
+
+pub fn PciWindow.base(self) -> u64
+
+pub fn PciWindow.release(take self)
+
+pub fn IoSpace.expose(self, bus: u64, frames: Slice[u64]) -> bool
+
+pub fn IoSpace.conceal(self, bus: u64, pages: u64)
+```
+
+- `keeper.lend(space, alloc)` makes a loan of the keeper's function in the space of an I/O domain, `loan.lent()` a capability of it, and `take loan.end()` ends it: its capabilities are stale from then on, and a function claimed through them stays with its holder.
+- `lent.claim(alloc)` returns `Some` of the function once it is handed back to its keeper, attached to the loan's space as `attach` attaches it, and `None` while it is not handed back, when its keeper was released, when it does not attach, or when `lent` is stale. Released or settled, the function is handed back to its keeper, which reclaims it or lends it on.
+- `function.space()` is the space the function is attached to, in which its driver makes its DMA buffers, and `None` for a function attached to none or to physical memory.
+- `mut function.doorbell(entry: e, cpu: n, take signal, value: v)` makes the interrupt of entry e of the function's MSI-X table, or for e of 0 the one of the MSI capability of a function without MSI-X, a **doorbell**, which posts v to `signal` ([signals](#signals)) each time it arrives, delivered to CPU n. It fails as `msix` and `msi` refuse. Releasing the doorbell, or settlement, ends the interrupt as `uninstall` does.
+- A function claimed in an isolated space is **held** by its kernel for the space, and the operations of a driver on it act through system calls. `of_bar` maps the pages its window reaches into the space, at addresses of its own, and fails with `Unsupported` for a BAR of less than 4 KiB, with `Taken` too when one of those pages holds registers of a window of the kernel's own or of the function's MSI-X table or pending bit array, and with `Unmapped` when the space's isolation has no frame left for the tables mapping them. A DMA buffer made in the function's space has the bus address `0x4000_0000` plus its offset in the space's [user window](#isolated-spaces), at which the kernel maps its pages in the loan's domain for as long as the buffer lives; no other buffer's bus address in that domain may lie in the 1 GiB from `0x4000_0000`. A doorbell posts once for the arrivals since its last post, and the kernel masks an interrupt arriving more than 50,000 times a second until the space has taken its post. `msix`, `msi` and `intx` refuse with `Unsupported`, as no interrupt fn runs in the space; `attach` accepts the function's own space alone, and `attach_physical` and `keeper` give `Unsupported` and `None`.
+- A function the space held is cut off and handed back to its keeper when its driver releases it, when the job or instance that claimed it ends, and when the space ends, before any frame its DMA reached leaves the space.
+- `mut function.window(index, offset, bytes)` reserves the `bytes` bytes from `offset` of BAR `index` for a kernel that maps them elsewhere, failing as `of_bar` does of a claimed function; `window.base()` is their CPU address, and `take window.release()` ends the window. `space.expose(bus, frames)` maps the 4 KiB frames at the addresses `frames` holds at the bus addresses from `bus` in the domain of `space`, readable and writable, and returns whether it mapped them all, mapping none otherwise: when `bus` is not a multiple of 4,096, when one of those pages is mapped, when no memory for the domain's tables is left, or when the space is stale. It is a trusted primitive whose soundness condition is that the frames belong to the caller until `space.conceal(bus, pages)` unmaps the `pages` pages from `bus`, after which no device reaches them.
+- An `hw::PciLoan`, an `hw::PciWindow` and an `hw::PciDoorbell` are resources of the domain run holding them, which its settlement ends. The operations of this section are confined operations ([I/O domains](23-low-level.md#io-domains)) with the device fact, but `expose`, which is a device operation.
+
+```nan
+// file: sensor/package.nan
+//! A driver for NaN OS.
+
+package sensor {
+    language 1
+    targets x86_64-nanos
+    entry main
+    allow confined in sensor
+} sensor
+
+// file: sensor/sensor.nan
+//! Waits for an interrupt of the function its world lends.
+
+pub closed enum DriverError derives Render {
+    Missing(nanos::CapError) from
+    Unclaimed
+    Doorbell(hw::MsiError) from
+    Cancelled(task::Cancelled) from
+} DriverError
+
+fn main(take world: nanos::World, take entry: u16) -> u64 fails DriverError uses wait {
+    let lent = try nanos::Cap[hw::LentPci].get(world.caps, key: "device")
+    let Some(claimed) = lent.claim(world.alloc) else {
+        fail DriverError.Unclaimed
+    }
+    var function = claimed
+    defer take function.release()
+    let signal = mem::Shared.of(hw::Signal[u64].empty(), alloc: world.alloc)
+    let doorbell = try mut function.doorbell(entry, cpu: 0, signal: signal.share(), value: 1)
+    defer take doorbell.release()
+    return try await signal.contents().wait()
+} main
+```
+
+```nan
+// file: manager/package.nan
+//! A device manager lending functions to drivers.
+
+package manager {
+    language 1
+    targets x86_64-bare
+} manager
+
+// file: manager/manager.nan
+//! Lends a function outside a confined module.
+
+pub fn lent(keeper: hw::PciKeeper, domain: hw::IoDomain, alloc: mem::Alloc) -> hw::PciLoan {
+    return keeper.lend(domain.space(), alloc) // error: authority.ungranted
+} lent
+```
+
 ## PCI ports
 
 A **PCI port** is an `hw::PciPort`, a bridge below a host bridge that `boot::Kernel.pci_ports` lists ([anchor](#anchor)): a PCIe root port, switch upstream port or switch downstream port, or another bridge. A root or downstream port may have a **slot**, which a card enters and leaves through native PCIe hot plug.
@@ -1885,6 +1990,30 @@ pub fn Space.give_back(mut self, address: u64, len: u64, mut frames: mem::List[h
 
 pub fn Space.adopt(mut self, address: u64, take moved: mem::List[hw::PhysFrame[4_096]], mut frames: mem::List[hw::PhysFrame[4_096]]) fails DrawError
 
+pub fn Space.hold(mut self, take function: hw::PciFunction, alloc: mem::Alloc) -> Option[u64]
+
+pub fn Space.with_function[T: Any](mut self, device: u64, body: fn(mut function: hw::PciFunction) -> T) -> Option[T]
+
+pub fn Space.map_window(mut self, device: u64, index: u8, offset: u64, bytes: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> u64 fails hw::PciError
+
+pub fn Space.unmap_window(mut self, device: u64, address: u64)
+
+pub fn Space.expose(mut self, device: u64, address: u64, bytes: u64, alloc: mem::Alloc) -> Option[hw::BusAddr]
+
+pub fn Space.conceal(mut self, device: u64, address: u64)
+
+pub fn Space.add_doorbell(mut self, device: u64, name: u64, entry: u16, cpu: u32, take signal: mem::Shared[hw::Signal[u64]], value: u64) fails hw::MsiError
+
+pub fn Space.remove_doorbell(mut self, device: u64, name: u64)
+
+pub fn Space.take_ring(mut self) -> Option[u64]
+
+pub fn Space.ringing(self) -> bool
+
+pub fn Space.has_doorbells(self) -> bool
+
+pub fn Space.let_go(mut self, device: u64)
+
 pub closed enum DrawError derives Copy, Eq, Render {
     Outside
     Exhausted
@@ -1897,7 +2026,7 @@ pub fn Space.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]])
 - `loader.isolate_unverified(bundle, alloc)` is `isolate` without the signature check. It is a trusted primitive whose soundness condition is that `bundle` is a bundle the toolchain built against the kernel's interface file.
 - `sys::load::Isolated.of_test(image, alloc)` makes, from a copy of `image` drawn through `alloc`, the isolated bundle of a [test image](22-testing.md#emulator-runs) of a nanos target, which runs alone in its spaces in place of the user-mode runtime: a bundle whose part 1 is empty, which imports nothing, whose job entry is the start of its runtime and which states the bytes of its boot area. It fails with `Malformed` for any other bytes, and its spaces map no bundle after it; `isolated.job()` gives none.
 - `isolated.space(cpu, data, tenant, mut frames, alloc)` makes a space whose threads run for `tenant` ([user mode](#user-mode)) of frames taken from the end of `frames`, each cleared: from `0x80_0000_0000`, the **user window**, it maps the runtime's image, relocated for its address there, its pages mapped as `prepare` maps them but for user mode; then the runtime's stack and `data` bytes the caller lays out, readable and writable, never executable; then 32 pages for the user frames it shares; then the boot area the runtime runs over, whose boot heap holds 768 MiB, of which it maps only the pages drawn; then the images of the bundles it joins. The window spans at most 1 GiB. Its root maps the window and the entry area `cpu.entry_area()` gives ([split tables](#split-tables)), each page of the entry area with the attributes the running root maps it with then, and nothing else. It fails with `Unplaceable` when `frames` holds too few frames or the entry area reaches the window.
-- `isolated.join(mut space, mut frames, alloc)` maps the bundle's image into `space` at the first pages after its boot area that no image maps and that hold it, relocated for its address there, its imports bound to the runtime's exports and its pages mapped as `prepare` maps them but for user mode, each from a frame taken from the end of `frames` and cleared, as is each table of pages it needs, and links its line tables with theirs; it maps nothing when `space` maps the image of `isolated` or of a share of it already, and counts each join of the image. It gives the bundle as `space` places it, sharing its copies, whose `job()` and `component(name)` give its entries there. It fails, mapping nothing, with `Unplaceable` when `frames` holds too few frames or the window has no room left for the image, and with `Interface` when `space` runs another runtime than the bundle's, as a test image's spaces do, or the bundle imports what the runtime does not export.
+- `isolated.join(mut space, mut frames, alloc)` maps the bundle's image into `space` at the first pages after its boot area that no image maps and that hold it, relocated for its address there, its imports bound to the runtime's exports and its pages mapped as `prepare` maps them but for user mode, each from a frame taken from the end of `frames` and cleared, as is each table of pages it needs, and links its line tables with theirs; it maps nothing when `space` maps the image of `isolated` or of a share of it already, and counts each join of the image. It gives the bundle as `space` places it, sharing its copies, whose `job()` and `component(name)` give its entries there. It fails, mapping nothing, with `Unplaceable` when `frames` holds too few frames or the window has no room left for the image, and with `Interface` when `space` runs another runtime than the bundle's, as a test image's spaces do, or the bundle imports what the runtime does not export. An import of the data of a kernel's interrupts and CPUs is bound to the address zero, which no space maps, as only the kernel's side of an operation reaches them.
 - `isolated.leave(mut space, mut frames)` undoes a join of the image of `isolated`, or of a share of it, in `space`, and does nothing when `space` maps none: once every join of the image is undone, it unlinks the image's line tables and unmaps its pages, giving the frame of each back to `frames`, as it does each table of those pages that then maps none. A thread of the space translates none of those pages from its next run on.
 - `space.start()` is the address at which a thread runs the runtime, with the address of a start record the caller lays out in its first argument register, which a test image reads and the user-mode runtime does not, and that of the boot area, `space.boot_area()`, in its second; its stack pointer starts at `space.stack()`, and the caller's data starts at `space.data()`.
 - `space.share(frame)` maps `frame`, readable and writable, never executable, at the first of the pages for user frames that maps none, and gives its address there; it fails with `Unplaceable` once those pages all map one. The space does not own the frame, `read` and `write` do not reach it, and its mapping ends with `space.unshare(address)`, which unmaps the user frame the space shares at `address`, if any, or with the space.
@@ -1905,7 +2034,9 @@ pub fn Space.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]])
 - `space.read(address, len, alloc)` copies `len` bytes of the space from `address`, and `space.write(address, bytes)` copies `bytes` into pages of the space mapped writable, each failing with `hw::UserAddrError.Unmapped` for a range the space does not map so.
 - `space.draw(address, len, mut frames)` maps, readable and writable and never executable, each page of the boot area that `len` bytes from `address` touch and the space does not map, each from a frame taken from the end of `frames` and cleared, as is each table of pages it needs for them that the space does not hold, and gives how many pages it mapped. It fails, mapping nothing, with `DrawError.Outside` when the range reaches outside the boot area and with `Exhausted` when `frames` holds fewer frames than it would take. `space.give_back(address, len, mut frames)` unmaps each page of the boot area those bytes touch that the space maps, giving its frame back to `frames`, and fails with `Outside` as `draw` does. A thread of the space translates none of those pages from its next run on.
 - `space.adopt(address, take moved, mut frames)` maps the frames of `moved`, in order and as they are, at the pages of the boot area from `address`, readable and writable and never executable, giving back to `frames` the frame of each of those pages the space maps already and taking from the end of `frames`, cleared, each table of pages it needs. It fails, mapping nothing and giving `moved` to `frames`, with `DrawError.Outside` when `address` is not a page's or the pages reach outside the boot area, and with `Exhausted` when `frames` holds fewer frames than the tables it would take.
-- `take space.release(mut frames)` gives back to `frames` every frame the space took, those of the pages drawn among them.
+- `mut space.hold(take function, alloc)` holds a function attached to an I/O domain for the space and gives its number there, or `None`, releasing it, for one attached to none; `mut space.let_go(device)` cuts the function of that number off and releases it, ending its windows, doorbells and exposed pages, and `with_function` calls `body` with it. `map_window` maps the registers that a [window](#lent-functions) over `bytes` bytes from `offset` of BAR `index` reserves into the space's threads, readable, writable and uncached, in the 1 GiB past the user window, taking the tables of pages it needs from the end of `frames`, and gives the address of the first byte; `unmap_window` ends the window at `address`. `expose` maps the pages holding `bytes` bytes of the boot area from `address`, a page's, in the function's I/O domain and gives their bus address, `None` when the space does not map them all or `hw::IoSpace.expose` maps them not; `conceal` unmaps those exposed from `address`, as `give_back` and `adopt` do before a page exposed leaves the space.
+- `mut space.add_doorbell(device, name, entry, cpu, take signal, value)` makes an interrupt of the function a doorbell of the number `name` posting `value` to `signal`, as `hw::PciFunction.doorbell` does, at most one per entry and name, and `remove_doorbell` ends it. `take_ring()` gives the name of a doorbell that rang since it last gave it, unmasking an interrupt masked for its rate, `ringing()` whether there is one, and `has_doorbells()` whether the space holds any.
+- `take space.release(mut frames)` lets go of the functions the space holds, then gives back to `frames` every frame the space took, those of the pages drawn and of the tables mapping registers among them.
 - The runtime runs the space's tasks on one executor thread over the boot area, switching between them in user mode; its tasks share the extended state the thread runs with, and their stacks, drawn from the boot area, [grow](17-suspension-io.md#grown-stacks) there as a kernel's tasks' do. Through system calls, made by `syscall` on x86_64 and `svc` on AArch64, the number in `rax` or `x8` and the arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9` or `x0` to `x5`, the result in `rax` or `x0`, it draws each run of chunks of the boot area its heap hands out, those of cells and of stacks among them, releases each run returning to its heap, reads the kernel clock, naming as it switches to a task the executor deriving directly from its root executor that the task's executor is or derives from, none for a task of the root executor or of a stale one, waits for its first timer or until its kernel rings a doorbell or has orders for it, a wait giving the sum of 1 when a doorbell rang and 2 when its kernel has orders, names the routine in which its kernel resumes its thread at an exception, and tells how a job or instance it runs ended. The pages of the boot area's tables are drawn as the thread first touches them. When a doorbell rang, the runtime wakes the task waiting on it, one at a time, a later wait taking the doorbell from an earlier one, which wakes at its own deadline; when its kernel has orders, it wakes its first task, which takes them ([jobs](14-authority.md#jobs)).
 
 ## Floating point

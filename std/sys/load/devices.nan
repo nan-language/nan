@@ -1,0 +1,380 @@
+//! The PCI functions of isolated spaces: the register windows a space maps, the pages it gives their DMA bus addresses, their doorbells, and what cuts them off before a frame leaves the space.
+
+/// The pages past the user window's first GiB where a space maps its devices' registers, and the
+/// entry of its table of 1 GiB entries mapping them.
+const DEVICE_WINDOW: u64 = USER_WINDOW + USER_PAGES * PAGE
+
+const DEVICE_SLOT: u64 = 1
+
+/// The kind of a user entry of a page of device registers.
+const USER_DEVICE: u64 = 5
+
+/// The bus address of the user window in the domains of a space's functions, clear of the
+/// interrupt controllers' addresses.
+const BUS_WINDOW: u64 = 0x4000_0000
+
+/// The runs a second past which a doorbell masks its interrupt until the space takes its ring.
+const MOST_RINGS: u32 = 50_000
+
+/// What a space holds of the functions lent to it: the number of the next, those it holds, the
+/// windows it maps in order of page, and the tables mapping them, the first of 2 MiB entries.
+linear struct Devices {
+    next: u64
+    held: mem::List[Device]
+    windows: mem::List[Window]
+    directory: mem::List[hw::PhysFrame[4_096]]
+    tables: mem::List[Drawn]
+} Devices
+
+/// A function a space holds: its number, the I/O space it reaches memory through, the pages
+/// exposed to it, and its doorbells.
+linear struct Device {
+    number: u64
+    function: hw::PciFunction
+    space: hw::IoSpace
+    exposed: mem::List[Pages]
+    doorbells: mem::List[Doorbell]
+} Device
+
+/// Registers of the function of a number that a space maps, from `page` to `end`, by index from
+/// the device window's start, its first byte at `address`.
+linear struct Window {
+    device: u64
+    low: u64
+    end: u64
+    address: u64
+    reserved: hw::PciWindow
+} Window
+
+/// An interrupt of a function's MSI-X entry, or of its MSI capability, by the name the space gave
+/// it.
+linear struct Doorbell {
+    name: u64
+    entry: u16
+    irq: hw::IrqShared[Ringer]
+} Doorbell
+
+/// The signal and value a doorbell posts, and whether it rang since the space took its ring.
+struct Ringer {
+    signal: mem::Shared[hw::Signal[u64]]
+    value: u64
+    rung: bool
+} Ringer
+
+fn Devices.none(alloc: mem::Alloc) -> Devices {
+    return Devices(next: 0, held: mem::List[Device].empty(alloc), windows: mem::List[Window].empty(alloc), directory: mem::List[hw::PhysFrame[4_096]].empty(alloc), tables: mem::List[Drawn].empty(alloc))
+} Devices.none
+
+/// The position of the function of a number.
+fn Devices.at(self, device: u64) -> Option[usize] {
+    for index in 0..<self.held.len() {
+        if self.held[index].number == device {
+            return Some(index)
+        }
+    }
+    return None
+} Devices.at
+
+pub fn Space.hold(mut self, take function: hw::PciFunction, alloc: mem::Alloc) -> Option[u64] {
+    let Some(space) = function.space() else {
+        take function.release()
+        return None
+    }
+    let numbered = self.devices.next
+    self.devices.next += 1
+    mut self.devices.held.push(Device(number: numbered, function: take function, space: space, exposed: mem::List[Pages].empty(alloc), doorbells: mem::List[Doorbell].empty(alloc)))
+    return Some(numbered)
+} Space.hold
+
+pub fn Space.with_function[T: Any](mut self, device: u64, body: fn(mut function: hw::PciFunction) -> T) -> Option[T] {
+    let Some(at) = self.devices.at(device) else {
+        return None
+    }
+    return Some(body(mut self.devices.held[at].function))
+} Space.with_function
+
+pub fn Space.map_window(mut self, device: u64, index: u8, offset: u64, bytes: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> u64 fails hw::PciError {
+    let Some(at) = self.devices.at(device) else {
+        fail hw::PciError.Removed
+    }
+    if bytes == 0 {
+        fail hw::PciError.TooSmall
+    }
+    let reserved = try mut self.devices.held[at].function.window(index, offset, bytes)
+    let base = reserved.base()
+    let count = (base + bytes + PAGE - 1) / PAGE - base / PAGE
+    var spot: usize = 0
+    var low: u64 = 0
+    while spot < self.devices.windows.len() and self.devices.windows[spot].low - low < count {
+        low = self.devices.windows[spot].end
+        spot += 1
+    }
+    let end = low + count
+    if end > USER_PAGES or not mut self.device_tables(low, end, mut frames) {
+        take reserved.release()
+        fail hw::PciError.Unmapped
+    }
+    for each in 0..<count {
+        write_entry(self.device_entry(low + each), value: user_entry((base / PAGE + each) * PAGE, kind: USER_DEVICE))
+    }
+    let address = DEVICE_WINDOW + low * PAGE + base % PAGE
+    mut self.devices.windows.insert(spot, value: Window(device: device, low: low, end: end, address: address, reserved: take reserved))
+    return address
+} Space.map_window
+
+pub fn Space.unmap_window(mut self, device: u64, address: u64) {
+    for spot in 0..<self.devices.windows.len() {
+        if self.devices.windows[spot].device == device and self.devices.windows[spot].address == address {
+            mut self.window_ended(spot)
+            return
+        }
+    }
+} Space.unmap_window
+
+/// Ends the window at a position, which the space no longer reaches once its registers may be
+/// another's.
+fn Space.window_ended(mut self, spot: usize) {
+    let Window(device: _, low: low, end: end, address: _, reserved: reserved) = mut self.devices.windows.remove(spot)
+    for index in low..<end {
+        write_entry(self.device_entry(index), value: 0)
+    }
+    untag(self.root)
+    take reserved.release()
+} Space.window_ended
+
+/// The address of the entry mapping a page of the device window, whose table the space holds.
+fn Space.device_entry(self, index: u64) -> u64 {
+    let table = index / TABLE_ENTRIES
+    for held in self.devices.tables {
+        if held.index == table {
+            return held.frame.base() + index % TABLE_ENTRIES * 8
+        }
+    }
+    return 0
+} Space.device_entry
+
+/// Takes from `frames` the tables mapping the pages of the device window from `low` to `end` that
+/// the space does not hold, giving whether it holds them all.
+fn Space.device_tables(mut self, low: u64, end: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> bool {
+    if self.devices.directory.len() == 0 {
+        let Some(frame) = mut frames.pop() else {
+            return false
+        }
+        clear(frame.base())
+        write_entry(self.tables[0].base() + DEVICE_SLOT * 8, value: user_entry(frame.base(), kind: USER_TABLE))
+        mut self.devices.directory.push(take frame)
+    }
+    for table in (low / TABLE_ENTRIES)..<((end - 1) / TABLE_ENTRIES + 1) {
+        if self.device_entry(table * TABLE_ENTRIES) == 0 {
+            let Some(frame) = mut frames.pop() else {
+                return false
+            }
+            clear(frame.base())
+            write_entry(self.devices.directory[0].base() + table * 8, value: user_entry(frame.base(), kind: USER_TABLE))
+            mut self.devices.tables.push(Drawn(index: table, frame: take frame))
+        }
+    }
+    return true
+} Space.device_tables
+
+pub fn Space.expose(mut self, device: u64, address: u64, bytes: u64, alloc: mem::Alloc) -> Option[hw::BusAddr] {
+    let Some(at) = self.devices.at(device) else {
+        return None
+    }
+    if address % PAGE != 0 or bytes == 0 {
+        return None
+    }
+    let Ok(range) = attempt self.boot_pages(address, len: bytes) else {
+        return None
+    }
+    var drawn = mem::List[u64].empty(alloc)
+    for index in range.low..<range.end {
+        let Some(frame) = self.frame_of(index) else {
+            return None
+        }
+        mut drawn.push(frame)
+    }
+    let bus = BUS_WINDOW + range.low * PAGE
+    let whole = trusted "the frames are the space's, which conceals them before it lets go of one" { self.devices.held[at].space.expose(bus, frames: drawn.view()) }
+    if not whole {
+        return None
+    }
+    mut self.devices.held[at].exposed.push(range)
+    return Some(hw::BusAddr(value: bus))
+} Space.expose
+
+pub fn Space.conceal(mut self, device: u64, address: u64) {
+    let Some(at) = self.devices.at(device) else {
+        return
+    }
+    let space = self.devices.held[at].space
+    mut self.devices.held[at].exposed.retain(keep: fn(range: Pages) -> bool {
+        if USER_WINDOW + range.low * PAGE != address {
+            return true
+        }
+        concealed(space, range)
+        return false
+    })
+} Space.conceal
+
+/// Conceals from every function of the space the exposed ranges holding a page of `leaving`.
+fn Space.cut(mut self, leaving: Pages) {
+    for at in 0..<self.devices.held.len() {
+        let space = self.devices.held[at].space
+        mut self.devices.held[at].exposed.retain(keep: fn(range: Pages) -> bool {
+            if range.low >= leaving.end or leaving.low >= range.end {
+                return true
+            }
+            concealed(space, range)
+            return false
+        })
+    }
+} Space.cut
+
+fn concealed(space: hw::IoSpace, range: Pages) {
+    space.conceal(BUS_WINDOW + range.low * PAGE, pages: range.end - range.low)
+} concealed
+
+pub fn Space.add_doorbell(mut self, device: u64, name: u64, entry: u16, cpu: u32, take signal: mem::Shared[hw::Signal[u64]], value: u64) fails hw::MsiError {
+    let Some(at) = self.devices.at(device) else {
+        fail hw::MsiError.Unsupported
+    }
+    for doorbell in self.devices.held[at].doorbells {
+        if doorbell.entry == entry or doorbell.name == name {
+            fail hw::MsiError.Unsupported
+        }
+    }
+    var irq = try ringing(mut self.devices.held[at].function, entry, cpu, ringer: Ringer(signal: take signal, value: value, rung: false))
+    mut irq.limit(MOST_RINGS)
+    mut self.devices.held[at].doorbells.push(Doorbell(name: name, entry: entry, irq: take irq))
+} Space.add_doorbell
+
+/// Installs a doorbell on an entry of a function's MSI-X table, or for entry 0 of a function
+/// without one on its MSI capability.
+fn ringing(mut function: hw::PciFunction, entry: u16, cpu: u32, take ringer: Ringer) -> hw::IrqShared[Ringer] fails hw::MsiError {
+    let refused = match mut function.msix(entry, cpu, dev: take ringer, on_irq: rang) {
+        Ok(irq) => return irq
+        Err(refusal) => refusal
+    }
+    if entry != 0 or refused.error != hw::MsiError.Unsupported {
+        fail refused.error
+    }
+    match mut function.msi(cpu, dev: take refused.dev, on_irq: rang) {
+        Ok(irq) => return irq
+        Err(refusal) => fail refusal.error
+    }
+} ringing
+
+interrupt fn rang(mut ringer: Ringer, take irq: hw::IrqContext) -> hw::IrqExit limits stack 1_024 {
+    ringer.rung = true
+    ringer.signal.contents().post(irq.irqs_disabled(), value: ringer.value)
+    take irq.complete()
+    return hw::IrqExit.Reschedule
+} rang
+
+/// Whether a doorbell rang since a ring of it was last taken, taking it unless `kept` holds.
+fn Doorbell.rung(self, kept: bool) -> bool {
+    return hw::without_irqs(fn(t: hw::IrqsDisabled) -> bool limits notrap, terminates {
+        return self.irq.with(t, body: fn(mut ringer: Ringer) -> bool limits notrap, terminates, noalloc {
+            let was = ringer.rung
+            ringer.rung = was and kept
+            return was
+        })
+    })
+} Doorbell.rung
+
+pub fn Space.take_ring(mut self) -> Option[u64] {
+    for at in 0..<self.devices.held.len() {
+        for spot in 0..<self.devices.held[at].doorbells.len() {
+            if self.devices.held[at].doorbells[spot].rung(kept: false) {
+                var doorbell = mut self.devices.held[at].doorbells.remove(spot)
+                if doorbell.irq.storming() {
+                    mut doorbell.irq.unmask()
+                }
+                let name = doorbell.name
+                mut self.devices.held[at].doorbells.push(take doorbell)
+                return Some(name)
+            }
+        }
+    }
+    return None
+} Space.take_ring
+
+pub fn Space.ringing(self) -> bool {
+    for device in self.devices.held {
+        for doorbell in device.doorbells {
+            if doorbell.rung(kept: true) {
+                return true
+            }
+        }
+    }
+    return false
+} Space.ringing
+
+pub fn Space.has_doorbells(self) -> bool {
+    for device in self.devices.held {
+        if device.doorbells.len() > 0 {
+            return true
+        }
+    }
+    return false
+} Space.has_doorbells
+
+pub fn Space.remove_doorbell(mut self, device: u64, name: u64) {
+    let Some(at) = self.devices.at(device) else {
+        return
+    }
+    for spot in 0..<self.devices.held[at].doorbells.len() {
+        if self.devices.held[at].doorbells[spot].name == name {
+            let Doorbell(name: _, entry: _, irq: irq) = mut self.devices.held[at].doorbells.remove(spot)
+            discard take irq.uninstall()
+            return
+        }
+    }
+} Space.remove_doorbell
+
+pub fn Space.let_go(mut self, device: u64) {
+    let Some(at) = self.devices.at(device) else {
+        return
+    }
+    var spot = self.devices.windows.len()
+    while spot > 0 {
+        spot -= 1
+        if self.devices.windows[spot].device == device {
+            mut self.window_ended(spot)
+        }
+    }
+    device_ended(mut self.devices.held.remove(at))
+} Space.let_go
+
+/// Silences the doorbells of a function, cuts it off as it is given back to its keeper, then
+/// conceals the pages exposed to it.
+fn device_ended(take device: Device) {
+    let Device(number: _, function: function, space: space, exposed: exposed, doorbells: doorbells) = device
+    for doorbell in take doorbells {
+        let Doorbell(name: _, entry: _, irq: irq) = doorbell
+        discard take irq.uninstall()
+    }
+    take function.release()
+    for range in exposed {
+        concealed(space, range)
+    }
+} device_ended
+
+/// Gives back to `frames` the tables mapping the device window, once every function of a space
+/// that runs no more is given back.
+fn devices_ended(take devices: Devices, mut frames: mem::List[hw::PhysFrame[4_096]]) {
+    let Devices(next: _, held: held, windows: windows, directory: directory, tables: tables) = devices
+    for window in take windows {
+        let Window(device: _, low: _, end: _, address: _, reserved: reserved) = window
+        take reserved.release()
+    }
+    for device in take held {
+        device_ended(take device)
+    }
+    given_back(take directory, mut frames)
+    for table in take tables {
+        let Drawn(index: _, frame: frame) = table
+        mut frames.push(take frame)
+    }
+} devices_ended

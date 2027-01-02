@@ -1,0 +1,463 @@
+//! PCI functions lent to isolated spaces: the loans of a keeper, the function a space claims through one, whose operations its kernel serves by system call, the windows and bus addresses a kernel gives a space for it, and the interrupts that post a signal in a kernel and in its spaces alike.
+
+/// The operation of a `LentPci` claiming its function, and the words its answer holds: first what
+/// claims it, then from `OWN_FUNCTION`'s the ticket of its keeper and the key of the space to attach
+/// it to, and from `LENT_FUNCTION`'s the handle its kernel serves it by, its segment, its requester
+/// id, its group's, then each BAR's CPU address, size and kind.
+const CLAIM: u64 = 0
+
+const CLAIM_WORDS: usize = 23
+
+const OWN_FUNCTION: u64 = 0
+
+const LENT_FUNCTION: u64 = 1
+
+const CLAIM_BARS: usize = 5
+
+/// The operations of the handle a space's kernel serves a lent function by, whether it was removed
+/// and a double word of its configuration among them.
+const LENT_REMOVED: u64 = 0
+
+const LENT_CONFIG: u64 = 1
+
+const LENT_RESET: u64 = 2
+
+const LENT_POWER: u64 = 3
+
+const LENT_LINK_POWER: u64 = 4
+
+const LENT_MAP: u64 = 5
+
+const LENT_UNMAP: u64 = 6
+
+const LENT_EXPOSE: u64 = 7
+
+const LENT_CONCEAL: u64 = 8
+
+const LENT_RING: u64 = 9
+
+const LENT_SILENCE: u64 = 10
+
+const LENT_RELEASE: u64 = 11
+
+/// The answers of those operations from which on they failed, and those telling the `PciError` or
+/// the `MsiError` of an operation, its position added; another failure is that of a handle its
+/// kernel took back.
+const LENT_FAILURES: u64 = 0xFFFF_FFFF_FFFF_F000
+
+const LENT_PCI_ERRORS: u64 = 0xFFFF_FFFF_FFFF_F100
+
+const LENT_MSI_ERRORS: u64 = 0xFFFF_FFFF_FFFF_F200
+
+/// What `LENT_EXPOSE` gives when the kernel has no room to map a buffer.
+const LENT_EXHAUSTED: u64 = 0xFFFF_FFFF_FFFF_F300
+
+/// The record of a lent function is a function's own whose handle and segment lie at these offsets
+/// in place of its ECAM base and host; that of its window is a window's whose handle lies past
+/// it.
+const LENT_HANDLE: u64 = 24
+
+const LENT_SEGMENT: u64 = 208
+
+const LENT_WINDOW_HANDLE: u64 = 40
+
+const LENT_WINDOW_RECORD: u64 = 48
+
+/// The record of an interrupt of a lent function: past its holding and tag, the function's handle,
+/// the share of the signal its `PciDoorbell` holds, and the value it posts.
+const RING_HANDLE: u64 = 16
+
+const RING_SIGNAL: u64 = 24
+
+const RING_VALUE: u64 = 32
+
+const RING_RECORD: u64 = 40
+
+/// A PCI function its kernel lends to whoever holds it, in the kernel's space or an isolated one.
+pub open struct LentPci {
+} LentPci
+
+impl LentPci: sys::Kind[Lending, u8]
+
+impl LentPci: sys::Crossing
+
+/// What a loan lends: the ticket of a keeper, and the space its function is attached to.
+struct Lending derives Copy {
+    ticket: u64
+    space: IoSpace
+} Lending
+
+/// The loan of a keeper's function, which mints what claims it.
+pub open linear struct PciLoan derives Send {
+    minter: sys::Minter[LentPci, Lending, u8]
+} PciLoan
+
+/// The registers of a function that a kernel maps into an isolated space.
+pub open linear struct PciWindow derives Send {
+    held: HeldRecord
+} PciWindow
+
+/// An interrupt of a function that posts a signal each time the function raises it.
+pub open linear struct PciDoorbell derives Send {
+    ring: Ring
+} PciDoorbell
+
+/// What posts the signal of a `PciDoorbell`: an interrupt fn, or the kernel of this space, through
+/// its record.
+linear enum Ring {
+    Installed(IrqShared[Ringer])
+    Lent(LentRing)
+} Ring
+
+struct Ringer {
+    signal: mem::Shared[Signal[u64]]
+    value: u64
+} Ringer
+
+linear struct LentRing {
+    held: HeldRecord
+    signal: mem::Shared[Signal[u64]]
+} LentRing
+
+/// A record with a holding at its start, which settlement ends by its tag.
+linear struct HeldRecord {
+    record: u64
+} HeldRecord
+
+pub fn PciKeeper.lend(self, space: IoSpace, alloc: mem::Alloc) -> PciLoan {
+    let keeper = self.record
+    let held = pci_lock()
+    var ticket = peek(keeper + KEEPER_TICKET)
+    if ticket == 0 {
+        let last = pci_state() + PCI_TICKETS
+        ticket = peek(last) + 1
+        poke(last, value: ticket)
+        poke(keeper + KEEPER_TICKET, value: ticket)
+    }
+    pci_unlock(held)
+    return PciLoan(minter: sys::Minter.of(Lending(ticket: ticket, space: space), alloc))
+} PciKeeper.lend
+
+pub fn PciLoan.lent(self) -> LentPci {
+    return self.minter.mint(0)
+} PciLoan.lent
+
+pub fn PciLoan.end(take self) {
+    let PciLoan(minter: minter) = self
+    take minter.close()
+} PciLoan.end
+
+pub fn LentPci.claim(self, alloc: mem::Alloc) -> Option[PciFunction] {
+    let none = mem::List[sys::Handle].empty(alloc)
+    let Ok(answer) = attempt sys::Handle.of(self).invoke(CLAIM, args: b"", handles: none.view(), alloc) else {
+        return None
+    }
+    let Ok(words) = attempt mem::wire::Codec[Array[u64, 23]].decode(Untrusted.of(answer.bytes.view()), alloc) else {
+        return None
+    }
+    if words[0] == OWN_FUNCTION {
+        return reclaimed(ticket: words[1], space: IoSpace(key: words[2]))
+    }
+    if words[0] != LENT_FUNCTION {
+        return None
+    }
+    let record = runtime_record(FUNCTION_RECORD)
+    poke(record + RECORD_TAG, value: LENT_TAG)
+    poke(record + LENT_HANDLE, value: words[1])
+    poke(record + LENT_SEGMENT, value: words[2])
+    poke(record + FUNCTION_REQUESTER, value: words[3])
+    poke(record + FUNCTION_GROUP, value: words[4])
+    poke(record + FUNCTION_ATTACHED, value: words[1] | LENT_KEY)
+    for index in CLAIM_BARS..<CLAIM_WORDS {
+        poke(record + FUNCTION_BARS + u64.widen(index - CLAIM_BARS) * 8, value: words[index])
+    }
+    poke(record + RECORD_HOLDING, value: hold(DETACH, payload: record))
+    return Some(PciFunction(record: record))
+} LentPci.claim
+
+pub fn LentPci.invoke(self, operation: u64, args: Untrusted[Slice[u8]], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError limits stack 4_096 {
+    let Some(lending) = sys::reach(self, body: fn(state: Lending, record: u8) => state) else {
+        fail sys::CrossError.Revoked(sys::Revoked.Stale)
+    }
+    if operation != CLAIM {
+        fail sys::CrossError.Refused
+    }
+    var words = Array[u64, 23].filled(0)
+    words[0] = OWN_FUNCTION
+    words[1] = lending.ticket
+    words[2] = lending.space.key
+    var answer = sys::Encoded.empty(alloc)
+    mem::wire::Codec[Array[u64, 23]].encode(words, out: mut answer.bytes)
+    return answer
+} LentPci.invoke
+
+pub fn LentPci.call(self, operation: u64, args: Untrusted[Slice[u8]], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError limits stack 4_096 {
+    fail sys::CrossError.Refused
+} LentPci.call
+
+/// Takes back from the keeper of a ticket the function handed back to it, attached to a space;
+/// none while its holder has not handed it back, once the keeper has ended, or when it does not
+/// attach.
+fn reclaimed(ticket: u64, space: IoSpace) -> Option[PciFunction] {
+    let held = pci_lock()
+    var record: u64 = 0
+    if pci_state() != 0 {
+        record = peek(pci_state() + PCI_LIVE)
+    }
+    while record != 0 and not kept_by(record, ticket) {
+        record = peek(record + FUNCTION_LIVE)
+    }
+    var attached = false
+    if record != 0 {
+        attached = (attempt attached_to(record, space)).is_ok()
+    }
+    if attached {
+        poke(peek(record + FUNCTION_KEEPER) + KEEPER_RETURNED, value: 0)
+    }
+    pci_unlock(held)
+    if not attached {
+        return None
+    }
+    poke(record + RECORD_HOLDING, value: hold(DETACH, payload: record))
+    return Some(PciFunction(record: record))
+} reclaimed
+
+/// Whether a function was handed back to the keeper of a ticket, under the PCI lock.
+fn kept_by(record: u64, ticket: u64) -> bool {
+    let keeper = peek(record + FUNCTION_KEEPER)
+    return keeper != 0 and peek(keeper + KEEPER_TICKET) == ticket and peek(keeper + KEEPER_RETURNED) != 0
+} kept_by
+
+pub fn PciWindow.base(self) -> u64 {
+    return peek(self.held.record + WINDOW_START)
+} PciWindow.base
+
+pub fn PciWindow.release(take self) {
+    let PciWindow(held: held) = self
+    let HeldRecord(record: window) = held
+    window_unmapped(window)
+} PciWindow.release
+
+pub fn PciFunction.doorbell(mut self, entry: u16, cpu: u32, take signal: mem::Shared[Signal[u64]], value: u64) -> PciDoorbell fails MsiError {
+    let function = self.record
+    if not lent(function) {
+        let ringer = Ringer(signal: take signal, value: value)
+        let table = peek(function + FUNCTION_MSIX) != 0
+        if not table and entry != 0 {
+            fail MsiError.Unsupported
+        }
+        let installed = if table {
+            mut self.msix(entry, cpu, dev: take ringer, on_irq: rings)
+        } else {
+            mut self.msi(cpu, dev: take ringer, on_irq: rings)
+        }
+        match installed {
+            Ok(irq) => return PciDoorbell(ring: Ring.Installed(take irq))
+            Err(refusal) => fail refusal.error
+        }
+    }
+    let record = runtime_record(RING_RECORD)
+    poke(record + RECORD_TAG, value: LENT_RING_TAG)
+    poke(record + RING_HANDLE, value: peek(function + LENT_HANDLE))
+    poke(record + RING_VALUE, value: value)
+    poke(record + RING_SIGNAL, value: trusted "the share is the address of what it shares" { Ptr[u64].cast(from: Ptr.of(signal)).read() })
+    let answer = space_call(peek(function + LENT_HANDLE), operation: LENT_RING, word: u64.widen(entry), second: u64.widen(cpu), third: record)
+    if answer >= LENT_FAILURES {
+        free_record(record)
+        fail msi_error(answer)
+    }
+    poke(record + RECORD_HOLDING, value: hold(DETACH, payload: record))
+    return PciDoorbell(ring: Ring.Lent(LentRing(held: HeldRecord(record: record), signal: take signal)))
+} PciFunction.doorbell
+
+interrupt fn rings(mut ringer: Ringer, take irq: IrqContext) -> IrqExit limits stack 1_024 {
+    ringer.signal.contents().post(irq.irqs_disabled(), value: ringer.value)
+    take irq.complete()
+    return IrqExit.Reschedule
+} rings
+
+pub fn PciDoorbell.release(take self) {
+    let PciDoorbell(ring: ring) = self
+    match ring {
+        Ring.Installed(irq) => {
+            discard take irq.uninstall()
+        }
+        Ring.Lent(given) => {
+            let LentRing(held: held, signal: signal) = given
+            let HeldRecord(record: record) = held
+            unhold(peek(record + RECORD_HOLDING))
+            end_ring(record)
+            discard signal
+        }
+    }
+} PciDoorbell.release
+
+/// Ends an interrupt of a lent function, which posts nothing from then on.
+fn end_ring(record: u64) {
+    discard lent_call(peek(record + RING_HANDLE), operation: LENT_SILENCE, word: record)
+    free_record(record)
+} end_ring
+
+/// Posts the signal of the interrupt of a lent function whose record its kernel names, which has
+/// not ended.
+pkg fn lent_rung(record: u64) {
+    let held = Ptr[mem::Shared[Signal[u64]]].of_addr(usize.widen(record + RING_SIGNAL))
+    let signal = trusted "the kernel names the record of an interrupt not silenced since, whose doorbell holds the share, and no other task of the space runs until this fn returns" { held.read() }
+    let value = peek(record + RING_VALUE)
+    without_irqs(fn(t: IrqsDisabled) => signal.contents().post(t, value: value))
+    trusted "the share goes back to the record, as only the doorbell ends it" {
+        held.write(take signal)
+    }
+} lent_rung
+
+pub fn IoSpace.expose(self, bus: u64, frames: Slice[u64]) -> bool {
+    let unit = iommu_unit()
+    if unit == 0 or bus % PAGE_BYTES != 0 {
+        return false
+    }
+    let flags = iommu_lock()
+    let domain = live(unit, key: self.key)
+    var mapped_pages: u64 = 0
+    if domain != 0 {
+        var leaf = VTD_PAGE
+        if peek(unit + UNIT_KIND) == SMMU {
+            leaf = SMMU_PAGE
+        }
+        for frame in frames {
+            let entry = page_entry(unit, root: peek(domain + DOMAIN_ROOT), address: bus + mapped_pages * PAGE_BYTES, create: true)
+            if entry == 0 or peek(entry) != 0 {
+                break
+            }
+            poke(entry, value: frame | leaf)
+            publish(unit, address: entry, bytes: 8)
+            mapped_pages += 1
+        }
+        iommu_flush()
+    }
+    iommu_unlock(flags)
+    let whole = mapped_pages == u64.widen(frames.len())
+    if not whole {
+        self.conceal(bus, pages: mapped_pages)
+    }
+    return whole
+} IoSpace.expose
+
+pub fn IoSpace.conceal(self, bus: u64, pages: u64) {
+    let unit = iommu_unit()
+    if unit == 0 {
+        return
+    }
+    let flags = iommu_lock()
+    let domain = live(unit, key: self.key)
+    if domain != 0 {
+        for index in 0..<pages {
+            let entry = page_entry(unit, root: peek(domain + DOMAIN_ROOT), address: bus + index * PAGE_BYTES, create: false)
+            if entry != 0 {
+                poke(entry, value: 0)
+                publish(unit, address: entry, bytes: 8)
+            }
+        }
+        iommu_flush()
+    }
+    iommu_unlock(flags)
+} IoSpace.conceal
+
+/// The address of the last-level entry of the page of an address, adding the missing tables above
+/// it when `create` holds; zero when one is missing, no table page is left, or a 2 MiB page maps
+/// it.
+fn page_entry(unit: u64, root: u64, address: u64, create: bool) -> u64 {
+    let middle = entry_at(unit, root, address, depth: 2, create)
+    if middle == 0 or ((peek(middle) & 1) != 0 and large_entry(unit, value: peek(middle))) {
+        return 0
+    }
+    return entry_at(unit, root, address, depth: 3, create)
+} page_entry
+
+/// Whether a function's record is that of one its kernel lends this space.
+fn lent(record: u64) -> bool {
+    return peek(record + RECORD_TAG) == LENT_TAG
+} lent
+
+/// An operation of `word` alone on the function of a handle.
+fn lent_call(device: u64, operation: u64, word: u64) -> u64 {
+    return space_call(device, operation, word, second: 0, third: 0)
+} lent_call
+
+/// An operation on a lent function that gives nothing.
+fn lent_done(record: u64, operation: u64, word: u64) fails PciError {
+    let answer = lent_call(peek(record + LENT_HANDLE), operation, word)
+    if answer >= LENT_FAILURES {
+        fail pci_error(answer)
+    }
+} lent_done
+
+/// A double word of a lent function's configuration, all ones once it is removed.
+fn lent_word(record: u64, offset: u32) -> u32 {
+    let answer = lent_call(peek(record + LENT_HANDLE), operation: LENT_CONFIG, word: u64.widen(offset))
+    if answer >= LENT_FAILURES {
+        return 0xFFFF_FFFF
+    }
+    return u32.truncate(answer)
+} lent_word
+
+/// The record, held for settlement, of the window over the `bytes` bytes from `offset` of BAR
+/// `index` of a lent function that its kernel maps into this space.
+fn lent_window(record: u64, index: u64, offset: u64, bytes: u64) -> u64 fails PciError {
+    let device = peek(record + LENT_HANDLE)
+    let address = space_call(device, operation: LENT_MAP, word: index, second: offset, third: bytes)
+    if address >= LENT_FAILURES {
+        fail pci_error(address)
+    }
+    let window = runtime_record(LENT_WINDOW_RECORD)
+    poke(window + RECORD_TAG, value: LENT_WINDOW_TAG)
+    poke(window + WINDOW_START, value: address)
+    poke(window + WINDOW_END, value: address + bytes)
+    poke(window + LENT_WINDOW_HANDLE, value: device)
+    poke(window + RECORD_HOLDING, value: hold(DETACH, payload: window))
+    return window
+} lent_window
+
+/// Has the kernel map the pages from `address` holding `bytes` bytes of this space in the domain of
+/// the function of a handle, giving what their bus addresses add to their own; the function of a
+/// handle its kernel took back reaches nothing.
+fn lent_mapped(device: u64, address: u64, bytes: u64) -> u64 {
+    let bus = space_call(device, operation: LENT_EXPOSE, word: address, second: bytes, third: 0)
+    if bus == LENT_EXHAUSTED {
+        exhausted()
+    }
+    if bus >= LENT_FAILURES {
+        return 0
+    }
+    return bus.wrapping_sub(address)
+} lent_mapped
+
+/// Gives a lent function back to its kernel and frees its record.
+fn lent_given_up(record: u64) {
+    discard lent_call(peek(record + LENT_HANDLE), operation: LENT_RELEASE, word: 0)
+    free_record(record)
+} lent_given_up
+
+fn pci_error(answer: u64) -> PciError {
+    return match answer.wrapping_sub(LENT_PCI_ERRORS) {
+        0 => PciError.NotMemory
+        1 => PciError.Misaligned
+        2 => PciError.TooSmall
+        3 => PciError.Taken
+        4 => PciError.Unmapped
+        6 => PciError.Unsupported
+        7 => PciError.Unresponsive
+        else => PciError.Removed
+    }
+} pci_error
+
+fn msi_error(answer: u64) -> MsiError {
+    return match answer.wrapping_sub(LENT_MSI_ERRORS) {
+        0 => MsiError.Exhausted
+        1 => MsiError.Unreachable
+        else => MsiError.Unsupported
+    }
+} msi_error
+
+/// Calls the operation of a capability the kernel serves this space by its handle, its arguments
+/// three words, giving its answer, all ones outside an isolated space.
+pkg fn space_call(device: u64, operation: u64, word: u64, second: u64, third: u64) -> u64

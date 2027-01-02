@@ -69,7 +69,8 @@ const BRIDGE_BARS: u64 = 2
 const UNRESPONSIVE: u64 = 1
 
 /// A window record's offsets: past its holding and tag, the next window record, then the CPU
-/// addresses of the bytes it spans, from its start to its end.
+/// addresses of the bytes it spans, from its start to its end; `PAGED_TAG` tags the window of a
+/// space, which reaches every page holding one of its bytes.
 const WINDOW_NEXT: u64 = 16
 
 const WINDOW_START: u64 = 24
@@ -78,13 +79,16 @@ const WINDOW_END: u64 = 32
 
 const WINDOW_RECORD: u64 = 40
 
-/// A keeper record's offsets: past its holding and tag, its function's record and whether the
-/// function was handed back to it and not reclaimed since.
+/// A keeper record's offsets: past its holding and tag, its function's record, whether the
+/// function was handed back to it and not reclaimed since, and the ticket naming it in the loans
+/// of its function, zero before the first.
 const KEEPER_FUNCTION: u64 = 16
 
 const KEEPER_RETURNED: u64 = 24
 
-const KEEPER_RECORD: u64 = 32
+const KEEPER_TICKET: u64 = 32
+
+const KEEPER_RECORD: u64 = 40
 
 /// A saved configuration's offsets: the command, each BAR, the cache line size and latency
 /// timer, the interrupt line, the PCIe device control, link control and device control 2, the
@@ -155,8 +159,8 @@ const HOST_RECORD: u64 = 2_112
 
 /// The PCI record's offsets: the first host's record, the first and last records of the
 /// functions and of the ports found and not yet listed, the first record of the windows given
-/// over BARs that have not ended, and the first record of the live functions, those found and
-/// not freed.
+/// over BARs that have not ended, the first record of the live functions, those found and not
+/// freed, and the last ticket given to a keeper.
 const PCI_HOSTS: u64 = 0
 
 const PCI_FUNCTIONS: u64 = 8
@@ -167,7 +171,9 @@ const PCI_WINDOWS: u64 = 40
 
 const PCI_LIVE: u64 = 48
 
-const PCI_RECORD: u64 = 56
+const PCI_TICKETS: u64 = 56
+
+const PCI_RECORD: u64 = 64
 
 /// The attachment of a function attached to physical memory.
 const ATTACHED_PHYSICAL: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -562,6 +568,9 @@ pub fn PciFunction.group(self) -> PciAddress {
 pub fn PciFunction.config_read(self, offset: u8) -> u32
     requires offset % 4 == 0
 {
+    if lent(self.record) {
+        return lent_word(self.record, offset: u32.widen(offset))
+    }
     if gone(self.record) {
         return 0xFFFF_FFFF
     }
@@ -591,66 +600,27 @@ pub fn PciFunction.removed(self) -> bool {
 } PciFunction.removed
 
 pub fn Mmio.of_bar(mut function: PciFunction, index: u8, offset: u64) -> Mmio[R] fails PciError {
-    let record = function.record
-    if gone(record) {
-        fail PciError.Removed
-    }
-    let bar_index = u64.widen(index)
-    if bar_index >= BARS {
-        fail PciError.NotMemory
-    }
-    let bar = record + FUNCTION_BARS + bar_index * BAR_BYTES
-    let kind = peek(bar + 16)
-    if kind != MEMORY32 and kind != MEMORY64 {
-        fail PciError.NotMemory
-    }
-    if offset % Mmio[R].alignment() != 0 {
-        fail PciError.Misaligned
-    }
-    let size = peek(bar + 8)
-    let Some(end) = offset.checked_add(Mmio[R].extent()) else {
-        fail PciError.TooSmall
-    }
-    if end > size {
-        fail PciError.TooSmall
-    }
-    let base = peek(bar).wrapping_add(peek(record + FUNCTION_WINDOW))
-    if not device_memory(base, size) {
-        fail PciError.Unmapped
-    }
-    let window = runtime_record(WINDOW_RECORD)
-    poke(window + RECORD_TAG, value: WINDOW_TAG)
-    poke(window + WINDOW_START, value: base + offset)
-    poke(window + WINDOW_END, value: base + end)
-    let held = pci_lock()
-    var refused = false
-    var taken_bytes = false
-    if gone(record) {
-        refused = true
-    } else if taken(record, window, index: bar_index, start: offset, end) {
-        taken_bytes = true
-    } else {
-        set_command(record, set: MEMORY, clear: 0)
-        let pci = pci_state()
-        poke(window + WINDOW_NEXT, value: peek(pci + PCI_WINDOWS))
-        poke(pci + PCI_WINDOWS, value: window)
-    }
-    pci_unlock(held)
-    if refused or taken_bytes {
-        free_record(window)
-        if refused {
-            fail PciError.Removed
-        }
-        fail PciError.Taken
-    }
-    poke(window + RECORD_HOLDING, value: hold(DETACH, payload: window))
-    let regs = trusted "the BAR holds the function's registers R reaches from the offset, at an address the entry root maps uncached, and no window that has not ended maps them" { Mmio[R].map(base + offset) }
+    let window = try bar_window(function.record, index: u64.widen(index), offset, bytes: Mmio[R].extent(), alignment: Mmio[R].alignment(), tag: WINDOW_TAG)
+    let regs = trusted "the BAR holds the function's registers R reaches from the offset, at an address the running root maps uncached, and no window that has not ended maps them" { Mmio[R].map(peek(window + WINDOW_START)) }
     return take regs.windowed(window)
 } Mmio.of_bar
+
+pub fn PciFunction.window(mut self, index: u8, offset: u64, bytes: u64) -> PciWindow fails PciError {
+    if lent(self.record) {
+        fail PciError.Unsupported
+    }
+    return PciWindow(held: HeldRecord(record: try bar_window(self.record, index: u64.widen(index), offset, bytes, alignment: 1, tag: PAGED_TAG)))
+} PciFunction.window
 
 pub fn PciFunction.attach(mut self, space: IoSpace) fails IommuError {
     if space.key == PHYSICAL_KEY {
         fail IommuError.Physical
+    }
+    if lent(self.record) {
+        if space.key != peek(self.record + FUNCTION_ATTACHED) {
+            fail IommuError.Unsupported
+        }
+        return
     }
     let held = pci_lock()
     let attached = attempt attached_to(self.record, space)
@@ -662,6 +632,9 @@ pub fn PciFunction.attach(mut self, space: IoSpace) fails IommuError {
 } PciFunction.attach
 
 pub fn PciFunction.attach_physical(mut self) fails IommuError {
+    if lent(self.record) {
+        fail IommuError.Unsupported
+    }
     let held = pci_lock()
     let attached = attempt attached_physically(self.record)
     pci_unlock(held)
@@ -671,10 +644,18 @@ pub fn PciFunction.attach_physical(mut self) fails IommuError {
     }
 } PciFunction.attach_physical
 
+pub fn PciFunction.space(self) -> Option[IoSpace] {
+    let attached = peek(self.record + FUNCTION_ATTACHED)
+    if attached == 0 or attached == ATTACHED_PHYSICAL {
+        return None
+    }
+    return Some(IoSpace(key: attached))
+} PciFunction.space
+
 pub fn PciFunction.msix[T: Any and Send](mut self, entry: u16, cpu: u32, take dev: T, on_irq: interrupt fn(mut dev: T, take irq: IrqContext) -> IrqExit) -> Result[IrqShared[T], MsiRefusal[T]] {
     let record = self.record
     var table: u64 = 0
-    if peek(record + FUNCTION_ATTACHED) != 0 and not gone(record) {
+    if peek(record + FUNCTION_ATTACHED) != 0 and not lent(record) and not gone(record) {
         table = msix_table_entry(record, entry: u64.widen(entry))
     }
     if table == 0 {
@@ -685,7 +666,7 @@ pub fn PciFunction.msix[T: Any and Send](mut self, entry: u16, cpu: u32, take de
 
 pub fn PciFunction.msi[T: Any and Send](mut self, cpu: u32, take dev: T, on_irq: interrupt fn(mut dev: T, take irq: IrqContext) -> IrqExit) -> Result[IrqShared[T], MsiRefusal[T]] {
     let record = self.record
-    if peek(record + FUNCTION_ATTACHED) == 0 or peek(record + FUNCTION_MSI) == 0 or gone(record) {
+    if peek(record + FUNCTION_ATTACHED) == 0 or lent(record) or peek(record + FUNCTION_MSI) == 0 or gone(record) {
         return Err(MsiRefusal(dev: take dev, error: MsiError.Unsupported))
     }
     return signalled(record, table: 0, slot: 0, cpu, take dev, on_irq)
@@ -694,7 +675,7 @@ pub fn PciFunction.msi[T: Any and Send](mut self, cpu: u32, take dev: T, on_irq:
 pub fn PciFunction.intx[T: Any and Send](mut self, line: u32, take dev: T, on_irq: interrupt fn(mut dev: T, take irq: IrqContext) -> IrqExit) -> Result[IrqShared[T], MsiRefusal[T]] {
     let record = self.record
     let route = routed(line)
-    if route.line == 0 or gone(record) or ((config(record, offset: INTERRUPT_OFFSET) >> 8) & 0xFF) == 0 {
+    if route.line == 0 or lent(record) or gone(record) or ((config(record, offset: INTERRUPT_OFFSET) >> 8) & 0xFF) == 0 {
         return Err(MsiRefusal(dev: take dev, error: MsiError.Unsupported))
     }
     match IrqShared.install_line(take dev, line: route.line, source: route.source, edge: false, active_low: true, on_irq) {
@@ -714,6 +695,14 @@ pub fn PciFunction.intx[T: Any and Send](mut self, line: u32, take dev: T, on_ir
 
 pub fn PciFunction.set_power(mut self, state: PowerState) fails PciError {
     let record = self.record
+    if lent(record) {
+        var suspended: u64 = 0
+        if state == PowerState.Suspended {
+            suspended = 1
+        }
+        try lent_done(record, operation: LENT_POWER, word: suspended)
+        return
+    }
     let at = u32.truncate(peek(record + FUNCTION_POWER))
     if gone(record) {
         fail PciError.Removed
@@ -744,6 +733,10 @@ pub fn PciFunction.set_power(mut self, state: PowerState) fails PciError {
 
 pub fn PciFunction.reset(mut self) fails PciError {
     let record = self.record
+    if lent(record) {
+        try lent_done(record, operation: LENT_RESET, word: 0)
+        return
+    }
     if gone(record) {
         fail PciError.Removed
     }
@@ -800,6 +793,14 @@ pub fn PciFunction.reset(mut self) fails PciError {
 
 pub fn PciFunction.link_power(mut self, on: bool) fails PciError {
     let record = self.record
+    if lent(record) {
+        var states: u64 = 0
+        if on {
+            states = 1
+        }
+        try lent_done(record, operation: LENT_LINK_POWER, word: states)
+        return
+    }
     if gone(record) {
         fail PciError.Removed
     }
@@ -836,6 +837,9 @@ pub fn PciFunction.link_power(mut self, on: bool) fails PciError {
 
 pub fn PciFunction.keeper(mut self) -> Option[PciKeeper] {
     let record = self.record
+    if lent(record) {
+        return None
+    }
     let keeper = runtime_record(KEEPER_RECORD)
     poke(keeper + RECORD_TAG, value: KEEPER_TAG)
     poke(keeper + KEEPER_FUNCTION, value: record)
@@ -856,7 +860,11 @@ pub fn PciFunction.keeper(mut self) -> Option[PciKeeper] {
 pub fn PciFunction.release(take self) {
     let PciFunction(record: record) = self
     unhold(peek(record + RECORD_HOLDING))
-    given_up(record)
+    if lent(record) {
+        lent_given_up(record)
+    } else {
+        given_up(record)
+    }
 } PciFunction.release
 
 pub fn PciKeeper.address(self) -> PciAddress {
@@ -1750,13 +1758,97 @@ fn device_page(address: u64) -> bool {
     return false
 } device_page
 
-/// Whether the bytes from `start` to `end` of BAR `index` of a function, which `window`'s record
-/// spans, overlap those of a window that has not ended, or the function's MSI-X table or
-/// pending bit array.
-fn taken(record: u64, window: u64, index: u64, start: u64, end: u64) -> bool {
+/// The record, held for settlement, of a new window over the `bytes` bytes from `offset` of BAR
+/// `index` of a function, which its kernel gives a lent one: `PAGED_TAG` tags one reaching every
+/// page holding those bytes.
+fn bar_window(record: u64, index: u64, offset: u64, bytes: u64, alignment: u64, tag: u64) -> u64 fails PciError {
+    if gone(record) {
+        fail PciError.Removed
+    }
+    if index >= BARS {
+        fail PciError.NotMemory
+    }
+    let bar = record + FUNCTION_BARS + index * BAR_BYTES
+    let kind = peek(bar + 16)
+    if kind != MEMORY32 and kind != MEMORY64 {
+        fail PciError.NotMemory
+    }
+    if offset % alignment != 0 {
+        fail PciError.Misaligned
+    }
+    let size = peek(bar + 8)
+    let Some(end) = offset.checked_add(bytes) else {
+        fail PciError.TooSmall
+    }
+    if end > size {
+        fail PciError.TooSmall
+    }
+    if lent(record) {
+        return try lent_window(record, index, offset, bytes)
+    }
+    if tag == PAGED_TAG and size < PAGE_BYTES {
+        fail PciError.Unsupported
+    }
+    let base = peek(bar).wrapping_add(peek(record + FUNCTION_WINDOW))
+    if not device_memory(base, size) {
+        fail PciError.Unmapped
+    }
+    let window = runtime_record(WINDOW_RECORD)
+    poke(window + RECORD_TAG, value: tag)
+    poke(window + WINDOW_START, value: base + offset)
+    poke(window + WINDOW_END, value: base + end)
+    let held = pci_lock()
+    var refused = false
+    var taken_bytes = false
+    if gone(record) {
+        refused = true
+    } else if taken(record, window, index, base) {
+        taken_bytes = true
+    } else {
+        set_command(record, set: MEMORY, clear: 0)
+        let pci = pci_state()
+        poke(window + WINDOW_NEXT, value: peek(pci + PCI_WINDOWS))
+        poke(pci + PCI_WINDOWS, value: window)
+    }
+    pci_unlock(held)
+    if refused or taken_bytes {
+        free_record(window)
+        if refused {
+            fail PciError.Removed
+        }
+        fail PciError.Taken
+    }
+    poke(window + RECORD_HOLDING, value: hold(DETACH, payload: window))
+    return window
+} bar_window
+
+/// The CPU addresses from `low` to `end` that a window reaches.
+struct Reached derives Copy {
+    low: u64
+    end: u64
+} Reached
+
+/// What a window reaches: the bytes it spans, or for `paged` every page holding one of them.
+fn window_reach(window: u64, paged: bool) -> Reached {
+    let low = peek(window + WINDOW_START)
+    let end = peek(window + WINDOW_END)
+    if not paged {
+        return Reached(low: low, end: end)
+    }
+    return Reached(low: low & ~(PAGE_BYTES - 1), end: (end + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1))
+} window_reach
+
+/// Whether what `window`'s record reaches of BAR `index` of a function, whose CPU address is
+/// `base`, holds bytes of a window that has not ended or of the function's MSI-X table or
+/// pending bit array; windows of spaces may share pages, but not bytes.
+fn taken(record: u64, window: u64, index: u64, base: u64) -> bool {
+    let paged = peek(window + RECORD_TAG) == PAGED_TAG
     var other = peek(pci_state() + PCI_WINDOWS)
     while other != 0 {
-        if peek(window + WINDOW_START) < peek(other + WINDOW_END) and peek(other + WINDOW_START) < peek(window + WINDOW_END) {
+        let apart = (peek(other + RECORD_TAG) == PAGED_TAG) != paged
+        let mine = window_reach(window, paged: apart)
+        let given = window_reach(window: other, paged: apart)
+        if mine.low < given.end and given.low < mine.end {
             return true
         }
         other = peek(other + WINDOW_NEXT)
@@ -1765,6 +1857,9 @@ fn taken(record: u64, window: u64, index: u64, start: u64, end: u64) -> bool {
     if capability == 0 {
         return false
     }
+    let reach = window_reach(window, paged)
+    let start = reach.low - base
+    let end = reach.end - base
     let msix_entries = u64.widen((config(record, offset: capability) >> 16) & 0x7FF) + 1
     let table = config(record, offset: capability + 4)
     let pending = config(record, offset: capability + 8)
@@ -2213,15 +2308,13 @@ fn given_up(record: u64) {
     }
 } given_up
 
-/// Ends a keeper: the function handed back to it and not reclaimed is freed, and one still held
-/// has no keeper from then on.
+/// Ends a keeper: its function has no keeper from then on, and is freed when it was handed back
+/// and not reclaimed.
 fn keeper_ended(keeper: u64) {
     let record = peek(keeper + KEEPER_FUNCTION)
     let held = pci_lock()
     let returned = peek(keeper + KEEPER_RETURNED) != 0
-    if not returned {
-        poke(record + FUNCTION_KEEPER, value: 0)
-    }
+    poke(record + FUNCTION_KEEPER, value: 0)
     pci_unlock(held)
     if returned {
         freed(record)
@@ -2254,8 +2347,13 @@ pkg fn window_unmapped(window: u64) {
 } window_unmapped
 
 /// Frees a window's record once it is no longer among the windows that have not ended, so
-/// later windows may span its bytes.
+/// later windows may span its bytes; its kernel ends a lent function's.
 fn end_window(window: u64) {
+    if peek(window + RECORD_TAG) == LENT_WINDOW_TAG {
+        discard lent_call(peek(window + LENT_WINDOW_HANDLE), operation: LENT_UNMAP, word: peek(window + WINDOW_START))
+        free_record(window)
+        return
+    }
     let held = pci_lock()
     let pci = pci_state()
     var at = pci + PCI_WINDOWS
@@ -2505,8 +2603,11 @@ fn since(start: u64) -> u64 {
 } since
 
 /// Whether a function or port was found before a port above it cut off what lay below it, or
-/// did not answer after a power state change or a reset.
+/// did not answer after a power state change or a reset; of a lent function, its kernel says.
 fn gone(record: u64) -> bool {
+    if lent(record) {
+        return lent_call(peek(record + LENT_HANDLE), operation: LENT_REMOVED, word: 0) != 0
+    }
     let host = peek(record + FUNCTION_HOST)
     return bus_generation(host, bus: peek(record + FUNCTION_REQUESTER) >> 8) != peek(record + FUNCTION_GENERATION) or (peek(record + FUNCTION_STATE) & UNRESPONSIVE) != 0
 } gone
@@ -2516,6 +2617,9 @@ fn bus_generation(host: u64, bus: u64) -> u64 {
 } bus_generation
 
 fn segment_of(record: u64) -> u64 {
+    if lent(record) {
+        return peek(record + LENT_SEGMENT)
+    }
     return peek(peek(record + FUNCTION_HOST) + HOST_SEGMENT)
 } segment_of
 

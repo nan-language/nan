@@ -289,7 +289,7 @@ impl Glue {
 
 /// The std types whose operations a stopping task completes before it stops, beside those
 /// with interior mutability.
-const CRITICAL_OWNERS: [&str; 19] = [
+const CRITICAL_OWNERS: [&str; 23] = [
     "sys::Domain",
     "task::Sender",
     "task::Receiver",
@@ -309,6 +309,10 @@ const CRITICAL_OWNERS: [&str; 19] = [
     "hw::PciFunction",
     "hw::PciKeeper",
     "hw::PciPort",
+    "hw::LentPci",
+    "hw::PciLoan",
+    "hw::PciWindow",
+    "hw::PciDoorbell",
 ];
 
 /// The outcome of lowering a final closure.

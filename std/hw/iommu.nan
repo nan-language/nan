@@ -51,8 +51,9 @@ const PASS_THROUGH: u64 = 16
 const LARGE_PAGES: u64 = 32
 
 /// The tags of the records settlement receives, at offset 8 of each: a domain, a PCI function,
-/// a mapping, a PCI port, a register window over a BAR and a PCI function's keeper. Every such
-/// record holds its holding at offset 0.
+/// a mapping, a PCI port, a register window over a BAR, a PCI function's keeper, the window of a
+/// space over a BAR, then in a space a function its kernel lends it, a window over one's BAR and
+/// an interrupt of one. Every such record holds its holding at offset 0.
 const DOMAIN_TAG: u64 = 1
 
 const FUNCTION_TAG: u64 = 2
@@ -64,6 +65,14 @@ const PORT_TAG: u64 = 4
 const WINDOW_TAG: u64 = 5
 
 const KEEPER_TAG: u64 = 6
+
+const PAGED_TAG: u64 = 7
+
+const LENT_TAG: u64 = 8
+
+const LENT_WINDOW_TAG: u64 = 9
+
+const LENT_RING_TAG: u64 = 10
 
 const RECORD_HOLDING: u64 = 0
 
@@ -82,14 +91,17 @@ const DOMAIN_ROOT: u64 = 24
 
 const DOMAIN_CONTEXT: u64 = 64
 
-/// A mapping record: its space's key, its first address and its bytes.
+/// A mapping record: its space's key, its first address, its bytes, and what the bus addresses of
+/// its pages add to their own.
 const MAPPING_KEY: u64 = 16
 
 const MAPPING_ADDRESS: u64 = 24
 
 const MAPPING_BYTES: u64 = 32
 
-const MAPPING_RECORD: u64 = 40
+const MAPPING_DELTA: u64 = 40
+
+const MAPPING_RECORD: u64 = 48
 
 /// The bytes of a page, of a 2 MiB page, of a chunk, and of a cache line; the entries of a table
 /// and the bits of an entry holding the next table or page.
@@ -122,8 +134,14 @@ const VTD_LARGE: u64 = 0x80
 
 const SMMU_TABLE: u64 = 0x2
 
-/// The key of the physical space.
+/// The key of the physical space; a domain's space has its slot plus one in the low half of its
+/// key and the slot's generation, up to `LAST_GENERATION`, in the high one; and in a space, the
+/// space of a lent function has its handle and the bit `LENT_KEY`.
 const PHYSICAL_KEY: u64 = 0
+
+const LAST_GENERATION: u64 = 0x7FFF_FFFF
+
+const LENT_KEY: u64 = 0x8000_0000_0000_0000
 
 /// The domain id of functions VT-d passes through, and the first one of a slot's domain.
 const PASS_DOMAIN: u64 = 1
@@ -406,7 +424,7 @@ pub fn Iommu.domain(self) -> IoDomain fails IommuError {
     var slot: u64 = SLOTS
     for index in 0..<SLOTS {
         let entry = unit + UNIT_SLOTS + index * SLOT_BYTES
-        if slot == SLOTS and peek(entry) == 0 and peek(entry + 8) != 0xFFFF_FFFF {
+        if slot == SLOTS and peek(entry) == 0 and peek(entry + 8) != LAST_GENERATION {
             slot = index
         }
     }
@@ -566,12 +584,31 @@ pkg fn started() -> Option[Iommu] {
 } started
 
 /// Maps the pages from `address` holding `bytes` bytes in a space's domain at their own
-/// addresses, giving the mapping's record held for settlement; zero for the physical space.
-/// A closed domain's space maps nothing.
+/// addresses, or where its kernel maps them for a lent function's, giving the mapping's record
+/// held for settlement; zero for the physical space. A closed domain's space maps nothing.
 pkg fn mapped(space: IoSpace, address: u64, bytes: u64) -> u64 {
     if space.key == PHYSICAL_KEY {
         return 0
     }
+    var delta: u64 = 0
+    if (space.key & LENT_KEY) != 0 {
+        delta = lent_mapped(device: space.key & ~LENT_KEY, address, bytes)
+    } else {
+        domain_mapped(space, address, bytes)
+    }
+    let mapping = runtime_record(MAPPING_RECORD)
+    poke(mapping + RECORD_TAG, value: MAPPING_TAG)
+    poke(mapping + MAPPING_KEY, value: space.key)
+    poke(mapping + MAPPING_ADDRESS, value: address)
+    poke(mapping + MAPPING_BYTES, value: bytes)
+    poke(mapping + MAPPING_DELTA, value: delta)
+    poke(mapping + RECORD_HOLDING, value: hold(UNMAP, payload: mapping))
+    return mapping
+} mapped
+
+/// Maps the pages from `address` holding `bytes` bytes at their own addresses in the domain of a
+/// space of this kernel, nowhere once it is closed.
+fn domain_mapped(space: IoSpace, address: u64, bytes: u64) {
     let unit = iommu_unit()
     let flags = iommu_lock()
     let domain = live(unit, key: space.key)
@@ -584,14 +621,7 @@ pkg fn mapped(space: IoSpace, address: u64, bytes: u64) -> u64 {
         iommu_flush()
     }
     iommu_unlock(flags)
-    let mapping = runtime_record(MAPPING_RECORD)
-    poke(mapping + RECORD_TAG, value: MAPPING_TAG)
-    poke(mapping + MAPPING_KEY, value: space.key)
-    poke(mapping + MAPPING_ADDRESS, value: address)
-    poke(mapping + MAPPING_BYTES, value: bytes)
-    poke(mapping + RECORD_HOLDING, value: hold(UNMAP, payload: mapping))
-    return mapping
-} mapped
+} domain_mapped
 
 /// Ends a mapping `mapped` gave, waiting until the IOMMU no longer translates its pages.
 pkg fn unmapped(mapping: u64) {
@@ -600,29 +630,39 @@ pkg fn unmapped(mapping: u64) {
 } unmapped
 
 /// Releases what a holding of an abandoned domain holds: a mapping or a register window ends,
-/// a domain is cut off from memory, a function too, handed back to its keeper where it has one,
-/// and a keeper ends.
+/// a domain is cut off from memory, a function too, handed back to its keeper where it has one or
+/// to the kernel lending it, and a keeper or an interrupt of a lent function ends.
 pkg fn settled(kind: u64, payload: u64) {
     let tag = peek(payload + RECORD_TAG)
     if kind == UNMAP {
         end_mapping(payload)
     } else if tag == DOMAIN_TAG {
         close_domain(payload)
-    } else if tag == WINDOW_TAG {
+    } else if tag == WINDOW_TAG or tag == PAGED_TAG or tag == LENT_WINDOW_TAG {
         end_window(payload)
     } else if tag == KEEPER_TAG {
         keeper_ended(payload)
     } else if tag == FUNCTION_TAG {
         given_up(payload)
+    } else if tag == LENT_TAG {
+        lent_given_up(payload)
+    } else if tag == LENT_RING_TAG {
+        end_ring(payload)
     }
 } settled
 
 /// Unmaps a mapping's pages when its domain is live, and frees its record.
 fn end_mapping(mapping: u64) {
+    let key = peek(mapping + MAPPING_KEY)
+    if (key & LENT_KEY) != 0 {
+        discard lent_call(key & ~LENT_KEY, operation: LENT_CONCEAL, word: peek(mapping + MAPPING_ADDRESS))
+        free_record(mapping)
+        return
+    }
     let unit = iommu_unit()
     if unit != 0 {
         let flags = iommu_lock()
-        let domain = live(unit, key: peek(mapping + MAPPING_KEY))
+        let domain = live(unit, key)
         if domain != 0 {
             unmap_range(unit, domain, address: peek(mapping + MAPPING_ADDRESS), bytes: peek(mapping + MAPPING_BYTES))
             iommu_flush()

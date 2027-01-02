@@ -1,0 +1,234 @@
+//! Claims the virtio entropy device its world lends, maps its registers, gives it a queue and a buffer, and waits on a doorbell for the bytes it draws; or traps once it asked for them.
+
+pub closed enum Ask derives Encode {
+    Draw
+    Trap
+} Ask
+
+/// The bytes of a draw other than zero, the value its doorbell posted, whether a second window over
+/// the registers mapped was refused as taken, and whether its function was reset before.
+pub closed struct Drawn derives Encode {
+    pub bytes: u32
+    pub rung: u64
+    pub taken: bool
+    pub reset: bool
+} Drawn
+
+pub closed enum DriverError derives Render {
+    Missing(nanos::CapError) from
+    Unclaimed
+    Unattached
+    Unsupported
+    Window(hw::PciError) from
+    Doorbell(hw::MsiError) from
+    Cancelled(task::Cancelled) from
+} DriverError
+
+/// The device and vendor ids of a modern virtio entropy device, and the BAR QEMU lays its
+/// registers out in.
+const ENTROPY_DEVICE: u32 = 0x1044_1AF4
+
+const REGISTERS_BAR: u8 = 4
+
+/// The device status bits a driver sets as it initialises the device, and the feature bits, in
+/// the second feature word, of virtio 1 and of a device whose DMA the platform translates.
+const ACKNOWLEDGED: u8 = 3
+
+const FEATURES_OK: u8 = 8
+
+const DRIVER_OK: u8 = 4
+
+const WANTED: u32 = 3
+
+/// The entries of the queue, the descriptor flag of a buffer the device writes, and the bytes of a
+/// draw.
+const QUEUE_SIZE: u16 = 4
+
+const DEVICE_WRITES: u16 = 2
+
+const DRAW_BYTES: u32 = 32
+
+/// What the doorbell posts.
+const POSTED: u64 = 7
+
+registers Virtio {
+    device_feature_select: u32 at 0x0 read write
+    device_feature: u32 at 0x4 read
+    driver_feature_select: u32 at 0x8 read write
+    driver_feature: u32 at 0xC read write
+    status: u8 at 0x14 read write
+    queue_select: u16 at 0x16 read write
+    queue_size: u16 at 0x18 read write
+    queue_vector: u16 at 0x1A read write
+    queue_enable: u16 at 0x1C read write
+    queue_desc_low: u32 at 0x20 read write
+    queue_desc_high: u32 at 0x24 read write
+    queue_driver_low: u32 at 0x28 read write
+    queue_driver_high: u32 at 0x2C read write
+    queue_device_low: u32 at 0x30 read write
+    queue_device_high: u32 at 0x34 read write
+    notify: u16 at 0x3000 write
+} Virtio
+
+pub layout Descriptor: bytes 16 le {
+    address: u64 at 0
+    length: u32 at 8
+    flags: u16 at 12
+    next: u16 at 14
+} Descriptor
+
+/// The queue: its descriptor table, then its driver and device areas.
+pub layout Queue: bytes 128 le {
+    descriptors: Array[Descriptor, 4] at 0
+    avail_flags: u16 at 64
+    avail_index: u16 at 66
+    avail_ring: Array[u16, 4] at 68
+    avail_pad: Array[u8, 4] at 76
+    used_flags: u16 at 80
+    used_index: u16 at 82
+    used_pad: Array[u8, 44] at 84
+} Queue
+
+const DRIVER_AREA: u64 = 64
+
+const DEVICE_AREA: u64 = 80
+
+pub layout Entropy: bytes 32 le {
+    data: Array[u8, 32] at 0
+} Entropy
+
+fn main(take world: nanos::World, take input: Ask) -> Drawn fails DriverError uses wait {
+    let loan = try nanos::Cap[hw::LentPci].get(world.caps, key: "device")
+    let Some(claimed) = loan.claim(world.alloc) else {
+        fail DriverError.Unclaimed
+    }
+    var function = claimed
+    defer take function.release()
+    let trapping = match input {
+        Ask.Draw => false
+        Ask.Trap => true
+    }
+    return try await driven(mut function, world, trapping)
+} main
+
+/// The started entropy device: its registers, its queue, and the doorbell of the queue's interrupt
+/// with the signal it posts.
+linear struct Started {
+    regs: hw::Mmio[Virtio]
+    queue: hw::DmaShared[Queue]
+    doorbell: hw::PciDoorbell
+    signal: mem::Shared[hw::Signal[u64]]
+} Started
+
+/// Draws from the device of a function into a buffer of its space, trapping instead of waiting for
+/// the bytes when `trapping`.
+fn driven(mut function: hw::PciFunction, world: nanos::World, trapping: bool) -> Drawn fails DriverError uses wait {
+    if function.config_read(0) != ENTROPY_DEVICE {
+        fail DriverError.Unsupported
+    }
+    let Some(space) = function.space() else {
+        fail DriverError.Unattached
+    }
+    let reset = (attempt mut function.reset()).is_ok()
+    var device = try started(mut function, space, alloc: world.alloc)
+    defer take device.stop()
+    let taken = refused(mut function)
+    let heap = mem::Heap.of(world.alloc)
+    let buffer = hw::Dma.of(heap.boxed(Entropy.from_bits(Array[u8, 32].filled(0))), space)
+    defer freed(take buffer)
+    mut device.post(buffer.bus_addr().value)
+    if trapping {
+        world.log.info("waited on", value: DRAW_BYTES / function.config_read(0xFC))
+    }
+    let signal = device.signal.share()
+    let rung = try await signal.contents().wait()
+    var bytes: u32 = 0
+    for byte in buffer.contents().data {
+        if byte != 0 {
+            bytes += 1
+        }
+    }
+    return Drawn(bytes: bytes, rung: rung, taken: taken, reset: reset)
+} driven
+
+fn freed(take buffer: hw::Dma[Entropy]) {
+    discard take buffer.into_box()
+} freed
+
+/// Whether a second window over the registers mapped is refused as taken.
+fn refused(mut function: hw::PciFunction) -> bool {
+    match attempt hw::Mmio[Virtio].of_bar(mut function, index: REGISTERS_BAR, offset: 0) {
+        Ok(window) => {
+            take window.unmap()
+            return false
+        }
+        Err(error) => return error == hw::PciError.Taken
+    }
+} refused
+
+/// Maps the registers of a function, gives its device a queue in `space` and a doorbell, and leaves
+/// it running.
+fn started(mut function: hw::PciFunction, space: hw::IoSpace, alloc: mem::Alloc) -> Started fails DriverError {
+    let regs = try hw::Mmio[Virtio].of_bar(mut function, index: REGISTERS_BAR, offset: 0)
+    let signal = mem::Shared.of(hw::Signal[u64].empty(), alloc)
+    let doorbell = match attempt mut function.doorbell(entry: 0, cpu: 0, signal: signal.share(), value: POSTED) {
+        Ok(installed) => installed
+        Err(error) => {
+            take regs.unmap()
+            fail error
+        }
+    }
+    let heap = mem::Heap.of(alloc)
+    let queue = hw::DmaShared.of(heap.boxed(Queue.from_bits(Array[u8, 128].filled(0))), space)
+    var device = Started(regs: take regs, queue: take queue, doorbell: take doorbell, signal: take signal)
+    if not mut device.negotiate() {
+        take device.stop()
+        fail DriverError.Unsupported
+    }
+    return device
+} started
+
+/// Negotiates virtio 1 and the platform's translation of the device's DMA, and gives it its queue,
+/// whose completions raise MSI-X entry 0.
+fn Started.negotiate(mut self) -> bool {
+    mut self.regs.write(Virtio.status, value: 0)
+    mut self.regs.write(Virtio.status, value: ACKNOWLEDGED)
+    mut self.regs.write(Virtio.device_feature_select, value: 1)
+    if (mut self.regs.read(Virtio.device_feature) & WANTED) != WANTED {
+        return false
+    }
+    mut self.regs.write(Virtio.driver_feature_select, value: 1)
+    mut self.regs.write(Virtio.driver_feature, value: WANTED)
+    mut self.regs.write(Virtio.status, value: ACKNOWLEDGED | FEATURES_OK)
+    let ring = self.queue.bus_addr().value
+    mut self.regs.write(Virtio.queue_select, value: 0)
+    mut self.regs.write(Virtio.queue_size, value: QUEUE_SIZE)
+    mut self.regs.write(Virtio.queue_vector, value: 0)
+    mut self.regs.write(Virtio.queue_desc_low, value: u32.truncate(ring))
+    mut self.regs.write(Virtio.queue_desc_high, value: u32.truncate(ring >> 32))
+    mut self.regs.write(Virtio.queue_driver_low, value: u32.truncate(ring + DRIVER_AREA))
+    mut self.regs.write(Virtio.queue_driver_high, value: u32.truncate((ring + DRIVER_AREA) >> 32))
+    mut self.regs.write(Virtio.queue_device_low, value: u32.truncate(ring + DEVICE_AREA))
+    mut self.regs.write(Virtio.queue_device_high, value: u32.truncate((ring + DEVICE_AREA) >> 32))
+    mut self.regs.write(Virtio.queue_enable, value: 1)
+    mut self.regs.write(Virtio.status, value: ACKNOWLEDGED | FEATURES_OK | DRIVER_OK)
+    return true
+} Started.negotiate
+
+/// Asks the device for `DRAW_BYTES` bytes at bus address `target`.
+fn Started.post(mut self, target: u64) {
+    mut self.queue.write_release_at(Queue.descriptors, index: 0, value: Descriptor(address: target, length: DRAW_BYTES, flags: DEVICE_WRITES, next: 0))
+    mut self.queue.write_release(Queue.avail_index, value: 1)
+    mut self.regs.write(Virtio.notify, value: 0)
+} Started.post
+
+/// Resets the device and ends what it reached.
+fn Started.stop(take self) {
+    let Started(regs: regs, queue: queue, doorbell: doorbell, signal: signal) = self
+    var window = regs
+    mut window.write(Virtio.status, value: 0)
+    take doorbell.release()
+    take window.unmap()
+    discard take queue.into_box()
+    discard signal
+} Started.stop

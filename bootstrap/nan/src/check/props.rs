@@ -243,7 +243,7 @@ const BASE_TYPES: &[(&str, Facts)] = &[
 ];
 
 /// The primitive capabilities, by canonical path.
-const PRIMITIVE_CAPABILITIES: [&str; 38] = [
+const PRIMITIVE_CAPABILITIES: [&str; 42] = [
     "mem::Alloc",
     "mem::Budget",
     "mem::Heap",
@@ -282,6 +282,10 @@ const PRIMITIVE_CAPABILITIES: [&str; 38] = [
     "hw::PciFunction",
     "hw::PciKeeper",
     "hw::PciPort",
+    "hw::LentPci",
+    "hw::PciLoan",
+    "hw::PciWindow",
+    "hw::PciDoorbell",
 ];
 
 /// The base types with interior mutability, by canonical path.

@@ -119,9 +119,14 @@ pub fn init(lo: &mut Lowering, fx: &mut Fx) {
 
 /// `ClockNow` reads the kernel's clock, giving the latest reading once a reading fails; `Extended`
 /// and `ExtendedOwn` give zero, the space's tasks sharing the extended state its kernel saves for
-/// its thread.
+/// its thread; `IrqSave` and `Serving` give zero and `IrqRestore` nothing, no interrupt fn running
+/// in the space.
 pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
     fx.entry();
+    if routine == Routine::IrqRestore {
+        fx.b.ins().return_(&[]);
+        return;
+    }
     let result = match routine {
         Routine::ClockNow => {
             let reading = call(lo, fx, NOW, &[]);

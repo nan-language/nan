@@ -179,22 +179,53 @@ fn Guard.claim(self, mut fx: Fx, holder: clif::Value) -> clif::Value {
 } Guard.claim
 
 /// Disables maskable interrupts on a machine target outside the runtime of its isolated spaces,
-/// which runs in user mode, giving the flags to restore.
+/// which runs in user mode, giving the flags to restore; a bundle does so through `IrqSave`.
 fn irq_save(mut lo: Lowering, mut fx: Fx) -> Option[clif::Value] {
+    let none = mem::List[clif::Value].empty(fx.alloc)
+    if lo.portable() {
+        let given = mut lo.call_routine(mut fx, routine: Routine.IrqSave, args: none.view())
+        return given.get(0)
+    }
     if not lo.machine() or lo.user() {
         return None
     }
-    let saved = mut lo.call_stub(mut fx, stub: Stub.IrqSave, args: mem::List[clif::Value].empty(fx.alloc).view())
-    expect saved.len() > 0
-    return Some(saved[0])
+    let saved = mut lo.call_stub(mut fx, stub: Stub.IrqSave, args: none.view())
+    return saved.get(0)
 } irq_save
 
 fn irq_restore(mut lo: Lowering, mut fx: Fx, flags: Option[clif::Value]) {
     let Some(saved) = flags else {
         return
     }
-    discard mut lo.call_stub(mut fx, stub: Stub.IrqRestore, args: Array[clif::Value, 1].filled(saved).view())
+    if lo.portable() {
+        discard mut lo.call_routine(mut fx, routine: Routine.IrqRestore, args: fx.list1(saved).view())
+    } else {
+        discard mut lo.call_stub(mut fx, stub: Stub.IrqRestore, args: fx.list1(saved).view())
+    }
 } irq_restore
+
+/// Defines the routines through which a bundle disables maskable interrupts and learns whether
+/// its CPU serves one.
+fn irq_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
+    let params = mut fx.entry()
+    let none = mem::List[clif::Value].empty(fx.alloc)
+    match routine {
+        Routine.IrqSave => {
+            let saved = mut lo.call_stub(mut fx, stub: Stub.IrqSave, args: none.view())
+            mut fx.b.ret(saved.view())
+        }
+        Routine.IrqRestore => {
+            expect params.len() == 1
+            discard mut lo.call_stub(mut fx, stub: Stub.IrqRestore, args: fx.list1(params[0]).view())
+            mut fx.b.ret(none.view())
+        }
+        else => {
+            let record = mut lo.running_cpu(mut fx)
+            let frame = mut fx.load(PTR, addr: record, offset: CPU_FRAME)
+            mut fx.b.ret(fx.list1(frame).view())
+        }
+    }
+} irq_define
 
 /// The number of the CPU, or executor thread, running the caller.
 fn running_index(mut lo: Lowering, mut fx: Fx) -> clif::Value {
@@ -211,6 +242,11 @@ fn guard_holder(mut lo: Lowering, mut fx: Fx) -> clif::Value {
 /// Whether the running CPU serves an interrupt, on a machine target outside the runtime of its
 /// isolated spaces, which never does.
 fn guard_serving(mut lo: Lowering, mut fx: Fx) -> clif::Value {
+    if lo.portable() {
+        let given = mut lo.call_routine(mut fx, routine: Routine.Serving, args: mem::List[clif::Value].empty(fx.alloc).view())
+        expect given.len() == 1
+        return mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: given[0], y: 0)
+    }
     let record = mut lo.running_cpu(mut fx)
     let frame = mut fx.load(PTR, addr: record, offset: CPU_FRAME)
     return mut fx.b.icmp_imm_s(clif::IntCC.NotEqual, x: frame, y: 0)

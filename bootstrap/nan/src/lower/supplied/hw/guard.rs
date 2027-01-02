@@ -217,14 +217,42 @@ impl Guard {
 }
 
 /// Disables maskable interrupts on a machine target outside the runtime of its isolated spaces,
-/// which runs in user mode, giving the flags to restore.
+/// which runs in user mode, giving the flags to restore; a bundle does so through `IrqSave`.
 pub fn irq_save(lo: &mut Lowering, fx: &mut Fx) -> Option<Value> {
+    if lo.portable() {
+        return Some(lo.call_routine(fx, Routine::IrqSave, &[])[0]);
+    }
     (lo.machine() && !lo.user()).then(|| lo.call_stub(fx, Stub::IrqSave, &[])[0])
 }
 
 pub fn irq_restore(lo: &mut Lowering, fx: &mut Fx, flags: Option<Value>) {
-    if let Some(flags) = flags {
-        lo.call_stub(fx, Stub::IrqRestore, &[flags]);
+    let Some(flags) = flags else {
+        return;
+    };
+    match lo.portable() {
+        true => lo.call_routine(fx, Routine::IrqRestore, &[flags]),
+        false => lo.call_stub(fx, Stub::IrqRestore, &[flags]),
+    };
+}
+
+/// Defines the routines through which a bundle disables maskable interrupts and learns whether
+/// its CPU serves one.
+pub fn define_irq(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
+    let params = fx.entry();
+    match routine {
+        Routine::IrqSave => {
+            let flags = lo.call_stub(fx, Stub::IrqSave, &[])[0];
+            fx.b.ins().return_(&[flags]);
+        }
+        Routine::IrqRestore => {
+            lo.call_stub(fx, Stub::IrqRestore, &[params[0]]);
+            fx.b.ins().return_(&[]);
+        }
+        _ => {
+            let record = lo.running_cpu(fx);
+            let frame = fx.load(PTR, record, cpu::FRAME);
+            fx.b.ins().return_(&[frame]);
+        }
     }
 }
 
@@ -245,7 +273,12 @@ fn serving(lo: &mut Lowering, fx: &mut Fx) -> Option<Value> {
     if !lo.machine() || lo.user() {
         return None;
     }
-    let record = lo.running_cpu(fx);
-    let frame = fx.load(PTR, record, cpu::FRAME);
+    let frame = match lo.portable() {
+        true => lo.call_routine(fx, Routine::Serving, &[])[0],
+        false => {
+            let record = lo.running_cpu(fx);
+            fx.load(PTR, record, cpu::FRAME)
+        }
+    };
     Some(fx.b.ins().icmp_imm_s(IntCC::NotEqual, frame, 0))
 }

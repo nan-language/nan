@@ -1,4 +1,4 @@
-//! Answers what its typed input asks: an average of readings with floats and lanes, in its own task and in tasks it starts, reported through its world's log, random source and standard output, its file system written, read, listed and moved, and its space's own calls reading a file; a hundred divided by a number, failing for one and reading kernel memory for two; kernel memory read in a domain of its own, then again outside it; the sum of the numbers up to a depth, one call deeper per number, on a stack without a bound; the integer part of a float series stepped three million times from a start; the pages of a number of mebibytes it holds at once, three times over; a number of kibibytes; an amount added and settled through the gauge its world holds, logged with whether its random source gives bytes; a word drawn from its random source; the length of a line it reads over its link once it has read its world's clock and its space's and said over it that it slept on its world's clock; how long a sleep on its world's clock takes once it has read that clock and a coarser one before and after a line it reads over its link; or, over the channels of its link, a line it reads and answers reversed after saying it is ready, logging whether its random source gives bytes and how its standard streams fail before it says so and after it reads.
+//! Answers what its typed input asks: an average of readings with floats and lanes, in its own task and in tasks it starts, reported through its world's log, random source and standard output, its file system written, read, listed and moved, and its space's own calls reading a file; a hundred divided by a number, failing for one and reading kernel memory for two; kernel memory read in a domain of its own, then again outside it; the sum of the numbers up to a depth, one call deeper per number, on a stack without a bound; the integer part of a float series stepped three million times from a start; the pages of a number of mebibytes it holds at once, three times over; a number of kibibytes; an amount added and settled through the gauge its world holds, logged with whether its random source gives bytes; a word drawn from its random source; the length of a line it reads over its link once it has read its world's clock and its space's and said over it that it slept on its world's clock; how long a sleep on its world's clock takes once it has read that clock and a coarser one before and after a line it reads over its link; the sum of numbers its tasks pass through a spin lock and a signal; or, over the channels of its link, a line it reads and answers reversed after saying it is ready, logging whether its random source gives bytes and how its standard streams fail before it says so and after it reads.
 
 pub closed struct Readings derives Encode {
     pub values: mem::List[u32]
@@ -23,6 +23,7 @@ pub closed enum Ask derives Encode {
     Draw
     Clocked
     Timed(u64)
+    Locked
 } Ask
 
 pub closed enum Answer derives Encode {
@@ -63,6 +64,7 @@ fn main(take world: nanos::World, take input: Ask) -> Answer fails TypedError us
         }
         Ask.Clocked => return Answer.Number(try await clocked(take world))
         Ask.Timed(ns) => return Answer.Number(try await timed(take world, ns))
+        Ask.Locked => return Answer.Number(try await locked(world))
     }
 } main
 
@@ -108,6 +110,37 @@ fn averaged(take world: nanos::World, take input: Readings) -> Answer fails Type
     try await world.stdio.write_out(b"averaged\n")
     return Answer.Summary(Summary(mean_milli: u64.saturate(mean * 1000.0), lanes: u64.fit(lanes), entropy: bytes.view().u64_le(0)))
 } averaged
+
+/// A list and a number tasks pass through a lock.
+struct Passed {
+    values: mem::List[u64]
+    extra: u64
+} Passed
+
+/// The sum of a list's number and of one a task puts beside it behind a spin lock, read by another
+/// task that waits for it on a signal.
+fn locked(world: nanos::World) -> u64 fails TypedError uses wait {
+    var values = mem::List[u64].empty(world.alloc)
+    mut values.push(40)
+    let passing = mem::Shared.of(hw::SpinLock.of(Passed(values: take values, extra: 0)), alloc: world.alloc)
+    let ready = mem::Shared.of(hw::Signal[mem::Bytes].empty(), alloc: world.alloc)
+    var total: u64 = 0
+    try await task::scope(world.exec, body: fn[mut total](s: task::Scope) fails task::Cancelled uses wait {
+        let waiting = s.spawn(fn() -> u64 fails task::Cancelled uses wait limits stack 16_384 {
+            discard try await ready.contents().wait()
+            return hw::without_irqs(fn(t: hw::IrqsDisabled) => passing.contents().with(t, body: fn(mut passed: Passed) => passed.extra.saturating_add(passed.values.get(0).value_or(0))))
+        })
+        try await world.clock.sleep_ns(10_000)
+        hw::without_irqs(fn(t: hw::IrqsDisabled) {
+            passing.contents().with(t, body: fn(mut passed: Passed) {
+                passed.extra = 2
+            })
+            ready.contents().post(t, value: mem::Bytes.empty(world.alloc))
+        })
+        total = try await take waiting.join()
+    })
+    return total
+} locked
 
 /// Writes, reads, lists, moves and removes files through the world's file system, then reads a
 /// file, tells a kind, writes a line and writes and reads an open file through the space's own

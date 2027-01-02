@@ -240,6 +240,13 @@ pub enum Routine {
     /// `(area) -> previous`: makes the running task own extended state in its initial state,
     /// saved at an area, and gives the area it owned.
     ExtendedOwn,
+    /// `() -> flags`: disables maskable interrupts, giving the state to restore, and does nothing
+    /// in an isolated space, whose tasks no interrupt fn shares.
+    IrqSave,
+    /// `(flags)`: restores what `IrqSave` gave.
+    IrqRestore,
+    /// `() -> frame`: the frame of the interrupt the running CPU serves, zero outside one.
+    Serving,
 }
 
 impl Routine {
@@ -327,6 +334,9 @@ impl Routine {
             Routine::IommuFlush => "_NSiommu_flush",
             Routine::Extended => "_NSstack_switch_extended",
             Routine::ExtendedOwn => "_NSstack_switch_extended_own",
+            Routine::IrqSave => "_NSirq_save",
+            Routine::IrqRestore => "_NSirq_restore",
+            Routine::Serving => "_NSirq_serving",
         }
     }
 
@@ -392,6 +402,7 @@ impl Routine {
             | Routine::Unlock
             | Routine::Settle
             | Routine::Reacquired
+            | Routine::IrqRestore
             | Routine::Stop => (&[P], &[]),
             Routine::Preempt | Routine::Overflow | Routine::CpuLimit => (&[types::I32, P, P], &[]),
             Routine::OverflowRaise => (&[], &[]),
@@ -406,7 +417,9 @@ impl Routine {
             | Routine::Init
             | Routine::Thread
             | Routine::Current
-            | Routine::ClockNow => (&[], &[P]),
+            | Routine::ClockNow
+            | Routine::IrqSave
+            | Routine::Serving => (&[], &[P]),
             Routine::IoSubmit => (&[P], &[types::I8, types::I32]),
             Routine::Request => (&[P, P, P, P, P], &[types::I8, types::I64]),
             Routine::Watch => (&[types::I32, types::I16], &[types::I8, types::I64]),
@@ -779,7 +792,14 @@ impl Lowering<'_, '_> {
 /// Defines a routine's body.
 pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
     match routine {
-        Routine::ClockNow | Routine::Extended | Routine::ExtendedOwn if lo.user() => {
+        Routine::ClockNow
+        | Routine::Extended
+        | Routine::ExtendedOwn
+        | Routine::IrqSave
+        | Routine::IrqRestore
+        | Routine::Serving
+            if lo.user() =>
+        {
             space::define(lo, fx, routine)
         }
         Routine::Copy | Routine::Fill | Routine::Compare => memory::bytes(lo, fx, routine),
@@ -859,6 +879,9 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
         Routine::IommuFlush => lo.define_iommu_flush(fx),
         Routine::Extended => lo.define_extended(fx),
         Routine::ExtendedOwn => lo.define_extended_own(fx),
+        Routine::IrqSave | Routine::IrqRestore | Routine::Serving => {
+            super::supplied::hw::define_irq(lo, fx, routine)
+        }
         Routine::Init
         | Routine::Exit
         | Routine::RecordAlloc

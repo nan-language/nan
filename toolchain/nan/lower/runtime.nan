@@ -219,6 +219,13 @@ enum Routine derives Copy, Eq, Hash {
     /// `(area) -> previous`: makes the running task own extended state in its initial state,
     /// saved at an area, and gives the area it owned.
     ExtendedOwn
+    /// `() -> flags`: disables maskable interrupts, giving the state to restore, and does nothing
+    /// in an isolated space, whose tasks no interrupt fn shares.
+    IrqSave
+    /// `(flags)`: restores what `IrqSave` gave.
+    IrqRestore
+    /// `() -> frame`: the frame of the interrupt the running CPU serves, zero outside one.
+    Serving
 } Routine
 
 /// The parameter and result types of a routine.
@@ -319,6 +326,9 @@ proj fn Routine.name(self) -> Str
         Routine.IommuFlush => "_NSiommu_flush"
         Routine.Extended => "_NSstack_switch_extended"
         Routine.ExtendedOwn => "_NSstack_switch_extended_own"
+        Routine.IrqSave => "_NSirq_save"
+        Routine.IrqRestore => "_NSirq_restore"
+        Routine.Serving => "_NSirq_serving"
     }
 } Routine.name
 
@@ -344,7 +354,7 @@ fn Routine.types(self, alloc: mem::Alloc) -> RoutineTypes {
         Routine.KindPin => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
         Routine.Charged or Routine.Peak or Routine.Limit or Routine.HeldAlloc or Routine.ShareEnd or Routine.OutboxClaim or Routine.RegionOpen or Routine.RecordAlloc or Routine.Extended or Routine.ExtendedOwn => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
         Routine.RecordResize => RoutineTypes(params: type_list(None, count: 2, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
-        Routine.Free or Routine.RecordFree or Routine.Close or Routine.HeldFree or Routine.FreeChunks or Routine.Unhold or Routine.MintRoot or Routine.Revoke or Routine.KindClose or Routine.OutboxRetire or Routine.Wake or Routine.Ready or Routine.Enqueue or Routine.Turn or Routine.TaskStart or Routine.GrownStart or Routine.Cancel or Routine.CownRelease or Routine.Exit or Routine.ThreadMain or Routine.Terminations or Routine.Lock or Routine.Unlock or Routine.Settle or Routine.Reacquired or Routine.Stop => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
+        Routine.Free or Routine.RecordFree or Routine.Close or Routine.HeldFree or Routine.FreeChunks or Routine.Unhold or Routine.MintRoot or Routine.Revoke or Routine.KindClose or Routine.OutboxRetire or Routine.Wake or Routine.Ready or Routine.Enqueue or Routine.Turn or Routine.TaskStart or Routine.GrownStart or Routine.Cancel or Routine.CownRelease or Routine.Exit or Routine.ThreadMain or Routine.Terminations or Routine.Lock or Routine.Unlock or Routine.Settle or Routine.Reacquired or Routine.IrqRestore or Routine.Stop => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.Preempt or Routine.Overflow or Routine.CpuLimit => RoutineTypes(params: type_list(Some(int32), count: 2, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.OverflowRaise => RoutineTypes(params: type_list(None, count: 0, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.TrapRaise or Routine.ReportText => RoutineTypes(params: type_list(None, count: 4, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
@@ -354,7 +364,7 @@ fn Routine.types(self, alloc: mem::Alloc) -> RoutineTypes {
         Routine.Park or Routine.Schedule or Routine.Yield or Routine.IommuFlush => RoutineTypes(params: type_list(None, count: 0, trailing: None, alloc), returns: type_list(None, count: 0, trailing: None, alloc))
         Routine.Stream => RoutineTypes(params: type_list(None, count: 3, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
         Routine.Draw => RoutineTypes(params: type_list(None, count: 4, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
-        Routine.Origin or Routine.Init or Routine.Thread or Routine.Current or Routine.ClockNow => RoutineTypes(params: type_list(None, count: 0, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
+        Routine.Origin or Routine.Init or Routine.Thread or Routine.Current or Routine.ClockNow or Routine.IrqSave or Routine.Serving => RoutineTypes(params: type_list(None, count: 0, trailing: None, alloc), returns: type_list(None, count: 1, trailing: None, alloc))
         Routine.IoSubmit => RoutineTypes(params: type_list(None, count: 1, trailing: None, alloc), returns: type_list(Some(int8), count: 0, trailing: Some(int32), alloc))
         Routine.Request => RoutineTypes(params: type_list(None, count: 5, trailing: None, alloc), returns: type_list(Some(int8), count: 0, trailing: Some(clif::Type.Int64), alloc))
         Routine.Watch => RoutineTypes(params: type_list(Some(int32), count: 0, trailing: Some(clif::Type.Int16), alloc), returns: type_list(Some(int8), count: 0, trailing: Some(clif::Type.Int64), alloc))
@@ -820,7 +830,11 @@ fn Lowering.views_equal(mut self, mut fx: Fx, left: Held, right: Held) -> clif::
 
 /// Defines a routine's body.
 fn runtime_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
-    if lo.user() and (routine == Routine.ClockNow or routine == Routine.Extended or routine == Routine.ExtendedOwn) {
+    let served = match routine {
+        Routine.ClockNow or Routine.Extended or Routine.ExtendedOwn or Routine.IrqSave or Routine.IrqRestore or Routine.Serving => true
+        else => false
+    }
+    if lo.user() and served {
         space_define(mut lo, mut fx, routine)
         return
     }
@@ -877,6 +891,7 @@ fn runtime_define(mut lo: Lowering, mut fx: Fx, routine: Routine) {
         Routine.IommuFlush => mut lo.define_iommu_flush(mut fx)
         Routine.Extended => mut lo.define_extended(mut fx)
         Routine.ExtendedOwn => mut lo.define_extended_own(mut fx)
+        Routine.IrqSave or Routine.IrqRestore or Routine.Serving => irq_define(mut lo, mut fx, routine)
         Routine.Init or Routine.Exit or Routine.RecordAlloc or Routine.RecordFree or Routine.RecordResize => system_define(mut lo, mut fx, routine)
         Routine.Preempt or Routine.Overflow or Routine.CpuLimit or Routine.Terminations => posix_define(mut lo, mut fx, routine)
         Routine.Request => windows_define_request(mut lo, mut fx)

@@ -723,7 +723,7 @@ pub fn Stepper.abandon(take self)
 - `take s.end()` stops the intake: the posts waiting in it fail with `task::SendError.Closed`, its other messages and every delayed message are released, and no message enters it afterwards. It then supersedes the key of every keyed task and waits until every keyed task has ended. It makes the stepper's outbox stale and returns the state and the Env in a `sys::Stopped`. It is an [exempt primitive](17-suspension-io.md#acknowledged-cancellation): no cancellation point, and it never fails.
 - `take s.finish()` ends the stepper as `take s.end()` does, then releases the Env as `abandon` does and returns the state.
 - `take s.abandon()` is the stepper's [abandon method](17-suspension-io.md#abandoning-resources): it stops the intake and supersedes the keys of keyed tasks as `end` does, without waiting for them, makes the outbox stale, and releases the state and the Env, a linear Env through its type's abandon method.
-- `start`, `deliver`, `step`, `step_told`, `Wire.step_encoded` and the operations of the [system interfaces](#system-interfaces) call handlers on the calling task, and `finish` the abandon method of a linear Env: the digest of each holds the [declared digest](10-effects-digests.md#indirect-calls) of a call through the methods of `sys::Component` or of a system interface, and a trap in a handler abandons the domain of the calling task. A keyed task belongs to the domain of the task whose handler spawned it, and lies in the region of no cancelling construct but its own ([origin and absorption](11-errors-domains.md#origin-and-absorption)), so that only superseding its key cancels it.
+- `start`, `deliver`, `step`, `step_told`, `Wire.step_encoded` and the operations of the [system interfaces](#system-interfaces) call handlers on the calling task, and `resume`, `finish` and `abandon` the abandon method of a linear Env: the digest of each holds the [declared digest](10-effects-digests.md#indirect-calls) of a call through the methods of `sys::Component` or of a system interface, and a trap in a handler abandons the domain of the calling task. A keyed task belongs to the domain of the task whose handler spawned it, and lies in the region of no cancelling construct but its own ([origin and absorption](11-errors-domains.md#origin-and-absorption)), so that only superseding its key cancels it.
 - A stepper belongs to the domain of the task that started it. When that domain is abandoned, the stepper ends with it: its intake stops, the posts waiting in it fail with `task::SendError.Closed`, a request whose handler was running fails as closed, its delayed messages are released, and its outboxes become stale.
 
 ```nan
@@ -798,6 +798,36 @@ test resumed_tally_keeps_its_total for hibernate {
     let tally = try await hibernate(world, value: 4)
     expect tally.total == 9
 } resumed_tally_keeps_its_total
+```
+
+Abandoning a stepper runs its linear Env's abandon method:
+
+```nan
+pub closed linear struct Env {
+    pub alloc: mem::Alloc
+} Env
+
+pub fn Env.abandon(take self) {
+    let Env(alloc: alloc) = self
+    var bytes = mem::Bytes.empty(alloc)
+    mut bytes.push(1)
+} Env.abandon
+
+pub closed struct Tally derives Encode {
+    pub total: u64
+} Tally
+
+impl Tally: sys::Component[Env, u32]
+
+pub fn Tally.start(mut env: Env) -> Tally = Tally(total: 0)
+
+pub fn Tally.on(mut self, take message: u32, mut env: Env, mut cx: sys::Cx[u32]) {
+    self.total += u64.widen(message)
+} Tally.on
+
+pub fn quit(take stepper: sys::Stepper[Tally, Env, u32]) limits noalloc {
+    take stepper.abandon() // error: limit.allocates
+} quit
 ```
 
 On a machine target, a kernel steps its components itself:

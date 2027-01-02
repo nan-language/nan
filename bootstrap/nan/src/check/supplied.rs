@@ -146,9 +146,10 @@ const COUNTED: [&str; 7] = [
 /// The supplied operations calling a component's handlers, its linear Env's abandon method or a
 /// job's entry on the calling task, whose digests hold the declared digest of a call through
 /// `sys::Component`, a system interface or a function type.
-const HANDLING: [&str; 12] = [
+const HANDLING: [&str; 14] = [
     "nanos::call",
     "sys::Stepper.start",
+    "sys::Stepper.resume",
     "sys::Stepper.deliver",
     "sys::Stepper.step",
     "sys::Stepper.step_told",
@@ -158,6 +159,7 @@ const HANDLING: [&str; 12] = [
     "sys::Stepper.suspend",
     "sys::Stepper.wake",
     "sys::Stepper.finish",
+    "sys::Stepper.abandon",
     "sys::Wire.step_encoded",
 ];
 

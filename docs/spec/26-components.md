@@ -1473,7 +1473,7 @@ The **operation hash** of an operation is the hash of the UTF-8 bytes `operation
 
 ### Protocol schemas
 
-The **protocol schema** of a protocol describes what its `pub` operations exchange, so that closures declaring a protocol differently judge, operation by operation, which calls they can still exchange.
+The **protocol schema** of a protocol describes what its `pub` operations exchange, so that closures declaring a protocol differently judge, operation by operation, which calls they can still exchange, and the summary its component publishes.
 
 ```nan-api
 // module: sys
@@ -1481,6 +1481,7 @@ The **protocol schema** of a protocol describes what its `pub` operations exchan
 pub closed struct ProtocolSchema derives Encode {
     pub hash: ProtocolHash
     pub operations: mem::List[OperationSchema]
+    pub summary: Option[mem::wire::NamedSchema]
 } ProtocolSchema
 
 pub closed struct OperationSchema derives Encode {
@@ -1528,10 +1529,49 @@ pub fn ProtocolSchema.serves(self, client: ProtocolSchema, operation: Str, alloc
 pub fn ProtocolSchema.serves_call(self, hash: ProtocolHash, peers: Slice[ProtocolSchema], operation: Str, alloc: mem::Alloc) -> bool
 ```
 
-- `Wire[P].schema(alloc)` gives P's protocol schema drawn through `alloc`, trapping when memory is exhausted (`trap.exhausted`): P's protocol hash and, in byte order of name, each `pub` operation of P with the [class](10-effects-digests.md#reversibility) its `limits` clause states, its parameters in byte order of name, each with its position among the operation's parameters as declared, from 0, the type schema of its result when it is a request, that of its failure when it has a `fails` clause, and the name of the operation its [`undo` clause](#servers) names when it has one, `pub` or not. A class is the `Reversibility` variant of its name, `Irreversible` holding whether it has each kind. The **type schema** of a handle type is `Handle` holding its [handle hash](#wire-encoding); that of a handle record is `Record` holding, in byte order of name, each field's name and the part schema of its type, which is `Handle` or `Encoded` as a type schema is; that of another type is `Encoded` holding its [schema tree](13-text-encode.md#schema-hashes) with its names.
+- `Wire[P].schema(alloc)` gives P's protocol schema drawn through `alloc`, trapping when memory is exhausted (`trap.exhausted`): P's protocol hash and, in byte order of name, each `pub` operation of P with the [class](10-effects-digests.md#reversibility) its `limits` clause states, its parameters in byte order of name, each with its position among the operation's parameters as declared, from 0, the type schema of its result when it is a request, that of its failure when it has a `fails` clause, and the name of the operation its [`undo` clause](#servers) names when it has one, `pub` or not; and `summary`, the [schema tree](13-text-encode.md#schema-hashes) with its names of P's summary type when P declares one. A class is the `Reversibility` variant of its name, `Irreversible` holding whether it has each kind. The **type schema** of a handle type is `Handle` holding its [handle hash](#wire-encoding); that of a handle record is `Record` holding, in byte order of name, each field's name and the part schema of its type, which is `Handle` or `Encoded` as a type schema is; that of another type is `Encoded` holding its [schema tree](13-text-encode.md#schema-hashes) with its names.
 - A type or part schema **accepts** another when both are `Encoded` and its tree [accepts](29-identity-versioning.md#encode-class) the other's, both are `Handle` holding one hash, or both are `Record` with fields of the same names, each field's part schema accepting the other's of its name.
 - A server's protocol schema S **serves** an operation for a client's protocol schema C when S has an operation of that name and, unless S and C hold one protocol hash, C has one too, such that: they have parameters of the same names, each of S's accepting C's of its name; C's has a result exactly when S's has one, accepting it; and C's has a failure when S's has one, accepting it. S's decoders then read every call of it C encodes, and C's every reply S gives. `server.serves(client, operation, alloc)` decides it, comparing trees as `Schema.accepts` does through `alloc`.
 - S serves a call of an operation made under a protocol hash `hash`, knowing the schemas `peers`, when it serves the operation for itself if `hash` is its own, and otherwise for the first schema of `peers` holding `hash`, none serving it when no schema does. `server.serves_call(hash, peers, operation, alloc)` decides it.
+
+```nan
+// file: watch/package.nan
+//! Shows the summaries of components.
+
+package watch {
+    language 1
+    targets any
+    allow validate in watch
+} watch
+
+// file: watch/watch.nan
+//! Shows the summaries of components.
+
+pub closed struct Usage derives Copy, Encode {
+    pub writes: u32
+} Usage
+
+pub protocol Cell summary Usage {
+    pub fn write(value: u64) limits recorded
+} Cell
+
+pub fn shown(schema: sys::ProtocolSchema, published: Untrusted[Slice[u8]], alloc: mem::Alloc) -> text::String fails core::DecodeError {
+    var line = text::String.empty(alloc)
+    match schema.summary {
+        Some(summary) => try text::construction::render_as(summary, raw: published, alloc, out: mut line)
+        None => mut line.append("no summary")
+    }
+    return line
+} shown
+
+test a_summary_is_shown_by_its_schema for shown {
+    let alloc = testing::world().alloc
+    var published = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Usage].encode(Usage(writes: 3), out: mut published)
+    let line = try shown(sys::Wire[Cell].schema(alloc), published: Untrusted.of(published.view()), alloc)
+    expect line.as_str() == "Usage(writes: 3)"
+} a_summary_is_shown_by_its_schema
+```
 
 ### Wire encoding
 

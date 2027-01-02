@@ -723,13 +723,19 @@ impl Checker<'_> {
         (Hash::of(&bytes), hashed)
     }
 
-    /// The `mem::wire` encoding of a protocol's `sys::ProtocolSchema`: its protocol hash and, in
-    /// byte order of name, each `pub` operation's schema.
+    /// The `mem::wire` encoding of a protocol's `sys::ProtocolSchema`: its protocol hash, each
+    /// `pub` operation's schema in byte order of name, and its summary type's named schema tree.
     pub fn protocol_schema(&self, protocol: ItemId) -> Vec<u8> {
         let (hash, _) = self.protocol_hashes(protocol);
-        let SigKind::Protocol { operations, .. } = &self.sig(protocol).kind else {
+        let SigKind::Protocol {
+            operations,
+            summary,
+            ..
+        } = &self.sig(protocol).kind
+        else {
             unreachable!("a protocol's signature")
         };
+        let summary = (summary.as_ref()).map(|summary| self.schema(summary).named_wire());
         let mut described: Vec<(&str, Vec<u8>)> = (self.hashed_operations(protocol).into_iter())
             .map(|index| {
                 let name = operations[index].name.as_str();
@@ -744,6 +750,7 @@ impl Checker<'_> {
                 "operations",
                 sequence(described.into_iter().map(|(_, described)| described)),
             ),
+            ("summary", option(summary)),
         ])
     }
 

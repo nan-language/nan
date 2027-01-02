@@ -192,8 +192,8 @@ pkg fn Checker.handle_hash(self, ty: ty::Ty) -> hashing::HashValue {
     return hashing::HashValue.of(line.as_bytes())
 } Checker.handle_hash
 
-/// The operation an undo clause of a protocol's operation names: another operation of it,
-/// named by a path of one segment.
+/// The operation an undo clause of a protocol's operation names: another operation of it, named by
+/// a path of one segment, whose parameters a call of the operation gives.
 fn Checker.operation_undoer(self, item: ty::ItemId, index: usize, target: ast::Path, member: Option[ast::Name]) -> Option[usize] {
     if target.segments.len() != 1 or member.is_some() {
         return None
@@ -204,11 +204,27 @@ fn Checker.operation_undoer(self, item: ty::ItemId, index: usize, target: ast::P
     }
     for position in 0..<operations.len() {
         if position != index and operations[position].name.as_str() == target.segments[0].text.as_str() {
+            for param in operations[position].sig.params {
+                if not gives(operations[index].sig, param) {
+                    return None
+                }
+            }
             return Some(position)
         }
     }
     return None
 } Checker.operation_undoer
+
+/// Whether a call of an operation gives a parameter of its undoer: one of its parameters has that
+/// name and type, or the parameter is `result` of the type of its result.
+fn gives(undone: FnSig, param: ParamSig) -> bool {
+    for held in undone.params {
+        if held.name.as_str() == param.name.as_str() and held.ty == param.ty {
+            return true
+        }
+    }
+    return param.name.as_str() == "result" and param.ty == undone.result
+} gives
 
 /// The class an operation's limits state: `traceless` for `pure`, and the greatest class
 /// without either.
@@ -327,6 +343,20 @@ pkg fn Checker.operation_undoes(self, protocol: ty::ItemId, index: usize) -> boo
     }
     return false
 } Checker.operation_undoes
+
+/// The operation the undo clause of an operation names.
+fn Checker.undoing_operation(self, protocol: ty::ItemId, index: usize) -> Option[usize] {
+    let ast::ItemKind.Protocol(declared) = self.db().ast(protocol).kind else {
+        return None
+    }
+    for clause in declared.operations[index].method.clauses {
+        match clause.kind {
+            ast::ClauseKind.Undo(target: target, member: member, premise: _) => return self.operation_undoer(protocol, index, target, member)
+            else => {}
+        }
+    }
+    return None
+} Checker.undoing_operation
 
 /// The positions among `count` arguments of a call of a method, or parameters of its
 /// implementing function, that the method's contract functions read: all of them for an
@@ -892,13 +922,13 @@ pkg fn Checker.operation_schemas(self, protocol: ty::ItemId) -> mem::Bytes {
 
 /// An operation's `sys::OperationSchema`: its stated class, its parameters in byte order of name
 /// with their declared positions, the type schema of its result for a request and of its failure
-/// for a `fails` clause.
+/// for a `fails` clause, and the name of the operation its undo clause names.
 fn Checker.operation_schema(self, protocol: ty::ItemId, index: usize) -> sys::OperationSchema {
     let alloc = self.alloc()
     let held = self.sig(protocol)
     let SigKind.Protocol(operations: operations, variants: _, summary: _) = held.contents().kind else {
         expect false
-        return sys::OperationSchema(name: text::String.empty(alloc), class: sys::Reversibility.Traceless, parameters: mem::List.empty(alloc), result: None, failure: None)
+        return sys::OperationSchema(name: text::String.empty(alloc), class: sys::Reversibility.Traceless, parameters: mem::List.empty(alloc), result: None, failure: None, undo: None)
     }
     let operation = operations[index].sig
     var parameters = mem::List[sys::ParameterSchema].empty(alloc)
@@ -918,7 +948,14 @@ fn Checker.operation_schema(self, protocol: ty::ItemId, index: usize) -> sys::Op
         }
         None => {}
     }
-    return sys::OperationSchema(name: text::String.of(operations[index].name.as_str(), alloc), class: self.written_class(protocol, index).reversibility(), parameters: take parameters, result: take result, failure: take failure)
+    var undo: Option[text::String] = None
+    match self.undoing_operation(protocol, index) {
+        Some(undoer) => {
+            undo = Some(text::String.of(operations[undoer].name.as_str(), alloc))
+        }
+        None => {}
+    }
+    return sys::OperationSchema(name: text::String.of(operations[index].name.as_str(), alloc), class: self.written_class(protocol, index).reversibility(), parameters: take parameters, result: take result, failure: take failure, undo: take undo)
 } Checker.operation_schema
 
 /// The `sys::TypeSchema` of one of an operation's types: `Record` holding, in byte order of

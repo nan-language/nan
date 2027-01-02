@@ -1195,7 +1195,7 @@ The parameters `p: T` are the operation's in order, R is its result and E its fa
 - A missing handler or summary function is an error (`interface.missing-method`) and a mismatched head one (`interface.head-mismatch`), as conformance states. The visibility of a handler is the less visible of S and the operation, and that of the summary function the less visible of S and P (`interface.impl-visibility`).
 - The operation's limits apply to its handler as an interface method's apply to its implementing function, and the code of the summary function meets `limits pure`.
 - The operation's `requires` and `ensures` clauses bind its handler as an interface method's bind its implementing function ([interface contracts](18-contracts.md#interface-contracts)), over the parameters they share.
-- An operation's `undo` clause names another operation of P by its name; anything else is an error (`effect.undo-target`), and so is an undoer whose class is not at most `restorable` (`effect.undo-irreversible`). The handler's digest is compensated as if the handler had the clause ([compensation](10-effects-digests.md#compensation)), and the ledger records an `undo` entry on P.
+- An operation's `undo` clause names another operation of P by its name, each of whose parameters has the name and type of one of the operation's, or is named `result` and has the type of its result, so that the values a call exchanged are the arguments of the call undoing it; anything else is an error (`effect.undo-target`), and so is an undoer whose class is not at most `restorable` (`effect.undo-irreversible`). The handler's digest is compensated as if the handler had the clause ([compensation](10-effects-digests.md#compensation)), and the ledger records an `undo` entry on P.
 - The runner of a component serving P passes each message it removes from the intake to its operation's handler with the message's arguments, in place of `on`. When a request's handler returns or fails, its result or failure goes to the task that posted the request ([operation calls](#operation-calls)), unless the handler [postponed](#runner-capabilities) the request.
 - When P declares a summary type, the runner **publishes** the component's summary: after `start` returns and after each handler returns or fails, it calls the summary function on the state and keeps the value it gives, in place of the one kept before.
 
@@ -1291,6 +1291,40 @@ pub protocol Lamp {
     pub fn dim() limits restorable
         undo light "light turns on the lamp dim turned off"
 } Lamp
+```
+
+```nan
+pub protocol Latch {
+    pub fn open(door: u32) -> u64 limits irreversible(actuate)
+        undo close "close shuts the door whose ticket open gave"
+    pub fn close(result: u64) limits restorable
+} Latch
+
+pub fn undoes(schema: sys::ProtocolSchema, name: Str, undoer: Str) -> bool {
+    for operation in schema.operations {
+        if operation.name.as_str() == name {
+            return match operation.undo {
+                Some(named) => named.as_str() == undoer
+                None => false
+            }
+        }
+    }
+    return false
+} undoes
+
+test closing_undoes_opening for undoes {
+    let schema = sys::Wire[Latch].schema(testing::world().alloc)
+    expect undoes(schema, name: "open", undoer: "close")
+    expect not undoes(schema, name: "close", undoer: "open")
+} closing_undoes_opening
+```
+
+```nan
+pub protocol Latch {
+    pub fn lock(door: u32) limits restorable
+        undo unlock "unlock frees the door lock bolted" // error: effect.undo-target
+    pub fn unlock(door: u32, key: u64) limits restorable
+} Latch
 ```
 
 ```nan
@@ -1455,6 +1489,7 @@ pub closed struct OperationSchema derives Encode {
     pub parameters: mem::List[ParameterSchema]
     pub result: Option[TypeSchema]
     pub failure: Option[TypeSchema]
+    pub undo: Option[text::String]
 } OperationSchema
 
 pub closed enum Reversibility derives Copy, Eq, Render, Encode {
@@ -1493,7 +1528,7 @@ pub fn ProtocolSchema.serves(self, client: ProtocolSchema, operation: Str, alloc
 pub fn ProtocolSchema.serves_call(self, hash: ProtocolHash, peers: Slice[ProtocolSchema], operation: Str, alloc: mem::Alloc) -> bool
 ```
 
-- `Wire[P].schema(alloc)` gives P's protocol schema drawn through `alloc`, trapping when memory is exhausted (`trap.exhausted`): P's protocol hash and, in byte order of name, each `pub` operation of P with the [class](10-effects-digests.md#reversibility) its `limits` clause states, its parameters in byte order of name, each with its position among the operation's parameters as declared, from 0, the type schema of its result when it is a request, and that of its failure when it has a `fails` clause. A class is the `Reversibility` variant of its name, `Irreversible` holding whether it has each kind. The **type schema** of a handle type is `Handle` holding its [handle hash](#wire-encoding); that of a handle record is `Record` holding, in byte order of name, each field's name and the part schema of its type, which is `Handle` or `Encoded` as a type schema is; that of another type is `Encoded` holding its [schema tree](13-text-encode.md#schema-hashes) with its names.
+- `Wire[P].schema(alloc)` gives P's protocol schema drawn through `alloc`, trapping when memory is exhausted (`trap.exhausted`): P's protocol hash and, in byte order of name, each `pub` operation of P with the [class](10-effects-digests.md#reversibility) its `limits` clause states, its parameters in byte order of name, each with its position among the operation's parameters as declared, from 0, the type schema of its result when it is a request, that of its failure when it has a `fails` clause, and the name of the operation its [`undo` clause](#servers) names when it has one, `pub` or not. A class is the `Reversibility` variant of its name, `Irreversible` holding whether it has each kind. The **type schema** of a handle type is `Handle` holding its [handle hash](#wire-encoding); that of a handle record is `Record` holding, in byte order of name, each field's name and the part schema of its type, which is `Handle` or `Encoded` as a type schema is; that of another type is `Encoded` holding its [schema tree](13-text-encode.md#schema-hashes) with its names.
 - A type or part schema **accepts** another when both are `Encoded` and its tree [accepts](29-identity-versioning.md#encode-class) the other's, both are `Handle` holding one hash, or both are `Record` with fields of the same names, each field's part schema accepting the other's of its name.
 - A server's protocol schema S **serves** an operation for a client's protocol schema C when S has an operation of that name and, unless S and C hold one protocol hash, C has one too, such that: they have parameters of the same names, each of S's accepting C's of its name; C's has a result exactly when S's has one, accepting it; and C's has a failure when S's has one, accepting it. S's decoders then read every call of it C encodes, and C's every reply S gives. `server.serves(client, operation, alloc)` decides it, comparing trees as `Schema.accepts` does through `alloc`.
 - S serves a call of an operation made under a protocol hash `hash`, knowing the schemas `peers`, when it serves the operation for itself if `hash` is its own, and otherwise for the first schema of `peers` holding `hash`, none serving it when no schema does. `server.serves_call(hash, peers, operation, alloc)` decides it.

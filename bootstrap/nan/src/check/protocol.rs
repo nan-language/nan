@@ -155,7 +155,8 @@ impl Checker<'_> {
     }
 
     /// The operation an undo clause of a protocol's operation names: another operation of it,
-    /// named by a path of one segment.
+    /// named by a path of one segment, each of whose parameters has the name and type of one of
+    /// the operation's, or is `result` of the type of its result.
     fn operation_undoer(
         &self,
         item: ItemId,
@@ -172,10 +173,15 @@ impl Checker<'_> {
         let SigKind::Protocol { operations, .. } = &self.sig(item).kind else {
             return None;
         };
+        let undone = &operations[index].sig;
+        let given = |param: &ParamSig| {
+            (undone.params.iter()).any(|held| held.name == param.name && held.ty == param.ty)
+                || param.name == "result" && param.ty == undone.result
+        };
         operations
             .iter()
             .position(|operation| operation.name == name.text)
-            .filter(|found| *found != index)
+            .filter(|found| *found != index && operations[*found].sig.params.iter().all(given))
     }
 
     /// The class an operation's limits state: `traceless` for `pure`, and the greatest class
@@ -264,6 +270,19 @@ impl Checker<'_> {
         matches!(&self.db.ast(protocol).kind, ItemKind::Protocol(declared)
             if declared.operations[index].method.clauses.iter()
                 .any(|clause| matches!(clause.kind, ClauseKind::Undo { .. })))
+    }
+
+    /// The operation the undo clause of an operation names.
+    fn undoing_operation(&self, protocol: ItemId, index: usize) -> Option<usize> {
+        let ItemKind::Protocol(declared) = &self.db.ast(protocol).kind else {
+            return None;
+        };
+        (declared.operations[index].method.clauses.iter()).find_map(|clause| match &clause.kind {
+            ClauseKind::Undo { target, member, .. } => {
+                self.operation_undoer(protocol, index, target, member.as_ref())
+            }
+            _ => None,
+        })
     }
 
     /// The positions among `count` arguments of a call of a method, or parameters of its
@@ -739,7 +758,8 @@ impl Checker<'_> {
 
     /// The `mem::wire` encoding of an operation's `sys::OperationSchema`: its stated class, its
     /// parameters in byte order of name with their declared positions, the type schema of its
-    /// result for a request and of its failure for a `fails` clause.
+    /// result for a request and of its failure for a `fails` clause, and the name of the
+    /// operation its undo clause names.
     fn operation_schema(&self, protocol: ItemId, index: usize) -> Vec<u8> {
         let SigKind::Protocol { operations, .. } = &self.sig(protocol).kind else {
             unreachable!("a protocol's signature")
@@ -758,12 +778,15 @@ impl Checker<'_> {
         let result =
             (self.is_request(protocol, index)).then(|| self.type_schema(&operation.sig.result));
         let failure = operation.sig.fails.as_ref().map(|ty| self.type_schema(ty));
+        let undoer =
+            (self.undoing_operation(protocol, index)).map(|undoer| text(&operations[undoer].name));
         record(vec![
             ("class", self.written_class(protocol, index).schema()),
             ("failure", option(failure)),
             ("name", text(&operation.name)),
             ("parameters", sequence(parameters)),
             ("result", option(result)),
+            ("undo", option(undoer)),
         ])
     }
 

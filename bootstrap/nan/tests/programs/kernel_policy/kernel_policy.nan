@@ -1,4 +1,4 @@
-//! Runs every task bound to CPU 0 in 1 ms slices keyed by deadline or weighted time but those of class 3, which CPU 0 steals from CPU 1 by halves while CPU 1 steals from CPU 0 before, idling in `mwait`, waking from a sleep, ordering tasks by deadline, sharing the CPU by weight, passing a serial executor's turn by seed, running tasks of class 1, seen under their account's id, in slices of 1 ns, which end before they run, placing a running task under the class its account's share takes as it runs, seeing the account of a task on every executor deriving from it, and giving the sleeps of class 2 a slack.
+//! Runs every task bound to CPU 0 in 1 ms slices keyed by deadline or weighted time but those of class 3, which CPU 0 steals from CPU 1 by halves while CPU 1 steals from CPU 0 before, idling in `mwait`, waking from a sleep, ordering tasks by deadline, sharing the CPU by weight, passing a serial executor's turn by seed, running tasks of class 1, seen under their account's id, in slices of 1 ns, which end before they run, placing a running task under the class its account's share takes as it runs, seeing the account of a task on every executor deriving from it and the header a task has, and giving the sleeps of class 2 a slack.
 
 registers Uart {
     data: u8 at 0x0 write
@@ -19,11 +19,13 @@ const LAX_NS: u64 = 10_000_000
 
 const LAX_SLACK_NS: u64 = 2_000_000_000
 
+const UNHEADED: u64 = 256
+
 /// What the policy records: of the steal run, whether it is armed and CPU 0 has stolen, up to three
 /// tasks of class 3 that ran on CPU 0, and the switches of other tasks onto another CPU; the
-/// executor and account of the task of class 1 it last placed; whether it placed a task of no
-/// account; and the end of the earliest window of a deadline
-/// a CPU last idled until.
+/// executor and account of the task of class 1 it last placed, and the first byte of its header,
+/// `UNHEADED` without one; whether it placed a task of no account; and the end of the earliest
+/// window of a deadline a CPU last idled until.
 struct Probe {
     armed: core::atomic::AtomicBool
     stole: core::atomic::AtomicBool
@@ -31,6 +33,7 @@ struct Probe {
     strays: core::atomic::AtomicU64
     brief: core::atomic::AtomicU64
     owner: core::atomic::AtomicU64
+    header: core::atomic::AtomicU64
     unowned: core::atomic::AtomicBool
     until: core::atomic::AtomicU64
 } Probe
@@ -52,6 +55,10 @@ fn Paced.place(self, t: hw::IrqsDisabled, task: hw::TaskView) -> hw::Placement l
     if task.share.class == 1 {
         discard self.probe.contents().brief.swap(task.executor)
         discard self.probe.contents().owner.swap(task.account.value_or(0))
+        discard self.probe.contents().header.swap(match task.header {
+            Some(header) => u64.widen(header.bytes[0])
+            None => UNHEADED
+        })
     }
     if task.account == None {
         discard self.probe.contents().unowned.swap(true)
@@ -165,7 +172,7 @@ fn slots(count: u64, alloc: mem::Alloc) -> mem::List[core::atomic::AtomicU64] {
 fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
     let alloc = k.alloc()
     let clock = k.clock()
-    let probe = mem::Shared.of(Probe(armed: core::atomic::AtomicBool.of(false), stole: core::atomic::AtomicBool.of(false), seen: slots(count: 3, alloc), strays: core::atomic::AtomicU64.of(0), brief: core::atomic::AtomicU64.of(0), owner: core::atomic::AtomicU64.of(0), unowned: core::atomic::AtomicBool.of(false), until: core::atomic::AtomicU64.of(0)), alloc)
+    let probe = mem::Shared.of(Probe(armed: core::atomic::AtomicBool.of(false), stole: core::atomic::AtomicBool.of(false), seen: slots(count: 3, alloc), strays: core::atomic::AtomicU64.of(0), brief: core::atomic::AtomicU64.of(0), owner: core::atomic::AtomicU64.of(0), header: core::atomic::AtomicU64.of(0), unowned: core::atomic::AtomicBool.of(false), until: core::atomic::AtomicU64.of(0)), alloc)
     mut k.policy(Paced(probe: probe.share()))
     take k.anchor(0u8, run: fn[take probe](exec: task::Executor) fails task::Cancelled uses wait limits stack 65_536 {
         try await clock.sleep_ns(1_000_000)
@@ -248,6 +255,7 @@ fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
         }
         try await reshare_run(exec, clock, probe: probe.contents())
         try await derived_run(exec, probe: probe.contents())
+        try await headed_run(exec, clock, probe: probe.contents())
         try await steal_run(exec, clock, probe: probe.contents())
         try await slack_run(exec, clock, probe: probe.contents())
     })
@@ -363,6 +371,41 @@ fn owned_run(exec: task::Executor, probe: Probe, owner: u64, name: Str) fails ta
         say(text: name)
     }
 } owned_run
+
+/// Starts a task of class 1 under a header, which then sleeps under it, under another and under
+/// it again, and writes whether the policy saw each as it placed the task.
+fn headed_run(exec: task::Executor, clock: sys::Clock, probe: Probe) fails task::Cancelled uses wait {
+    let headed = exec.split(task::Share(weight: 1, class: 1, reserve_ppm: 0))
+    defer take headed.close()
+    let bare = core::atomic::AtomicU64.of(0)
+    let begun = core::atomic::AtomicU64.of(0)
+    let inner = core::atomic::AtomicU64.of(0)
+    let last = core::atomic::AtomicU64.of(0)
+    let own = sys::Header(bytes: Array[u8, 32].filled(7))
+    let given = sys::Header(bytes: Array[u8, 32].filled(9))
+    try await task::scope(headed.executor(), body: fn(s: task::Scope) {
+        discard s.spawn(fn() limits stack 4_096 {
+            discard bare.swap(probe.header.load())
+        })
+    })
+    try await sys::run_headed(own, body: fn() fails task::Cancelled uses wait {
+        try await task::scope(headed.executor(), body: fn(s: task::Scope) {
+            discard s.spawn(fn() fails task::Cancelled uses wait limits stack 8_192 {
+                try await clock.sleep_ns(1_000_000)
+                discard begun.swap(probe.header.load())
+                try await sys::run_headed(given, body: fn() fails task::Cancelled uses wait {
+                    try await clock.sleep_ns(1_000_000)
+                    discard inner.swap(probe.header.load())
+                })
+                try await clock.sleep_ns(1_000_000)
+                discard last.swap(probe.header.load())
+            })
+        })
+    })
+    if bare.load() == UNHEADED and begun.load() == 7 and inner.load() == 9 and last.load() == 7 {
+        say(text: "headers seen\n")
+    }
+} headed_run
 
 /// Runs four tasks of class 3 spinning on CPU 1, from which CPU 0 steals once, then writes how
 /// many of them ran on CPU 0 and whether every other task stayed bound to it.

@@ -517,7 +517,7 @@ fn components_handle(mut lo: Lowering, mut fx: Fx, record: clif::Value, state: t
     let own = mut fx.offset(current, offset: TASK_HEADER)
     let saved = mut fx.slot(HEADER_BLOCK, align: 8)
     mut lo.copy(mut fx, dst: saved, src: own, size: HEADER_BLOCK, align: 8)
-    mut lo.copy(mut fx, dst: own, src: header, size: HEADER_BLOCK, align: 8)
+    set_header(mut lo, mut fx, own, block: header)
     let shape = components_shape(mut lo, state, env, message)
     let state_at = mut fx.offset(record, offset: shape.state_at)
     let env_at = mut fx.offset(record, offset: shape.env_at)
@@ -535,8 +535,16 @@ fn components_handle(mut lo: Lowering, mut fx: Fx, record: clif::Value, state: t
         }
     }
     protocols_publish(mut lo, mut fx, record, shape, state)
-    mut lo.copy(mut fx, dst: own, src: saved, size: HEADER_BLOCK, align: 8)
+    set_header(mut lo, mut fx, own, block: saved)
 } components_handle
+
+/// Copies a header block over the running task's own, which a kernel's policy never reads in
+/// between.
+fn set_header(mut lo: Lowering, mut fx: Fx, own: clif::Value, block: clif::Value) {
+    let flags = irq_save(mut lo, mut fx)
+    mut lo.copy(mut fx, dst: own, src: block, size: HEADER_BLOCK, align: 8)
+    irq_restore(mut lo, mut fx, flags)
+} set_header
 
 /// The bytes of a `sys::Header`.
 const HEADER_BYTES: u64 = 32
@@ -574,13 +582,15 @@ fn components_run_headed(mut lo: Lowering, mut fx: Fx, supply: Supply) {
     let own = mut fx.offset(current, offset: TASK_HEADER)
     let saved = mut fx.slot(HEADER_BLOCK, align: 8)
     mut lo.copy(mut fx, dst: saved, src: own, size: HEADER_BLOCK, align: 8)
+    let given = mut fx.slot(HEADER_BLOCK, align: 8)
     let one = mut fx.ptr(1)
-    mut fx.store(one, addr: own, offset: 0)
-    let bytes = mut fx.offset(own, offset: 8)
+    mut fx.store(one, addr: given, offset: 0)
+    let bytes = mut fx.offset(given, offset: 8)
     mut lo.copy(mut fx, dst: bytes, src: supply.param(0).address_value(), size: HEADER_BYTES, align: 1)
+    set_header(mut lo, mut fx, own, block: given)
     let body_ty = fn_param(lo, supply, index: 1)
     let called = mut lo.call_value(mut fx, fn_ty: body_ty, function: supply.param(1).address_value(), args: mem::List[Held].empty(fx.alloc).view())
-    mut lo.copy(mut fx, dst: own, src: saved, size: HEADER_BLOCK, align: 8)
+    set_header(mut lo, mut fx, own, block: saved)
     supply.forward_failure(mut lo, mut fx, called)
     supply.ret(mut lo, mut fx, held: called.result)
 } components_run_headed

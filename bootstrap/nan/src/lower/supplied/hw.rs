@@ -4,7 +4,7 @@
 
 mod cpu;
 mod extended;
-mod guard;
+pub mod guard;
 pub mod iommu;
 mod physical;
 mod sync;

@@ -38,6 +38,7 @@ use super::super::super::runtime::tasks;
 use super::super::super::runtime::{Routine, fetch_add, report};
 use super::super::super::{Instance, Lowering};
 use super::super::Supply;
+use super::super::hw::guard;
 use super::super::mem::lists::fn_param;
 use crate::check::props::Property;
 use crate::check::sig::SigKind;
@@ -532,7 +533,7 @@ fn handle(
     let own = fx.offset(current, tasks::task::HEADER);
     let saved = fx.slot(tasks::HEADER_BLOCK, 8);
     lo.copy(fx, saved, own, tasks::HEADER_BLOCK, 8);
-    lo.copy(fx, own, header, tasks::HEADER_BLOCK, 8);
+    set_header(lo, fx, own, header);
     let shape = shape(lo, state, env, message);
     let state_at = fx.offset(record, shape.state_at);
     let env_at = fx.offset(record, shape.env_at);
@@ -554,7 +555,15 @@ fn handle(
         }
     }
     super::protocols::publish(lo, fx, record, &shape, state);
-    lo.copy(fx, own, saved, tasks::HEADER_BLOCK, 8);
+    set_header(lo, fx, own, saved);
+}
+
+/// Copies a header block over the running task's own, which a kernel's policy never reads in
+/// between.
+fn set_header(lo: &mut Lowering, fx: &mut Fx, own: Value, block: Value) {
+    let flags = guard::irq_save(lo, fx);
+    lo.copy(fx, own, block, tasks::HEADER_BLOCK, 8);
+    guard::irq_restore(lo, fx, flags);
 }
 
 /// `sys::current_header()`: the running task's header, none outside a task or for a task without one.
@@ -590,13 +599,15 @@ fn run_headed(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
     let own = fx.offset(current, tasks::task::HEADER);
     let saved = fx.slot(tasks::HEADER_BLOCK, 8);
     lo.copy(fx, saved, own, tasks::HEADER_BLOCK, 8);
+    let given = fx.slot(tasks::HEADER_BLOCK, 8);
     let one = fx.ptr(1);
-    fx.store(one, own, 0);
-    let bytes = fx.offset(own, 8);
+    fx.store(one, given, 0);
+    let bytes = fx.offset(given, 8);
     lo.copy(fx, bytes, supply.param(0).address(), HEADER_BYTES, 1);
+    set_header(lo, fx, own, given);
     let body_ty = fn_param(supply, 1);
     let called = lo.call_value(fx, &body_ty, supply.param(1).address(), &[]);
-    lo.copy(fx, own, saved, tasks::HEADER_BLOCK, 8);
+    set_header(lo, fx, own, saved);
     supply.forward_failure(lo, fx, &called);
     supply.ret(lo, fx, called.result);
 }

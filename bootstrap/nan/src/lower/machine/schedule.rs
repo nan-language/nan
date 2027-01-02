@@ -20,7 +20,7 @@ use super::super::runtime::tasks::{self, task, thread};
 use super::super::runtime::{Routine, fetch_add, report, state, tables, timers};
 use super::super::stack::{Family, Kind};
 use super::super::supplied::Supply;
-use super::super::supplied::tasks::accounts;
+use super::super::supplied::tasks::{accounts, components::HEADER_BYTES};
 use super::super::{CALL_CONV, Glue, Lowering};
 use super::cpus::cpu;
 use super::stubs::Stub;
@@ -245,8 +245,8 @@ impl Lowering<'_, '_> {
     }
 
     /// An `hw::TaskView` of a task in a slot: its record's address, its executor's handle, its
-    /// outermost account's, its executor's share, read from the executor while it is live, the
-    /// CPU it last ran on, the nanoseconds it ran and the earliest of its deadlines.
+    /// outermost account's, its executor's share, read from the executor while it is live, its
+    /// header, the CPU it last ran on, the nanoseconds it ran and the earliest of its deadlines.
     fn task_view(&mut self, fx: &mut Fx, view_ty: &Ty, record: Value) -> Held {
         let layout = self.layout(view_ty);
         let slot = fx.slot(layout.size, layout.align);
@@ -266,6 +266,14 @@ impl Lowering<'_, '_> {
         let packed = tables::executor_share(self, fx, executor, started);
         let share_at = fx.offset(slot, share.offset);
         accounts::unpack_share(self, fx, &share.ty, packed, share_at);
+        let header = field(self, "header");
+        let held = fx.load(PTR, record, task::HEADER);
+        let headed = fx.b.ins().icmp_imm_s(IntCC::NotEqual, held, 0);
+        let header_at = fx.offset(slot, header.offset);
+        self.write_option_with(fx, &header.ty, header_at, headed, |lo, fx, payload| {
+            let bytes = fx.offset(record, task::HEADER + 8);
+            lo.copy(fx, payload, bytes, HEADER_BYTES, 1);
+        });
         let last = field(self, "last_cpu");
         let ran_on = fx.load(PTR, record, task::CPU);
         let ran = fx.b.ins().icmp_imm_s(IntCC::NotEqual, ran_on, 0);

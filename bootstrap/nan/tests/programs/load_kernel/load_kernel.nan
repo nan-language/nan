@@ -1,4 +1,4 @@
-//! Installs a root of its own, finds its interface hash in a bundle, previews the entries of the signed bundle, finding their gates stale, retires another bundle unloaded, loads the signed one, refuses it again, faults writing its code, contains a trap in its domain, replaces and unloads it, loads and unloads a nanos bundle whose scaler computes in floats, finds its domain abandoned, calls a stale gate, reclaims many loads, its policy's hooks ranking each task through the table's last ranking, and a ranking kept giving the kernel's own once stale, then traps in its code.
+//! Installs a root of its own, finds its interface hash in a bundle, previews the entries of the signed bundle, finding their gates stale, retires another bundle unloaded, loads the signed one, refuses it again, faults writing its code, contains a trap in its domain, replaces and unloads it, loads and unloads a nanos bundle whose scaler computes in floats and whose probe maps the registers of a PCI function, finds its domain abandoned, calls a stale gate, reclaims many loads, its policy's hooks ranking each task through the table's last ranking, and a ranking kept giving the kernel's own once stale, then traps in its code.
 
 registers Uart {
     data: u8 at 0x0 write
@@ -16,6 +16,9 @@ registers Data {
 const DIRECTORY: u16 = 0x19
 
 const NAME_BYTES: usize = 56
+
+/// The device and vendor ids of a modern virtio entropy device.
+const ENTROPY_DEVICE: u32 = 0x1044_1AF4
 
 /// The public key of the seed of 32 bytes 7, with which the harness signs the bundles.
 const SIGNER: Slice[u8] = b"\xEA\x4A\x6C\x63\xE2\x9C\x52\x0A\xBE\xF5\x50\x7B\x13\x2E\xC5\xF9\x95\x47\x76\xAE\xBE\xBE\x7B\x92\x42\x1E\xEA\x69\x14\x46\xD2\x2C"
@@ -171,6 +174,20 @@ fn answer_of(id: u32) -> fn(value: u32) -> u32 limits stack 4_096 {
     })
 } answer_of
 
+/// The function of the last probe of the table.
+fn probe() -> fn(mut function: hw::PciFunction) -> bool limits stack 16_384 {
+    let table = greeting::probes
+    return table.read(fn(entries: Slice[greeting::Probe]) -> fn(mut function: hw::PciFunction) -> bool limits stack 16_384 {
+        var last: fn(mut function: hw::PciFunction) -> bool limits stack 16_384 = unfound
+        for entry in entries {
+            last = entry.found
+        }
+        return last
+    })
+} probe
+
+fn unfound(mut function: hw::PciFunction) -> bool = false
+
 /// The function of the last ranking of the table.
 fn ranking() -> fn(value: u32) -> u32 limits notrap, terminates, noalloc, stack 1_024 {
     let table = greeting::rankings
@@ -199,6 +216,48 @@ fn ranked(text: Str, rank: fn(value: u32) -> u32 limits notrap, terminates, noal
     say_number(rank(10))
     say(text: "\n")
 } ranked
+
+fn released(take functions: mem::List[hw::PciFunction]) {
+    for function in take functions {
+        take function.release()
+    }
+} released
+
+/// The modern virtio entropy device of a list, the others released.
+fn entropy_of(take functions: mem::List[hw::PciFunction]) -> hw::PciFunction {
+    var others = functions
+    loop {
+        let Some(function) = mut others.pop() else {
+            break
+        }
+        if function.config_read(0) == ENTROPY_DEVICE {
+            released(take others)
+            return function
+        }
+        take function.release()
+    }
+    released(take others)
+    stop(text: "no entropy device\n")
+} entropy_of
+
+/// Loads a nanos bundle adding a scaler and a probe, has the probe map the registers of a function,
+/// and unloads it.
+fn floating(take bundle: sys::load::Prepared, take function: hw::PciFunction) {
+    let Ok(loaded) = attempt take bundle.load() else {
+        take function.release()
+        stop(text: "unloadable\n")
+    }
+    scaled(text: "scaled")
+    ranked(text: "nanos ranks", rank: ranking())
+    var device = function
+    let found = probe()
+    if found(mut device) {
+        say(text: "nanos probe found the device\n")
+    }
+    take device.release()
+    take loaded.unload()
+    scaled(text: "unscaled")
+} floating
 
 /// The address of the code a live gate calls, through the target record its gate record names.
 fn code_of(answer: fn(value: u32) -> u32 limits stack 4_096) -> u64 {
@@ -263,16 +322,17 @@ fn main(take k: boot::Kernel) -> Never limits stack 16_384 {
         None => stop(text: "no usable memory\n")
     }
     let root = build_root(mut frames)
+    let entropy = entropy_of(mut k.pci_functions())
     mut k.policy(OneCpu())
-    take k.anchor(take frames, run: fn[take loader, take cpu, take root](exec: task::Executor) fails task::Cancelled uses wait limits stack 262_144 {
+    take k.anchor(take frames, run: fn[take loader, take cpu, take root, take entropy](exec: task::Executor) fails task::Cancelled uses wait limits stack 262_144 {
         install_root(take root, cpu)
-        discard attempt await run(loader, exec, alloc)
+        discard attempt await run(loader, take entropy, exec, alloc)
         loop {
         }
     })
 } main
 
-fn run(loader: sys::load::Loader, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+fn run(loader: sys::load::Loader, take entropy: hw::PciFunction, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     let doubler = fw_file(name: "opt/nan/doubler", alloc)
     let tripler = fw_file(name: "opt/nan/tripler", alloc)
     let halver = fw_file(name: "opt/nan/halver", alloc)
@@ -349,13 +409,7 @@ fn run(loader: sys::load::Loader, exec: task::Executor, alloc: mem::Alloc) fails
     take loaded.unload()
     ranked(text: "unloaded ranks", rank)
     list(text: "unloaded")
-    let Ok(floating) = attempt unverified(loader, bundle: halver.view(), alloc).load() else {
-        stop(text: "unloadable\n")
-    }
-    scaled(text: "scaled")
-    ranked(text: "nanos ranks", rank: ranking())
-    take floating.unload()
-    scaled(text: "unscaled")
+    floating(unverified(loader, bundle: halver.view(), alloc), function: take entropy)
     let abandoned = try await domain.contents().run(fn() -> u32 limits stack 8_192 {
         return answer_of(1)(0)
     }, exec, alloc)

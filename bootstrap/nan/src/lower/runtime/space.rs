@@ -120,7 +120,7 @@ pub fn init(lo: &mut Lowering, fx: &mut Fx) {
 /// `ClockNow` reads the kernel's clock, giving the latest reading once a reading fails; `Extended`
 /// and `ExtendedOwn` give zero, the space's tasks sharing the extended state its kernel saves for
 /// its thread; `IrqSave` and `Serving` give zero and `IrqRestore` nothing, no interrupt fn running
-/// in the space.
+/// in the space; `EntryRoot` gives zero, the space mapping none.
 pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
     fx.entry();
     if routine == Routine::IrqRestore {

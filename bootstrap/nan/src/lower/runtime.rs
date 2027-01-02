@@ -247,6 +247,8 @@ pub enum Routine {
     IrqRestore,
     /// `() -> frame`: the frame of the interrupt the running CPU serves, zero outside one.
     Serving,
+    /// `() -> root`: the address of the entry root's top-level table, zero in an isolated space.
+    EntryRoot,
 }
 
 impl Routine {
@@ -337,6 +339,7 @@ impl Routine {
             Routine::IrqSave => "_NSirq_save",
             Routine::IrqRestore => "_NSirq_restore",
             Routine::Serving => "_NSirq_serving",
+            Routine::EntryRoot => "_NSentry_root_address",
         }
     }
 
@@ -419,7 +422,8 @@ impl Routine {
             | Routine::Current
             | Routine::ClockNow
             | Routine::IrqSave
-            | Routine::Serving => (&[], &[P]),
+            | Routine::Serving
+            | Routine::EntryRoot => (&[], &[P]),
             Routine::IoSubmit => (&[P], &[types::I8, types::I32]),
             Routine::Request => (&[P, P, P, P, P], &[types::I8, types::I64]),
             Routine::Watch => (&[types::I32, types::I16], &[types::I8, types::I64]),
@@ -798,6 +802,7 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
         | Routine::IrqSave
         | Routine::IrqRestore
         | Routine::Serving
+        | Routine::EntryRoot
             if lo.user() =>
         {
             space::define(lo, fx, routine)
@@ -881,6 +886,12 @@ pub fn define(lo: &mut Lowering, fx: &mut Fx, routine: Routine) {
         Routine::ExtendedOwn => lo.define_extended_own(fx),
         Routine::IrqSave | Routine::IrqRestore | Routine::Serving => {
             super::supplied::hw::define_irq(lo, fx, routine)
+        }
+        Routine::EntryRoot => {
+            fx.entry();
+            let root = lo.entry_root();
+            let address = lo.data_address(fx, root);
+            fx.b.ins().return_(&[address]);
         }
         Routine::Init
         | Routine::Exit

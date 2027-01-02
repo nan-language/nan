@@ -102,8 +102,13 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
             supply.ret(lo, fx, Held::Scalar(aarch64));
         }
         "entry_root" => {
-            let root = lo.entry_root();
-            let root = lo.data_address(fx, root);
+            let root = match lo.imports() {
+                true => lo.call_routine(fx, Routine::EntryRoot, &[])[0],
+                false => {
+                    let root = lo.entry_root();
+                    lo.data_address(fx, root)
+                }
+            };
             supply.ret(lo, fx, Held::Scalar(root));
         }
         "pci_state" => {

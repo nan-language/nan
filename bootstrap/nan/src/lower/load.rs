@@ -172,7 +172,7 @@ const RECORD: &str = "_NSloaded_";
 
 /// The support routines a kernel exports: every one the lowered code of a kernel or of a nanos
 /// bundle calls.
-pub const ROUTINES: [Routine; 67] = [
+pub const ROUTINES: [Routine; 68] = [
     Routine::Copy,
     Routine::Fill,
     Routine::Compare,
@@ -240,6 +240,7 @@ pub const ROUTINES: [Routine; 67] = [
     Routine::IrqSave,
     Routine::IrqRestore,
     Routine::Serving,
+    Routine::EntryRoot,
 ];
 
 /// The names of the exports of a kernel of a target whose final closure declares the loaded

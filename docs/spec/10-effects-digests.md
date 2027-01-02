@@ -1066,6 +1066,29 @@ A `fails` clause may name a generic parameter E of its item, as `task::within` d
 - An instantiation failing with `Never` cannot fail, so its calls carry no `try` or `attempt` ([attempt](11-errors-domains.md#attempt)).
 
 ```nan
+/// What `body` gives, `ended` counting its end either way.
+pub fn counted[R, E](mut ended: u32, body: fn() -> R fails E) -> R fails E {
+    let outcome = attempt body()
+    ended += 1
+    return match outcome {
+        Ok(given) => given
+        Err(error) => fail error
+    }
+} counted
+
+/// The length of `text`, counted among the ends.
+pub fn length(mut ended: u32, text: Str) -> usize {
+    return counted(mut ended, body: fn() => text.byte_len())
+} length
+
+test lengths_are_counted for length {
+    var ended: u32 = 0
+    let four = length(mut ended, text: "four")
+    expect four == 4 and ended == 1
+} lengths_are_counted
+```
+
+```nan
 pub fn retry[E](attempts: u32, op: fn() -> bool fails E uses wait) -> bool fails E {
     for _ in 0..<attempts {
         if try await op() {

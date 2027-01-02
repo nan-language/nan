@@ -706,6 +706,10 @@ impl<'b, 'c, 'a, 'f> Body<'b, 'c, 'a, 'f> {
                 });
                 self.ret(held);
             }
+            Terminator::Unreachable => self.never_reached(),
+            Terminator::Fail(_) if self.failure.is_none() && !self.test_body() => {
+                self.never_reached();
+            }
             Terminator::Fail(operand) => {
                 let (held, nty) = self.operand(operand);
                 let ty = nty.ty().clone();
@@ -727,12 +731,6 @@ impl<'b, 'c, 'a, 'f> Body<'b, 'c, 'a, 'f> {
             }
             Terminator::Todo(_) => {
                 self.trap_now("trap.todo", trap::Operands::None);
-            }
-            Terminator::Unreachable => {
-                self.fx
-                    .b
-                    .ins()
-                    .trap(ir::TrapCode::user(1).expect("a trap code"));
             }
             Terminator::Yield(operand) => {
                 let (held, _) = self.operand(operand);
@@ -965,12 +963,17 @@ impl<'b, 'c, 'a, 'f> Body<'b, 'c, 'a, 'f> {
         self.write_location(&location, held, nty);
     }
 
-    /// Lowers the rest of a function after a call that never returns.
-    pub fn unreachable_after(&mut self) {
+    /// Ends a block no execution reaches.
+    fn never_reached(&mut self) {
         self.fx
             .b
             .ins()
             .trap(ir::TrapCode::user(1).expect("a trap code"));
+    }
+
+    /// Lowers the rest of a function after a call that never returns.
+    pub fn unreachable_after(&mut self) {
+        self.never_reached();
         let next = self.fx.b.create_block();
         self.fx.b.switch_to_block(next);
     }

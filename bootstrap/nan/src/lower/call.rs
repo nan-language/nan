@@ -344,7 +344,7 @@ impl Body<'_, '_, '_, '_> {
         let Some((ok, fail)) = targets else {
             return Some(value);
         };
-        let Some(flag) = flag else {
+        let (Some(flag), Some(failure_ty)) = (flag, abi.fails.clone()) else {
             if abi.result == Ty::Never {
                 self.unreachable_after();
                 return None;
@@ -356,7 +356,6 @@ impl Body<'_, '_, '_, '_> {
             return None;
         };
         let failure = failure_slot.expect("a failure slot");
-        let failure_ty = abi.fails.clone().expect("a failure type");
         let failure_held = match self.lo.owned_repr(&failure_ty) {
             Repr::Scalar(_) => Held::Scalar(self.load_scalar(failure, 0, &failure_ty)),
             Repr::Address => Held::Address(failure),

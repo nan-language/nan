@@ -1072,6 +1072,74 @@ pub fn lent(keeper: hw::PciKeeper, domain: hw::IoDomain, alloc: mem::Alloc) -> h
 } lent
 ```
 
+## Lent memory
+
+A kernel **lends** pieces of its memory to whoever holds an `hw::LentBytes`, a capability of a [crossing kind](14-authority.md#crossing-kinds), which reads them in place by the same code in the kernel's space and in an [isolated space](#isolated-spaces).
+
+```nan-api
+// module: hw
+
+pub open struct LentBytes {
+} LentBytes
+
+pub open linear struct BytesLoan derives Send {
+} BytesLoan
+
+pub fn BytesLoan.of(take pieces: mem::List[mem::Shared[Untrusted[mem::Bytes]]], alloc: mem::Alloc) -> BytesLoan
+
+pub fn BytesLoan.lent(self) -> LentBytes
+
+pub fn BytesLoan.end(take self)
+
+pub fn LentBytes.read[R: Any, E](self, index: usize, alloc: mem::Alloc, body: fn(bytes: Untrusted[Slice[u8]]) -> R fails E) -> Option[R] fails E
+
+pub fn LentBytes.piece(self, index: usize) -> Option[mem::Shared[Untrusted[mem::Bytes]]]
+```
+
+- `hw::BytesLoan.of(pieces, alloc)` makes a loan of `pieces`, kept in storage drawn through `alloc`, `loan.lent()` a capability of it, and `take loan.end()` ends it: its capabilities are stale from then on, and each piece is released once no reading of it is in progress. An `hw::BytesLoan` is a resource of the domain run holding it, whose settlement leaves its capabilities stale.
+- `lent.read(index, alloc, body)` calls `body` with the bytes of the piece of that index and returns `Some` of what it returns, its failure becoming the operation's, or `None` when `lent` is stale or its loan has no such piece. Readings nest, and any number of them read a piece at once.
+- In an isolated space the kernel maps the piece, readable and never writable or executable, until `body` ends, so that a reading copies none of its bytes but those of a first or last page that the piece does not fill, whose other bytes read as zero. A reading costs two system calls, and from the frames of the space's isolation the tables of pages mapping the piece and a frame for each such page, trapping when none is left or the space's table is full (`trap.exhausted`). `alloc` holds the call's message. A reading whose `body` traps ends by the settlement of the domain its task runs in, and every reading by the end of its job or instance.
+- `lent.piece(index)` shares the piece of that index, and gives `None` when `read` does and in an isolated space.
+
+```nan
+// file: lookup/package.nan
+//! A job for NaN OS.
+
+package lookup {
+    language 1
+    targets x86_64-nanos
+    entry main
+    allow validate in lookup
+} lookup
+
+// file: lookup/lookup.nan
+//! Counts the lines of an index its world lends.
+
+pub closed enum LookupError derives Render {
+    Missing(nanos::CapError) from
+    Ended
+    Cancelled(task::Cancelled) from
+} LookupError
+
+fn main(take world: nanos::World, take piece: u32) -> u64 fails LookupError uses wait {
+    let index = try nanos::Cap[hw::LentBytes].get(world.caps, key: "index")
+    let Some(lines) = index.read(usize.widen(piece), alloc: world.alloc, body: fn(bytes: Untrusted[Slice[u8]]) => lines_of(bytes)) else {
+        fail LookupError.Ended
+    }
+    return lines
+} main
+
+validator fn lines_of(raw: Untrusted[Slice[u8]]) -> u64 {
+    var lines: u64 = 0
+    for byte in raw.inspect() {
+        if byte == b'\n' {
+            lines += 1
+        }
+    }
+    return lines
+} lines_of
+```
+
 ## PCI ports
 
 A **PCI port** is an `hw::PciPort`, a bridge below a host bridge that `boot::Kernel.pci_ports` lists ([anchor](#anchor)): a PCIe root port, switch upstream port or switch downstream port, or another bridge. A root or downstream port may have a **slot**, which a card enters and leaves through native PCIe hot plug.
@@ -2014,6 +2082,10 @@ pub fn Space.has_doorbells(self) -> bool
 
 pub fn Space.let_go(mut self, device: u64)
 
+pub fn Space.lend(mut self, take bytes: mem::Shared[Untrusted[mem::Bytes]], mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> Option[u64]
+
+pub fn Space.take_back(mut self, address: u64, mut frames: mem::List[hw::PhysFrame[4_096]])
+
 pub closed enum DrawError derives Copy, Eq, Render {
     Outside
     Exhausted
@@ -2030,13 +2102,14 @@ pub fn Space.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]])
 - `isolated.leave(mut space, mut frames)` undoes a join of the image of `isolated`, or of a share of it, in `space`, and does nothing when `space` maps none: once every join of the image is undone, it unlinks the image's line tables and unmaps its pages, giving the frame of each back to `frames`, as it does each table of those pages that then maps none. A thread of the space translates none of those pages from its next run on.
 - `space.start()` is the address at which a thread runs the runtime, with the address of a start record the caller lays out in its first argument register, which a test image reads and the user-mode runtime does not, and that of the boot area, `space.boot_area()`, in its second; its stack pointer starts at `space.stack()`, and the caller's data starts at `space.data()`.
 - `space.share(frame)` maps `frame`, readable and writable, never executable, at the first of the pages for user frames that maps none, and gives its address there; it fails with `Unplaceable` once those pages all map one. The space does not own the frame, `read` and `write` do not reach it, and its mapping ends with `space.unshare(address)`, which unmaps the user frame the space shares at `address`, if any, or with the space.
-- `space.run(cpu, mut state, mut extended)` runs a thread of the space through `run_user_split` under its root, for its tenant. Once `give_back` or `unshare` unmaps a page, and as `release` ends the space, every CPU stops holding a tag for its root, so no thread translates a page the space no longer maps.
+- `space.run(cpu, mut state, mut extended)` runs a thread of the space through `run_user_split` under its root, for its tenant. Once `give_back`, `unshare`, `unmap_window` or `take_back` unmaps a page, and as `release` ends the space, every CPU stops holding a tag for its root, so no thread translates a page the space no longer maps.
 - `space.read(address, len, alloc)` copies `len` bytes of the space from `address`, and `space.write(address, bytes)` copies `bytes` into pages of the space mapped writable, each failing with `hw::UserAddrError.Unmapped` for a range the space does not map so.
 - `space.draw(address, len, mut frames)` maps, readable and writable and never executable, each page of the boot area that `len` bytes from `address` touch and the space does not map, each from a frame taken from the end of `frames` and cleared, as is each table of pages it needs for them that the space does not hold, and gives how many pages it mapped. It fails, mapping nothing, with `DrawError.Outside` when the range reaches outside the boot area and with `Exhausted` when `frames` holds fewer frames than it would take. `space.give_back(address, len, mut frames)` unmaps each page of the boot area those bytes touch that the space maps, giving its frame back to `frames`, and fails with `Outside` as `draw` does. A thread of the space translates none of those pages from its next run on.
 - `space.adopt(address, take moved, mut frames)` maps the frames of `moved`, in order and as they are, at the pages of the boot area from `address`, readable and writable and never executable, giving back to `frames` the frame of each of those pages the space maps already and taking from the end of `frames`, cleared, each table of pages it needs. It fails, mapping nothing and giving `moved` to `frames`, with `DrawError.Outside` when `address` is not a page's or the pages reach outside the boot area, and with `Exhausted` when `frames` holds fewer frames than the tables it would take.
 - `mut space.hold(take function, alloc)` holds a function attached to an I/O domain for the space and gives its number there, or `None`, releasing it, for one attached to none; `mut space.let_go(device)` cuts the function of that number off and releases it, ending its windows, doorbells and exposed pages, and `with_function` calls `body` with it. `map_window` maps the registers that a [window](#lent-functions) over `bytes` bytes from `offset` of BAR `index` reserves into the space's threads, readable, writable and uncached, in the 1 GiB past the user window, taking the tables of pages it needs from the end of `frames`, and gives the address of the first byte; `unmap_window` ends the window at `address`. `expose` maps the pages holding `bytes` bytes of the boot area from `address`, a page's, in the function's I/O domain and gives their bus address, `None` when the space does not map them all or `hw::IoSpace.expose` maps them not; `conceal` unmaps those exposed from `address`, as `give_back` and `adopt` do before a page exposed leaves the space.
 - `mut space.add_doorbell(device, name, entry, cpu, take signal, value)` makes an interrupt of the function a doorbell of the number `name` posting `value` to `signal`, as `hw::PciFunction.doorbell` does, at most one per entry and name, and `remove_doorbell` ends it. `take_ring()` gives the name of a doorbell that rang since it last gave it, unmasking an interrupt masked for its rate, `ringing()` whether there is one, and `has_doorbells()` whether the space holds any.
-- `take space.release(mut frames)` lets go of the functions the space holds, then gives back to `frames` every frame the space took, those of the pages drawn and of the tables mapping registers among them.
+- `mut space.lend(take bytes, mut frames, alloc)` maps the pages holding `bytes` into the space's threads, readable and never writable or executable, in the second 1 GiB past the user window, and gives the address of the first byte; for a first or last page the bytes do not fill, it maps a frame holding them and zeros instead. It takes that frame and the tables of pages it needs from the end of `frames`, and gives `None`, mapping nothing, when `frames` holds too few or that 1 GiB has no room left. The space shares `bytes` until `take_back(address, mut frames)` unmaps what it lent at `address`, giving those frames back to `frames`, or the space ends. `space.read` reaches what is lent.
+- `take space.release(mut frames)` lets go of the functions and the memory lent to the space, then gives back to `frames` every frame the space took, those of the pages drawn and of the tables mapping registers and lent memory among them.
 - The runtime runs the space's tasks on one executor thread over the boot area, switching between them in user mode; its tasks share the extended state the thread runs with, and their stacks, drawn from the boot area, [grow](17-suspension-io.md#grown-stacks) there as a kernel's tasks' do. Through system calls, made by `syscall` on x86_64 and `svc` on AArch64, the number in `rax` or `x8` and the arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9` or `x0` to `x5`, the result in `rax` or `x0`, it draws each run of chunks of the boot area its heap hands out, those of cells and of stacks among them, releases each run returning to its heap, reads the kernel clock, naming as it switches to a task the executor deriving directly from its root executor that the task's executor is or derives from, none for a task of the root executor or of a stale one, waits for its first timer or until its kernel rings a doorbell or has orders for it, a wait giving the sum of 1 when a doorbell rang and 2 when its kernel has orders, names the routine in which its kernel resumes its thread at an exception, and tells how a job or instance it runs ended. The pages of the boot area's tables are drawn as the thread first touches them. When a doorbell rang, the runtime wakes the task waiting on it, one at a time, a later wait taking the doorbell from an earlier one, which wakes at its own deadline; when its kernel has orders, it wakes its first task, which takes them ([jobs](14-authority.md#jobs)).
 
 ## Floating point

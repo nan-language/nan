@@ -1,7 +1,7 @@
 //! The operations std's `hw` supplies to its IOMMU and PCI code: the unit record the runtime
 //! state names, its lock and invalidation, chunks, runtime records and holdings, cache line
 //! write-backs, the platform's tables, the entry root, the kernel clock, PCI configuration
-//! accesses, the system calls on a PCI function lent to an isolated space, and the calls of that
+//! accesses, the system calls on what a kernel lends an isolated space, and the calls of that
 //! code the runtime makes for the kernel's accessors, DMA buffers, register windows over BARs and
 //! settlement.
 
@@ -15,6 +15,7 @@ use super::super::super::runtime::system::map_chunks;
 use super::super::super::runtime::{Routine, report, space, state};
 use super::super::super::{Instance, Lowering};
 use super::super::Supply;
+use super::super::sys::new_view;
 use crate::nir::{Callable, FnRef, Role};
 use crate::workspace::Arch;
 
@@ -23,6 +24,10 @@ use crate::workspace::Arch;
 const CONFIG_ADDRESS: u64 = 0xCF8;
 const CONFIG_DATA: u64 = 0xCFC;
 const CONFIG_ENABLE: i64 = 0x8000_0000;
+
+/// The offset in the record of a piece of memory lent to an isolated space of its address there,
+/// which its length follows.
+const READING_ADDRESS: u64 = 24;
 
 pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
     let name = match supply.path.strip_prefix("hw::") {
@@ -148,6 +153,13 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) -> bool {
         "config_write16" => {
             config(lo, fx, supply, Some(supply.param(3).scalar()), 2);
             supply.done(lo, fx);
+        }
+        "Reading.bytes" => {
+            let record = fx.load(PTR, supply.param(0).address(), 0);
+            let start = fx.load(PTR, record, READING_ADDRESS);
+            let length = fx.load(PTR, record, READING_ADDRESS + 8);
+            let bytes = new_view(fx, start, length);
+            supply.ret(lo, fx, bytes);
         }
         "space_call" => {
             let given = match lo.user() || lo.portable() {

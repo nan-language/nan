@@ -1,9 +1,6 @@
 //! The PCI functions of isolated spaces: the register windows a space maps, the pages it gives their DMA bus addresses, their doorbells, and what cuts them off before a frame leaves the space.
 
-/// The pages past the user window's first GiB where a space maps its devices' registers, and the
-/// entry of its table of 1 GiB entries mapping them.
-const DEVICE_WINDOW: u64 = USER_WINDOW + USER_PAGES * PAGE
-
+/// The entry of a space's table of 1 GiB entries mapping its devices' registers.
 const DEVICE_SLOT: u64 = 1
 
 /// The kind of a user entry of a page of device registers.
@@ -17,13 +14,12 @@ const BUS_WINDOW: u64 = 0x4000_0000
 const MOST_RINGS: u32 = 50_000
 
 /// What a space holds of the functions lent to it: the number of the next, those it holds, the
-/// windows it maps in order of page, and the tables mapping them, the first of 2 MiB entries.
+/// windows it maps and the area it maps them in.
 linear struct Devices {
     next: u64
     held: mem::List[Device]
     windows: mem::List[Window]
-    directory: mem::List[hw::PhysFrame[4_096]]
-    tables: mem::List[Drawn]
+    area: Area
 } Devices
 
 /// A function a space holds: its number, the I/O space it reaches memory through, the pages
@@ -36,12 +32,11 @@ linear struct Device {
     doorbells: mem::List[Doorbell]
 } Device
 
-/// Registers of the function of a number that a space maps, from `page` to `end`, by index from
-/// the device window's start, its first byte at `address`.
+/// Registers of the function of a number that a space maps at pages of the area, its first byte at
+/// `address`.
 linear struct Window {
     device: u64
-    low: u64
-    end: u64
+    pages: Pages
     address: u64
     reserved: hw::PciWindow
 } Window
@@ -62,7 +57,7 @@ struct Ringer {
 } Ringer
 
 fn Devices.none(alloc: mem::Alloc) -> Devices {
-    return Devices(next: 0, held: mem::List[Device].empty(alloc), windows: mem::List[Window].empty(alloc), directory: mem::List[hw::PhysFrame[4_096]].empty(alloc), tables: mem::List[Drawn].empty(alloc))
+    return Devices(next: 0, held: mem::List[Device].empty(alloc), windows: mem::List[Window].empty(alloc), area: Area.of(slot: DEVICE_SLOT, alloc))
 } Devices.none
 
 /// The position of the function of a number.
@@ -103,22 +98,15 @@ pub fn Space.map_window(mut self, device: u64, index: u8, offset: u64, bytes: u6
     let reserved = try mut self.devices.held[at].function.window(index, offset, bytes)
     let base = reserved.base()
     let count = (base + bytes + PAGE - 1) / PAGE - base / PAGE
-    var spot: usize = 0
-    var low: u64 = 0
-    while spot < self.devices.windows.len() and self.devices.windows[spot].low - low < count {
-        low = self.devices.windows[spot].end
-        spot += 1
-    }
-    let end = low + count
-    if end > USER_PAGES or not mut self.device_tables(low, end, mut frames) {
+    let Some(pages) = mut self.devices.area.take_pages(top: self.tables[0].base(), count, mut frames) else {
         take reserved.release()
         fail hw::PciError.Unmapped
     }
     for each in 0..<count {
-        write_entry(self.device_entry(low + each), value: user_entry((base / PAGE + each) * PAGE, kind: USER_DEVICE))
+        self.devices.area.map(pages.low + each, physical: (base / PAGE + each) * PAGE, kind: USER_DEVICE)
     }
-    let address = DEVICE_WINDOW + low * PAGE + base % PAGE
-    mut self.devices.windows.insert(spot, value: Window(device: device, low: low, end: end, address: address, reserved: take reserved))
+    let address = self.devices.area.address(pages.low) + base % PAGE
+    mut self.devices.windows.push(Window(device: device, pages: pages, address: address, reserved: take reserved))
     return address
 } Space.map_window
 
@@ -134,48 +122,11 @@ pub fn Space.unmap_window(mut self, device: u64, address: u64) {
 /// Ends the window at a position, which the space no longer reaches once its registers may be
 /// another's.
 fn Space.window_ended(mut self, spot: usize) {
-    let Window(device: _, low: low, end: end, address: _, reserved: reserved) = mut self.devices.windows.remove(spot)
-    for index in low..<end {
-        write_entry(self.device_entry(index), value: 0)
-    }
+    let Window(device: _, pages: pages, address: _, reserved: reserved) = mut self.devices.windows.remove(spot)
+    mut self.devices.area.give_up(pages)
     untag(self.root)
     take reserved.release()
 } Space.window_ended
-
-/// The address of the entry mapping a page of the device window, whose table the space holds.
-fn Space.device_entry(self, index: u64) -> u64 {
-    let table = index / TABLE_ENTRIES
-    for held in self.devices.tables {
-        if held.index == table {
-            return held.frame.base() + index % TABLE_ENTRIES * 8
-        }
-    }
-    return 0
-} Space.device_entry
-
-/// Takes from `frames` the tables mapping the pages of the device window from `low` to `end` that
-/// the space does not hold, giving whether it holds them all.
-fn Space.device_tables(mut self, low: u64, end: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> bool {
-    if self.devices.directory.len() == 0 {
-        let Some(frame) = mut frames.pop() else {
-            return false
-        }
-        clear(frame.base())
-        write_entry(self.tables[0].base() + DEVICE_SLOT * 8, value: user_entry(frame.base(), kind: USER_TABLE))
-        mut self.devices.directory.push(take frame)
-    }
-    for table in (low / TABLE_ENTRIES)..<((end - 1) / TABLE_ENTRIES + 1) {
-        if self.device_entry(table * TABLE_ENTRIES) == 0 {
-            let Some(frame) = mut frames.pop() else {
-                return false
-            }
-            clear(frame.base())
-            write_entry(self.devices.directory[0].base() + table * 8, value: user_entry(frame.base(), kind: USER_TABLE))
-            mut self.devices.tables.push(Drawn(index: table, frame: take frame))
-        }
-    }
-    return true
-} Space.device_tables
 
 pub fn Space.expose(mut self, device: u64, address: u64, bytes: u64, alloc: mem::Alloc) -> Option[hw::BusAddr] {
     let Some(at) = self.devices.at(device) else {
@@ -361,20 +312,16 @@ fn device_ended(take device: Device) {
     }
 } device_ended
 
-/// Gives back to `frames` the tables mapping the device window, once every function of a space
+/// Gives back to `frames` the tables mapping the registers, once every function of a space
 /// that runs no more is given back.
 fn devices_ended(take devices: Devices, mut frames: mem::List[hw::PhysFrame[4_096]]) {
-    let Devices(next: _, held: held, windows: windows, directory: directory, tables: tables) = devices
+    let Devices(next: _, held: held, windows: windows, area: area) = devices
     for window in take windows {
-        let Window(device: _, low: _, end: _, address: _, reserved: reserved) = window
+        let Window(device: _, pages: _, address: _, reserved: reserved) = window
         take reserved.release()
     }
     for device in take held {
         device_ended(take device)
     }
-    given_back(take directory, mut frames)
-    for table in take tables {
-        let Drawn(index: _, frame: frame) = table
-        mut frames.push(take frame)
-    }
+    take area.end(mut frames)
 } devices_ended

@@ -1,0 +1,174 @@
+//! Reads in place the pieces of memory its world lends, traps while it reads one, writes one, or reads one while its kernel ends the loan.
+
+pub closed enum Ask derives Encode {
+    Read
+    Tail
+    Trap
+    Write
+    Outlast
+} Ask
+
+/// The sum of every byte of every piece, how many pieces there are, the sum of the last bytes of the
+/// two first read at once, whether a body's failure came back, and the sum of the bytes past the
+/// second piece in its page.
+pub closed struct Answer derives Encode {
+    pub sum: u64
+    pub pieces: u64
+    pub ends: u64
+    pub failed: bool
+    pub past: u64
+} Answer
+
+pub closed enum ReaderError derives Render {
+    Missing(nanos::CapError) from
+    Stale
+    Cancelled(task::Cancelled) from
+} ReaderError
+
+/// A failure of a body.
+enum Refusal derives Eq {
+    Refused
+} Refusal
+
+const PAGE: usize = 4_096
+
+/// More readings than the handles a space's table holds.
+const READINGS: u32 = 600
+
+const READING_NS: u64 = 100_000_000
+
+fn main(take world: nanos::World, take input: Ask) -> Answer fails ReaderError uses wait {
+    let lent = try nanos::Cap[hw::LentBytes].get(world.caps, key: "pieces")
+    return match input {
+        Ask.Read => try summed(lent, world, tail: false)
+        Ask.Tail => try summed(lent, world, tail: true)
+        Ask.Trap => try trapped(lent, alloc: world.alloc)
+        Ask.Write => try written(lent, alloc: world.alloc)
+        Ask.Outlast => try outlasted(lent, world)
+    }
+} main
+
+fn summed(lent: hw::LentBytes, world: nanos::World, tail: bool) -> Answer fails ReaderError {
+    let alloc = world.alloc
+    var found = Answer(sum: 0, pieces: 0, ends: 0, failed: false, past: 0)
+    loop {
+        let Some(sum) = lent.read(usize.widen(found.pieces), alloc, body: fn(bytes: Untrusted[Slice[u8]]) => sum_of(bytes)) else {
+            break
+        }
+        found.sum += sum
+        found.pieces += 1
+    }
+    if found.pieces == 0 {
+        fail ReaderError.Stale
+    }
+    for _ in 0..<READINGS {
+        let both = lent.read(0, alloc, body: fn(left: Untrusted[Slice[u8]]) -> Option[u64] {
+            return lent.read(1, alloc, body: fn(right: Untrusted[Slice[u8]]) => last_of(left) + last_of(right))
+        })
+        found.ends = both.value_or(None).value_or(0)
+    }
+    found.failed = match attempt lent.read(0, alloc, body: refused) {
+        Ok(_) => false
+        Err(refusal) => refusal == Refusal.Refused
+    }
+    if tail {
+        discard lent.read(1, alloc, body: fn(bytes: Untrusted[Slice[u8]]) => shown(raw: bytes))
+        found.past = lent.read(1, alloc, body: fn(bytes: Untrusted[Slice[u8]]) => past(bytes)).value_or(1)
+    }
+    return found
+} summed
+
+fn refused(bytes: Untrusted[Slice[u8]]) -> u64 fails Refusal {
+    if last_of(bytes) != 0 {
+        fail Refusal.Refused
+    }
+    return 0
+} refused
+
+validator fn sum_of(raw: Untrusted[Slice[u8]]) -> u64 {
+    var sum: u64 = 0
+    for byte in raw.inspect() {
+        sum += u64.widen(byte)
+    }
+    return sum
+} sum_of
+
+validator fn last_of(raw: Untrusted[Slice[u8]]) -> u64 {
+    let bytes = raw.inspect()
+    return u64.widen(bytes[bytes.len() - 1])
+} last_of
+
+/// Writes the first line of a piece to the standard output from where the piece lies.
+validator fn shown(raw: Untrusted[Slice[u8]]) {
+    let bytes = raw.inspect()
+    for index in 0..<bytes.len() {
+        if bytes[index] == b'\n' {
+            match bytes.prefix(index + 1) {
+                Some(line) => {
+                    let calls = trusted "the kernel serves the calls of its spaces, one of which runs the job" { nanos::SpaceCalls.of_space() }
+                    discard attempt calls.write_out(line)
+                }
+                None => {}
+            }
+            return
+        }
+    }
+} shown
+
+/// The sum of the bytes past a piece up to the end of its last page.
+validator fn past(raw: Untrusted[Slice[u8]]) -> u64 {
+    let bytes = raw.inspect()
+    let start = hw::Ptr.of_view(bytes).addr() + bytes.len()
+    var sum: u64 = 0
+    let end = (start / PAGE + 1) * PAGE
+    for address in start..<end {
+        sum += u64.widen(trusted "the page holding the end of the piece is mapped to its own end" { hw::Ptr[u8].of_addr(address).read() })
+    }
+    return sum
+} past
+
+fn trapped(lent: hw::LentBytes, alloc: mem::Alloc) -> Answer fails ReaderError {
+    let Some(sum) = lent.read(0, alloc, body: fn(bytes: Untrusted[Slice[u8]]) => 1 / (last_of(bytes) - last_of(bytes))) else {
+        fail ReaderError.Stale
+    }
+    return Answer(sum: sum, pieces: 0, ends: 0, failed: false, past: 0)
+} trapped
+
+fn written(lent: hw::LentBytes, alloc: mem::Alloc) -> Answer fails ReaderError {
+    let Some(sum) = lent.read(1, alloc, body: fn(bytes: Untrusted[Slice[u8]]) => overwritten(bytes)) else {
+        fail ReaderError.Stale
+    }
+    return Answer(sum: sum, pieces: 0, ends: 0, failed: false, past: 0)
+} written
+
+/// The sum of the bytes of the first piece once its kernel, told that the reading began, had time to
+/// end the loan, and how many pieces are left to read from then on.
+fn outlasted(lent: hw::LentBytes, world: nanos::World) -> Answer fails ReaderError {
+    let Some(sum) = lent.read(0, alloc: world.alloc, body: fn(bytes: Untrusted[Slice[u8]]) -> u64 {
+        world.log.info("reading", value: "a chunk")
+        let began = now(world.clock)
+        while now(world.clock) - began < READING_NS {
+        }
+        return sum_of(bytes)
+    }) else {
+        fail ReaderError.Stale
+    }
+    let left: u64 = match lent.read(0, alloc: world.alloc, body: fn(bytes: Untrusted[Slice[u8]]) => last_of(bytes)) {
+        Some(_) => 1
+        None => 0
+    }
+    return Answer(sum: sum, pieces: left, ends: 0, failed: false, past: 0)
+} outlasted
+
+fn now(clock: sys::Clock) -> u64 {
+    return match attempt clock.elapsed_ns() {
+        Ok(ns) => ns
+        Err(_) => 0
+    }
+} now
+
+/// Writes the first byte of a piece, which its space maps read-only.
+validator fn overwritten(raw: Untrusted[Slice[u8]]) -> u64 {
+    trusted "the write faults, a space mapping what its kernel lends read-only" { hw::Ptr[u8].of_addr(hw::Ptr.of_view(raw.inspect()).addr()).write(0) }
+    return 1
+} overwritten

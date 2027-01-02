@@ -1,0 +1,201 @@
+//! Memory lent to isolated spaces: the loans of pieces of a kernel's memory, which their holders read in place, a space through its kernel's mapping of them.
+
+/// The operation of a `LentBytes` mapping the piece of an index into the space, and the words its
+/// answer holds: the address and length of the piece there, and the handle the kernel serves its
+/// mapping by, `NO_ROOM` when it has no room to map it.
+const LENT_READ: u64 = 0
+
+const NO_ROOM: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The operation of that handle ending the mapping.
+const LENT_READ_END: u64 = 0
+
+/// The record of a piece its kernel maps: past its holding and tag, the handle of its mapping, its
+/// address and its length.
+const READING_HANDLE: u64 = 16
+
+const READING_ADDRESS: u64 = 24
+
+const READING_LENGTH: u64 = 32
+
+const READING_RECORD: u64 = 40
+
+/// Pieces of memory a kernel lends to whoever holds it, to read in place, in the kernel's space or
+/// an isolated one.
+pub open struct LentBytes {
+} LentBytes
+
+impl LentBytes: sys::Kind[mem::List[mem::Shared[Untrusted[mem::Bytes]]], u8]
+
+impl LentBytes: sys::Crossing
+
+/// The loan of pieces of memory, which mints what reads them.
+pub open linear struct BytesLoan derives Send {
+    minter: sys::Minter[LentBytes, mem::List[mem::Shared[Untrusted[mem::Bytes]]], u8]
+} BytesLoan
+
+/// A piece its kernel maps into this space until the record's holding ends.
+linear struct Reading {
+    record: u64
+} Reading
+
+pub fn BytesLoan.of(take pieces: mem::List[mem::Shared[Untrusted[mem::Bytes]]], alloc: mem::Alloc) -> BytesLoan {
+    return BytesLoan(minter: sys::Minter.of(take pieces, alloc))
+} BytesLoan.of
+
+pub fn BytesLoan.lent(self) -> LentBytes {
+    return self.minter.mint(0)
+} BytesLoan.lent
+
+pub fn BytesLoan.end(take self) {
+    let BytesLoan(minter: minter) = self
+    take minter.close()
+} BytesLoan.end
+
+pub fn LentBytes.piece(self, index: usize) -> Option[mem::Shared[Untrusted[mem::Bytes]]] {
+    let found = sys::reach(self, body: fn(pieces: mem::List[mem::Shared[Untrusted[mem::Bytes]]], record: u8) -> Option[mem::Shared[Untrusted[mem::Bytes]]] {
+        if index >= pieces.len() {
+            return None
+        }
+        return Some(pieces[index].share())
+    })
+    return match found {
+        Some(piece) => piece
+        None => None
+    }
+} LentBytes.piece
+
+pub fn LentBytes.read[R: Any, E](self, index: usize, alloc: mem::Alloc, body: fn(bytes: Untrusted[Slice[u8]]) -> R fails E) -> Option[R] fails E {
+    match self.piece(index) {
+        Some(piece) => return Some(try body(piece.contents().view()))
+        None => {}
+    }
+    let Some(reading) = self.mapped(index, alloc) else {
+        return None
+    }
+    let read = attempt body(Untrusted.of(reading.bytes()))
+    take reading.end()
+    return match read {
+        Ok(given) => Some(take given)
+        Err(error) => fail error
+    }
+} LentBytes.read
+
+/// Has the kernel of this space map the piece of an index, none when its capability is stale or
+/// has no such piece.
+fn LentBytes.mapped(self, index: usize, alloc: mem::Alloc) -> Option[Reading] {
+    let none = mem::List[sys::Handle].empty(alloc)
+    var args = mem::Bytes.empty(alloc)
+    mem::wire::Codec[u64].encode(u64.widen(index), out: mut args)
+    let Ok(answer) = attempt sys::Handle.of(self).invoke(LENT_READ, args: args.view(), handles: none.view(), alloc) else {
+        return None
+    }
+    let Ok(words) = attempt mem::wire::Codec[Array[u64, 3]].decode(Untrusted.of(answer.bytes.view()), alloc) else {
+        return None
+    }
+    if words[2] == NO_ROOM {
+        exhausted()
+    }
+    let record = runtime_record(READING_RECORD)
+    poke(record + RECORD_TAG, value: READING_TAG)
+    poke(record + READING_ADDRESS, value: words[0])
+    poke(record + READING_LENGTH, value: words[1])
+    poke(record + READING_HANDLE, value: words[2])
+    poke(record + RECORD_HOLDING, value: hold(DETACH, payload: record))
+    return Some(Reading(record: record))
+} LentBytes.mapped
+
+pub fn LentBytes.invoke(self, operation: u64, args: Untrusted[Slice[u8]], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError limits stack 4_096 {
+    fail sys::CrossError.Refused
+} LentBytes.invoke
+
+pub fn LentBytes.call(self, operation: u64, args: Untrusted[Slice[u8]], handles: Slice[sys::Handle], alloc: mem::Alloc) -> sys::Encoded fails sys::CrossError limits stack 4_096 {
+    fail sys::CrossError.Refused
+} LentBytes.call
+
+/// The bytes at the address and of the length a reading's record holds, which its kernel keeps
+/// mapped and unchanged until the reading ends.
+proj fn Reading.bytes(self) -> Slice[u8]
+
+fn Reading.end(take self) {
+    let Reading(record: record) = self
+    unhold(peek(record + RECORD_HOLDING))
+    end_reading(record)
+} Reading.end
+
+/// Has the kernel unmap the piece of a record, which it frees.
+fn end_reading(record: u64) {
+    discard lent_call(peek(record + READING_HANDLE), operation: LENT_READ_END, word: 0)
+    free_record(record)
+} end_reading
+
+/// A loan of one piece of three bytes.
+fn short_loan(alloc: mem::Alloc) -> BytesLoan {
+    var pieces = mem::List[mem::Shared[Untrusted[mem::Bytes]]].empty(alloc)
+    mut pieces.push(mem::Shared.of(Untrusted.of(mem::Bytes.zeroed(3, alloc)), alloc))
+    return BytesLoan.of(take pieces, alloc)
+} short_loan
+
+test a_loan_keeps_its_pieces_until_its_end for BytesLoan.of {
+    let world = testing::world()
+    let whole = mem::Shared.of(Untrusted.of(mem::Bytes.zeroed(3, alloc: world.alloc)), alloc: world.alloc)
+    var pieces = mem::List[mem::Shared[Untrusted[mem::Bytes]]].empty(world.alloc)
+    mut pieces.push(whole.share())
+    let loan = BytesLoan.of(take pieces, alloc: world.alloc)
+    let kept = not whole.is_unique()
+    take loan.end()
+    let released = whole.is_unique()
+    expect kept and released
+} a_loan_keeps_its_pieces_until_its_end
+
+test every_capability_of_a_loan_reaches_its_pieces for BytesLoan.lent {
+    let world = testing::world()
+    let loan = short_loan(world.alloc)
+    let found = loan.lent().piece(0).is_some() and loan.lent().piece(0).is_some()
+    take loan.end()
+    expect found
+} every_capability_of_a_loan_reaches_its_pieces
+
+test capabilities_are_stale_past_the_end for BytesLoan.end {
+    let world = testing::world()
+    let loan = short_loan(world.alloc)
+    let stale = loan.lent()
+    take loan.end()
+    let piece = stale.piece(0)
+    let read = stale.read(0, alloc: world.alloc, body: fn(bytes: Untrusted[Slice[u8]]) => bytes.byte_len())
+    expect read.is_none() and piece.is_none()
+} capabilities_are_stale_past_the_end
+
+test no_piece_is_past_the_last for LentBytes.piece {
+    let world = testing::world()
+    let loan = short_loan(world.alloc)
+    let past = loan.lent().piece(1)
+    take loan.end()
+    expect past.is_none()
+} no_piece_is_past_the_last
+
+test a_reading_returns_what_its_body_does for LentBytes.read {
+    let world = testing::world()
+    let loan = short_loan(world.alloc)
+    let read = loan.lent().read(0, alloc: world.alloc, body: fn(bytes: Untrusted[Slice[u8]]) => bytes.byte_len())
+    take loan.end()
+    expect read == Some(3)
+} a_reading_returns_what_its_body_does
+
+test lent_bytes_refuse_invocation for LentBytes.invoke {
+    let world = testing::world()
+    let loan = short_loan(world.alloc)
+    let none = mem::List[sys::Handle].empty(world.alloc)
+    let invoked = attempt loan.lent().invoke(LENT_READ, args: Untrusted.of(b""), handles: none.view(), alloc: world.alloc)
+    take loan.end()
+    expect invoked.is_err()
+} lent_bytes_refuse_invocation
+
+test lent_bytes_refuse_calls for LentBytes.call {
+    let world = testing::world()
+    let loan = short_loan(world.alloc)
+    let none = mem::List[sys::Handle].empty(world.alloc)
+    let called = attempt loan.lent().call(LENT_READ, args: Untrusted.of(b""), handles: none.view(), alloc: world.alloc)
+    take loan.end()
+    expect called.is_err()
+} lent_bytes_refuse_calls

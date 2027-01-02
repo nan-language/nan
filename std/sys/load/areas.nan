@@ -1,0 +1,95 @@
+//! The areas past a space's user window where it maps what its kernel lends it, a GiB each, each page beside the others its loan takes.
+
+/// An area of a space: the entry mapping it in the table of 1 GiB entries, the pages taken, by index
+/// from its start and in order, and the tables mapping them, the first of 2 MiB entries.
+linear struct Area {
+    slot: u64
+    taken: mem::List[Pages]
+    directory: mem::List[hw::PhysFrame[4_096]]
+    tables: mem::List[Drawn]
+} Area
+
+fn Area.of(slot: u64, alloc: mem::Alloc) -> Area {
+    return Area(slot: slot, taken: mem::List[Pages].empty(alloc), directory: mem::List[hw::PhysFrame[4_096]].empty(alloc), tables: mem::List[Drawn].empty(alloc))
+} Area.of
+
+/// The address of the page of an index.
+fn Area.address(self, index: u64) -> u64 {
+    return USER_WINDOW + (self.slot * USER_PAGES + index) * PAGE
+} Area.address
+
+/// Takes the first `count` pages in a row that are free, with the tables mapping them the area does
+/// not hold from the end of `frames`, linked from the table of 1 GiB entries at `top`; none when no
+/// such pages are free or `frames` holds too few.
+fn Area.take_pages(mut self, top: u64, count: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> Option[Pages] {
+    var spot: usize = 0
+    var low: u64 = 0
+    while spot < self.taken.len() and self.taken[spot].low - low < count {
+        low = self.taken[spot].end
+        spot += 1
+    }
+    if count > USER_PAGES - low or not mut self.hold_tables(top, low, end: low + count, mut frames) {
+        return None
+    }
+    let pages = Pages(low: low, end: low + count)
+    mut self.taken.insert(spot, value: pages)
+    return Some(pages)
+} Area.take_pages
+
+/// Maps the page or registers at a physical address at the page of an index taken.
+fn Area.map(self, index: u64, physical: u64, kind: u64) {
+    write_entry(self.entry(index), value: user_entry(physical, kind))
+} Area.map
+
+/// Unmaps pages taken, which are free from then on.
+fn Area.give_up(mut self, pages: Pages) {
+    for index in pages.low..<pages.end {
+        write_entry(self.entry(index), value: 0)
+    }
+    mut self.taken.retain(keep: fn(each: Pages) => each.low != pages.low)
+} Area.give_up
+
+/// The address of the entry mapping a page, 0 while the area does not hold its table.
+fn Area.entry(self, index: u64) -> u64 {
+    let table = index / TABLE_ENTRIES
+    for held in self.tables {
+        if held.index == table {
+            return held.frame.base() + index % TABLE_ENTRIES * 8
+        }
+    }
+    return 0
+} Area.entry
+
+/// Takes from `frames` the tables mapping the pages from `low` to `end` that the area does not
+/// hold, giving whether it holds them all.
+fn Area.hold_tables(mut self, top: u64, low: u64, end: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) -> bool {
+    if self.directory.len() == 0 {
+        let Some(frame) = mut frames.pop() else {
+            return false
+        }
+        clear(frame.base())
+        write_entry(top + self.slot * 8, value: user_entry(frame.base(), kind: USER_TABLE))
+        mut self.directory.push(take frame)
+    }
+    for table in (low / TABLE_ENTRIES)..<((end - 1) / TABLE_ENTRIES + 1) {
+        if self.entry(table * TABLE_ENTRIES) == 0 {
+            let Some(frame) = mut frames.pop() else {
+                return false
+            }
+            clear(frame.base())
+            write_entry(self.directory[0].base() + table * 8, value: user_entry(frame.base(), kind: USER_TABLE))
+            mut self.tables.push(Drawn(index: table, frame: take frame))
+        }
+    }
+    return true
+} Area.hold_tables
+
+/// Gives back to `frames` the tables of the area of a space that runs no more.
+fn Area.end(take self, mut frames: mem::List[hw::PhysFrame[4_096]]) {
+    let Area(slot: _, taken: _, directory: directory, tables: tables) = self
+    given_back(take directory, mut frames)
+    for table in take tables {
+        let Drawn(index: _, frame: frame) = table
+        mut frames.push(take frame)
+    }
+} Area.end

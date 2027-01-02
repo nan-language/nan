@@ -348,6 +348,7 @@ enum Holding derives Copy {
     Kind(sys::Handle)
     Bridge
     Device(u64)
+    Piece(u64)
 } Holding
 
 /// An entry of a space's table: the number of the job or instance it was added for, 0 for the
@@ -1090,7 +1091,8 @@ fn shared_into(mut space: sys::load::Space, frame: hw::UserFrame, mut addresses:
 /// A job or instance its space runs: its entry, as the space places it once started, its bundle once
 /// the space joined it for it, the frames the space owes it, the runner it acts through, what
 /// crossed into the space's table for each capability that runner holds by number, the addresses at
-/// which the space maps its link's frames and the frames of the bridges it holds, whether its
+/// which the space maps its link's frames and the frames of the bridges it holds, the numbers of the
+/// functions the space holds for it and the addresses of the pieces of memory it reads, whether its
 /// holder abandoned it, the first breach it wrote and whether the space's runtime was ordered
 /// to abandon it, how many messages the space sent through its runner capability whose results its
 /// runtime is yet to be told, the executor whose tasks run the space's thread while its runtime
@@ -1105,6 +1107,7 @@ struct Running {
     ids: mem::Map[u64, Carried]
     frames: mem::List[u64]
     devices: mem::List[u64]
+    pieces: mem::List[u64]
     halted: mem::Shared[core::atomic::AtomicBool]
     breached: Option[Breach]
     abandoning: bool
@@ -1516,7 +1519,7 @@ fn admitted(cpu: hw::Ring0, tenant: u64, isolation: Isolation, take joining: Joi
     for address in ports {
         mut unmapping.push(address)
     }
-    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, devices: mem::List[u64].empty(alloc), halted: take halted, breached: None, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
+    discard mut held.jobs.insert(id, value: Running(job: job, joined: None, owed: owed, runner: runner, ids: mem::Map[u64, Carried].empty(alloc), frames: take unmapping, devices: mem::List[u64].empty(alloc), pieces: mem::List[u64].empty(alloc), halted: take halted, breached: None, abandoning: false, calling: 0, exec: exec, account: 0, notices: take notices, ended: take ended))
     mut held.pending.push(Pending(id: id, bundle: take bundle, component: take component, input: take input, header: header, held: instance, frames: take addresses, keys: take keys, channels: take channels, runner: acting, granting: take granted, bridging: holding_back))
     mut placing.push(Placed(space: take returned_space, driving: take held))
 } admitted
@@ -1703,6 +1706,9 @@ fn Driven.job_ended(mut self, mut space: sys::load::Space, id: u64, take otherwi
     }
     for device in running.devices {
         mut space.let_go(device)
+    }
+    for address in running.pieces {
+        mut space.take_back(address, mut frames)
     }
     for address in running.frames {
         mut space.unshare(address)
@@ -1898,7 +1904,8 @@ fn Driven.invoked(mut self, cpu: hw::Ring0, tenant: u64, clock: sys::Clock, serv
             }
         }
         Holding.Runner => return try await mut self.runner_invoked(isolation, mut space, handle, job: entry.job, operation, args, target, capacity, mut frames)
-        Holding.Kind(capability) => return mut self.kind_served(mut space, capability, operation, args, target, capacity, table: isolation.door.contents().table, job: entry.job, alloc)
+        Holding.Kind(capability) => return mut self.kind_served(mut space, capability, operation, args, target, capacity, table: isolation.door.contents().table, job: entry.job, mut frames, alloc)
+        Holding.Piece(address) => return mut self.piece_ended(mut space, address, handle, job: entry.job, operation, table: isolation.door.contents().table, mut frames)
         Holding.Device(device) => return device_served(mut space, device, handle, operation, args, door: isolation.door.contents(), mut frames, alloc)
         Holding.Bridge => return try await mut self.bridge_invoked(mut space, handle, operation, args, target, capacity, mut frames, alloc)
     }
@@ -1950,6 +1957,36 @@ fn Driven.runner_invoked(mut self, isolation: Isolation, mut space: sys::load::S
     }
     return try await runner_served(mut space, runner: running.runner, job, operation, args, target, capacity, table: isolation.door.contents().table, ids: mut running.ids, alloc)
 } Driven.runner_invoked
+
+/// Serves an operation of the capability of a crossing kind the space holds for the job or instance
+/// numbered `job`: claims what an `hw::LentPci` lends, maps a piece of what an `hw::LentBytes`
+/// lends, and serves another as `kind_invoked` does.
+fn Driven.kind_served(mut self, mut space: sys::load::Space, capability: sys::Handle, operation: u64, args: Untrusted[mem::Bytes], target: u64, capacity: u64, table: Table, job: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> u64 {
+    if operation == CLAIM {
+        match sys::CapabilityId[hw::LentPci](id: 0).of_handle(capability) {
+            Some(loan) => return mut self.claimed(mut space, loan, target, capacity, table, job, alloc)
+            None => {}
+        }
+    }
+    if operation == READ_PIECE {
+        match sys::CapabilityId[hw::LentBytes](id: 0).of_handle(capability) {
+            Some(lent) => return mut self.piece_mapped(mut space, lent, args, target, capacity, table, job, mut frames, alloc)
+            None => {}
+        }
+    }
+    return kind_invoked(mut space, capability, operation, args, target, capacity, table, job, alloc)
+} Driven.kind_served
+
+/// Writes at `target` the answer without handles of an operation of a capability of a crossing
+/// kind, giving its length, or `INVALID` when it does not fit `capacity`.
+fn answer_back(mut space: sys::load::Space, take bytes: mem::Bytes, target: u64, capacity: u64, alloc: mem::Alloc) -> u64 {
+    let written = encoded(Carrying(bytes: take bytes, handles: mem::List[Carried].empty(alloc)), alloc)
+    let len = u64.widen(written.len())
+    if len > capacity {
+        return INVALID
+    }
+    return written_back(mut space, address: target, bytes: written, count: len)
+} answer_back
 
 /// Serves an operation of the capability of a crossing kind a space holds through
 /// `sys::Handle.invoke`, the handles of its arguments naming entries of the space's `table` and those

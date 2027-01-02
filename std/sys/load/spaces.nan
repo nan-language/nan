@@ -42,7 +42,7 @@ pub open struct Isolated derives Send {
 /// gives, the pages of its boot area it has drawn and those of the images it joined after its boot
 /// area, and the tables of pages it took for them, each in order of index, a bit per page for user
 /// frames, set while it maps one there, the bundles whose images it maps, in order of address, and
-/// the functions lent to it; the tables mapping the entry area follow those of the window.
+/// the functions and the memory lent to it; the tables mapping the entry area follow those of the window.
 pub open linear struct Space derives Send {
     tenant: u64
     root: hw::PageTableRoot
@@ -54,6 +54,7 @@ pub open linear struct Space derives Send {
     plan: Plan
     images: mem::List[Image]
     devices: Devices
+    lendings: Lendings
 } Space
 
 /// The image of a bundle a space maps: the bundle's bytes, its first page and the first page past
@@ -490,11 +491,12 @@ pub fn Space.adopt(mut self, address: u64, take moved: mem::List[hw::PhysFrame[4
     untag(self.root)
 } Space.adopt
 
-/// Lets go of every function lent to the space, then gives back every frame it took.
+/// Lets go of every function and the memory lent to the space, then gives back every frame it took.
 pub fn Space.release(take self, mut frames: mem::List[hw::PhysFrame[4_096]]) {
-    let Space(tenant: _, root: root, tables: tables, pages: pages, drawn: drawn, taken_tables: taken_tables, shared: _, plan: _, images: _, devices: devices) = self
+    let Space(tenant: _, root: root, tables: tables, pages: pages, drawn: drawn, taken_tables: taken_tables, shared: _, plan: _, images: _, devices: devices, lendings: lendings) = self
     untag(root)
     devices_ended(take devices, mut frames)
+    lendings_ended(take lendings, mut frames)
     mut frames.push(take root.into_frame())
     given_back(take tables, mut frames)
     given_back(take pages, mut frames)
@@ -570,9 +572,13 @@ fn Space.table_from(self, table: u64) -> usize {
     return low
 } Space.table_from
 
-/// The physical address of the frame the space owns at the page of an index, none for a page
-/// it does not map or maps a user frame at.
+/// The physical address of the frame the space owns at the page of an index, or of what holds the
+/// memory lent to it there; none for a page it does not map, maps a user frame at or maps registers
+/// at.
 fn Space.frame_of(self, index: u64) -> Option[u64] {
+    if index >= USER_PAGES {
+        return self.lendings.frame_of(index)
+    }
     if index < self.plan.shared {
         return Some(self.pages[usize.widen(index)].base())
     }
@@ -688,7 +694,7 @@ fn mapped(plan: Plan, reach: Reach, tenant: u64, mut frames: mem::List[hw::PhysF
     for index in 0u64..<count {
         write_entry(tables[1].base() + index * 8, value: user_entry(tables[usize.widen(index) + 2].base(), kind: USER_TABLE))
     }
-    let space = Space(tenant: tenant, root: hw::PageTableRoot.of(take root), tables: take tables, pages: take pages, drawn: mem::List[Drawn].empty(alloc), taken_tables: mem::List[Drawn].empty(alloc), shared: 0, plan: plan, images: mem::List[Image].empty(alloc), devices: Devices.none(alloc))
+    let space = Space(tenant: tenant, root: hw::PageTableRoot.of(take root), tables: take tables, pages: take pages, drawn: mem::List[Drawn].empty(alloc), taken_tables: mem::List[Drawn].empty(alloc), shared: 0, plan: plan, images: mem::List[Image].empty(alloc), devices: Devices.none(alloc), lendings: Lendings.none(alloc))
     for index in 0u64..<plan.shared {
         write_entry(space.entry_of(index), value: user_entry(space.pages[usize.widen(index)].base(), kind: space.kind_of(index)))
     }
@@ -814,6 +820,9 @@ fn clear(base: u64) {
 /// The kind of the user entry mapping a page of a space, by its index.
 fn Space.kind_of(self, index: u64) -> u64 {
     let plan = self.plan
+    if index >= USER_PAGES {
+        return USER_READ_ONLY
+    }
     if index < plan.stack {
         return image_kind(index, sections: plan.runtime)
     }
@@ -840,7 +849,7 @@ fn image_kind(index: u64, sections: Sections) -> u64 {
 
 /// Whether `len` bytes from `address` lie in pages the space maps, each writable for `writing`.
 fn Space.covers(self, address: u64, len: u64, writing: bool) -> bool {
-    let end = USER_WINDOW + USER_PAGES * PAGE
+    let end = USER_WINDOW + (LENT_SLOT + 1) * USER_PAGES * PAGE
     if address < USER_WINDOW or address > end or end - address < len {
         return false
     }

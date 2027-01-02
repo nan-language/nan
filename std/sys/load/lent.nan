@@ -1,0 +1,114 @@
+//! The memory of its kernel a space reads in place, mapped read-only from the pages holding it, those holding anything else copied.
+
+/// The entry of a space's table of 1 GiB entries mapping the memory lent to it.
+const LENT_SLOT: u64 = 2
+
+/// The memory lent to a space, and the area it maps it in.
+linear struct Lendings {
+    held: mem::List[Lending]
+    area: Area
+} Lendings
+
+/// Bytes a space reads at `address`: the pages of the area mapping them, and the frames standing in
+/// for the first and the last of theirs, each when the bytes do not fill it.
+linear struct Lending {
+    bytes: mem::Shared[Untrusted[mem::Bytes]]
+    pages: Pages
+    address: u64
+    edges: mem::List[Drawn]
+} Lending
+
+fn Lendings.none(alloc: mem::Alloc) -> Lendings {
+    return Lendings(held: mem::List[Lending].empty(alloc), area: Area.of(slot: LENT_SLOT, alloc))
+} Lendings.none
+
+pub fn Space.lend(mut self, take bytes: mem::Shared[Untrusted[mem::Bytes]], mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> Option[u64] {
+    let len = u64.widen(bytes.contents().view().byte_len())
+    let base = start_of(bytes.contents().view())
+    let first_page = base / PAGE
+    let count = pages_of(base % PAGE + len).max(1)
+    let Some(pages) = mut self.lendings.area.take_pages(top: self.tables[0].base(), count, mut frames) else {
+        return None
+    }
+    var edges = mem::List[Drawn].empty(alloc)
+    for each in 0..<count {
+        var physical = (first_page + each) * PAGE
+        let low = base.max(physical)
+        let high = (base + len).min(physical + PAGE)
+        if high - low < PAGE {
+            let Some(frame) = mut frames.pop() else {
+                edges_given(take edges, mut frames)
+                mut self.lendings.area.give_up(pages)
+                return None
+            }
+            clear(frame.base())
+            copy_memory(low, to: frame.base() + low % PAGE, len: high - low)
+            physical = frame.base()
+            mut edges.push(Drawn(index: pages.low + each, frame: take frame))
+        }
+        self.lendings.area.map(pages.low + each, physical, kind: USER_READ_ONLY)
+    }
+    let address = self.lendings.area.address(pages.low) + base % PAGE
+    mut self.lendings.held.push(Lending(bytes: take bytes, pages: pages, address: address, edges: take edges))
+    return Some(address)
+} Space.lend
+
+pub fn Space.take_back(mut self, address: u64, mut frames: mem::List[hw::PhysFrame[4_096]]) {
+    for at in 0..<self.lendings.held.len() {
+        if self.lendings.held[at].address == address {
+            let lending = mut self.lendings.held.remove(at)
+            mut self.lendings.area.give_up(lending.pages)
+            untag(self.root)
+            lending_ended(take lending, mut frames)
+            return
+        }
+    }
+} Space.take_back
+
+/// The physical address of what maps the page of an index from the user window's start past that
+/// window, none for one holding no memory lent to the space.
+fn Lendings.frame_of(self, index: u64) -> Option[u64] {
+    if index < LENT_SLOT * USER_PAGES {
+        return None
+    }
+    let spot = index - LENT_SLOT * USER_PAGES
+    for lending in self.held {
+        if spot >= lending.pages.low and spot < lending.pages.end {
+            for edge in lending.edges {
+                if edge.index == spot {
+                    return Some(edge.frame.base())
+                }
+            }
+            return Some((start_of(lending.bytes.contents().view()) / PAGE + spot - lending.pages.low) * PAGE)
+        }
+    }
+    return None
+} Lendings.frame_of
+
+/// The address of bytes of the kernel's memory.
+validator fn start_of(raw: Untrusted[Slice[u8]]) -> u64 {
+    return u64.widen(hw::Ptr.of_view(raw.inspect()).addr())
+} start_of
+
+/// Gives back the frames of bytes a space no longer maps, then lets go of the bytes.
+fn lending_ended(take lending: Lending, mut frames: mem::List[hw::PhysFrame[4_096]]) {
+    let Lending(bytes: _, pages: _, address: _, edges: edges) = lending
+    edges_given(take edges, mut frames)
+} lending_ended
+
+fn edges_given(take edges: mem::List[Drawn], mut frames: mem::List[hw::PhysFrame[4_096]]) {
+    for edge in take edges {
+        let Drawn(index: _, frame: frame) = edge
+        mut frames.push(take frame)
+    }
+} edges_given
+
+/// Gives back to `frames` what a space that runs no more took for the memory lent to it, and lets
+/// go of that memory.
+fn lendings_ended(take lendings: Lendings, mut frames: mem::List[hw::PhysFrame[4_096]]) {
+    let Lendings(held: held, area: area) = lendings
+    for lending in take held {
+        lending_ended(take lending, mut frames)
+    }
+    take area.end(mut frames)
+} lendings_ended

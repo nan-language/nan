@@ -1,0 +1,76 @@
+//! Memory lent to the jobs and instances of an isolated space: the pieces its kernel maps for them while they read them, by the handle each answer gives.
+
+/// The operation of an `hw::LentBytes` mapping the piece of an index, whose answer holds the
+/// address and length of the piece in the space and the handle the kernel serves its mapping by,
+/// `INVALID` when it has no room for it.
+const READ_PIECE: u64 = 0
+
+/// The operation of that handle ending the mapping.
+const READ_END: u64 = 0
+
+/// Maps for the job or instance numbered `job` the piece of memory `lent` holds that the arguments
+/// name, which the space reads until it ends the mapping or the job or instance ends, and writes
+/// its answer at `target`; `INVALID` when there is no such piece or the answer does not fit.
+fn Driven.piece_mapped(mut self, mut space: sys::load::Space, lent: hw::LentBytes, args: Untrusted[mem::Bytes], target: u64, capacity: u64, table: Table, job: u64, mut frames: mem::List[hw::PhysFrame[4_096]], alloc: mem::Alloc) -> u64 {
+    let Some(found) = mut self.jobs.get_mut(job) else {
+        return STALE
+    }
+    var running = found
+    let Ok(Naming(bytes: bytes, handles: _)) = attempt mem::wire::Codec[Naming].decode(args.view(), alloc) else {
+        return INVALID
+    }
+    let Ok(index) = attempt mem::wire::Codec[u64].decode(Untrusted.of(bytes.view()), alloc) else {
+        return INVALID
+    }
+    let Some(piece) = lent.piece(usize.widen(index)) else {
+        return INVALID
+    }
+    var words = Array[u64, 3].filled(INVALID)
+    words[1] = u64.widen(piece.contents().view().byte_len())
+    let mapping = mut space.lend(take piece, mut frames, alloc)
+    match mapping {
+        Some(address) => {
+            words[0] = address
+            words[2] = table.held_for_piece(job, address)
+        }
+        None => {}
+    }
+    var answer = mem::Bytes.empty(alloc)
+    mem::wire::Codec[Array[u64, 3]].encode(words, out: mut answer)
+    let written = answer_back(mut space, bytes: take answer, target, capacity, alloc)
+    match mapping {
+        Some(address) => {
+            if words[2] != INVALID and written != INVALID {
+                mut running.pieces.push(address)
+                return written
+            }
+            mut space.take_back(address, mut frames)
+            table.taken(words[2])
+        }
+        None => {}
+    }
+    return written
+} Driven.piece_mapped
+
+/// The handle the space ends the mapping at `address` by, `INVALID` while the table is full.
+fn Table.held_for_piece(self, job: u64, address: u64) -> u64 {
+    return self.add(job, holding: Holding.Piece(address)).value_or(INVALID)
+} Table.held_for_piece
+
+/// Ends the mapping at `address` of a piece that the job or instance numbered `job` reads by
+/// `handle`.
+fn Driven.piece_ended(mut self, mut space: sys::load::Space, address: u64, handle: u64, job: u64, operation: u64, table: Table, mut frames: mem::List[hw::PhysFrame[4_096]]) -> u64 {
+    if operation != READ_END {
+        return INVALID
+    }
+    match mut self.jobs.get_mut(job) {
+        Some(found) => {
+            var running = found
+            mut running.pieces.retain(keep: fn(each: u64) => each != address)
+        }
+        None => {}
+    }
+    table.taken(handle)
+    mut space.take_back(address, mut frames)
+    return 0
+} Driven.piece_ended

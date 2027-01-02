@@ -1,6 +1,6 @@
 //! The ledger: per item, its entries for trusted code, `assume`, foreign and landing fns,
 //! validators and declassifying decoders, `device`, `priv`, `capability` and `confined` grants,
-//! waivers, `todo`, `dbg`, device premises and undo clauses, each with its line and parts.
+//! waivers, `todo`, `dbg`, class premises and undo clauses, each with its line and parts.
 
 use super::Checker;
 use super::db::{ItemId, PackageId};
@@ -173,7 +173,7 @@ impl Checker<'_> {
                         _ => {}
                     }
                 }
-                for (token, class) in self.device_premises(item) {
+                for (token, class) in self.class_premises(item) {
                     let line = token.map_or(head_line, |token| data.line(token));
                     add(Kind::Class, line, vec![class.text()], true);
                 }

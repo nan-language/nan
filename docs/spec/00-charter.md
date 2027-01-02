@@ -252,6 +252,7 @@ Each term links to its home, whose definition governs.
 | [channel](16-concurrency.md#channels) | `task::Sender[T]` and `task::Receiver[T]` pair. |
 | [checking entry](18-contracts.md#checking-entries) | Indirect-call entry checking requires. |
 | [chunk](12-memory.md#budgets) | 64 KiB unit of memory owned by one domain. |
+| [class premise](10-effects-digests.md#reversibility) | Class a function's own limits state, which its device accesses and its encodings of calls take; a trust escape. |
 | [clause region](02-items.md#clause-region) | Clause lines between head and body. |
 | [closed type](04-types.md#closed-and-open-types) | `pub` type whose structure consumers see. |
 | [closing label](02-items.md#item-shape) | Name after a closing `}`. |
@@ -299,7 +300,6 @@ Each term links to its home, whose definition governs.
 | [dependent parameter](05-properties.md#structural-properties) | Type parameter on which a property of a type follows its argument. |
 | [derive](08-generics-interfaces.md#derives) | Compiler-written conformance. |
 | [descriptor](27-program-model.md#descriptors) | Fixed definition of a target. |
-| [device premise](10-effects-digests.md#reversibility) | Class a function's own limits state, which its device accesses take; a trust escape. |
 | [diagnostic](34-diagnostics.md#diagnostic-record) | Checker report. |
 | [diagnostic class](34-diagnostics.md#classes) | Error, incompleteness or internal error. |
 | [diagnostic code](34-diagnostics.md#codes) | Stable `family.condition` name of a diagnostic. |

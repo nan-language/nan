@@ -158,7 +158,7 @@ The **class** of a digest bounds what its code does to state outside the program
 K is a non-empty set of **kinds**, written in this order and separated by `, `: `emit` (data or a request leaves the machine), `actuate` (a physical effect), `erase` (outside information is lost) and `spend` (a resource is consumed for good). `irreversible(K)` is at most `irreversible(L)` exactly when K is a subset of L. The join of classes is the greatest of them, irreversible classes joining into `irreversible` of the union of their kinds.
 
 - An operation has the class its owning chapter states, and `traceless` when it states none; [Reversibility classes](28-stdlib.md#reversibility-classes) states those of the std operations.
-- A **device access**, a [volatile call](23-low-level.md#registers) or a [DMA access call](23-low-level.md#dma), has the greatest class, except under a **device premise**: in a function or closure whose own limits clause holds a class, each device access among its own operations has that class. A device premise is a [trust escape](31-trust.md#trust-escapes), which the ledger records as a `class` entry.
+- A **device access**, a [volatile call](23-low-level.md#registers) or a [DMA access call](23-low-level.md#dma), has the greatest class, and [encoding a call](26-components.md#wire-encoding) of a protocol's operation the operation's class, except under a **class premise**: in a function or closure whose own limits clause holds a class, each device access among its own operations has that class, and so has each encoding of a call of a greater class. A class premise is a [trust escape](31-trust.md#trust-escapes), which the ledger records as a `class` entry.
 
 ```nan
 pub fn report(log: sys::Log, count: u32) limits recorded {

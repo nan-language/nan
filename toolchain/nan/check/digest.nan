@@ -123,9 +123,10 @@ struct DigestWalk {
     body: mem::Shared[TBody]
     /// The closure whose code is walked, 0 for the item's own body.
     closure: u32
-    /// The class its own limits clause holds, which its device accesses take.
+    /// The class its own limits clause holds, which its device accesses take and its encodings of
+    /// calls of a greater class.
     premise: Option[ty::Class]
-    /// Whether a device access took the premise.
+    /// Whether an operation took the premise.
     premised: bool
     sites: mem::List[DigestSite]
     /// The sites of each `expect` condition, by the condition's first token.
@@ -948,12 +949,12 @@ fn Checker.walk(self, item: ty::ItemId, body: mem::Shared[TBody], closure: u32) 
     return walk
 } Checker.walk
 
-/// A device premise of a function's text: the class its device accesses take, with the first
+/// A class premise of a function's text: the class its operations take, with the first
 /// token of the closure stating it, none for the function's own body.
-struct DevicePremise {
+struct ClassPremise {
     token: Option[u32]
     class: ty::Class
-} DevicePremise
+} ClassPremise
 
 /// A closure of a body, by its number, with its first token.
 struct NumberedClosure derives Copy {
@@ -961,11 +962,11 @@ struct NumberedClosure derives Copy {
     token: u32
 } NumberedClosure
 
-/// The device premises of a function's text: its own body's, then each closure's whose device
-/// accesses take one.
-fn Checker.device_premises(self, item: ty::ItemId) -> mem::List[DevicePremise] {
+/// The class premises of a function's text: its own body's, then each closure's whose operations
+/// take one.
+fn Checker.class_premises(self, item: ty::ItemId) -> mem::List[ClassPremise] {
     let alloc = self.alloc()
-    var found = mem::List[DevicePremise].empty(alloc)
+    var found = mem::List[ClassPremise].empty(alloc)
     let Some(body) = self.typed_body(item) else {
         return found
     }
@@ -987,10 +988,10 @@ fn Checker.device_premises(self, item: ty::ItemId) -> mem::List[DevicePremise] {
         if closure.index != 0 {
             token = Some(closure.token)
         }
-        mut found.push(DevicePremise(token: token, class: class))
+        mut found.push(ClassPremise(token: token, class: class))
     }
     return found
-} Checker.device_premises
+} Checker.class_premises
 
 /// The closures an expression holds at any depth, those inside closures included, each with its
 /// first token.
@@ -1523,6 +1524,7 @@ fn DigestWalk.call(mut self, call: Call) {
             if self.ck.is_protocol(bound.item) and self.ck.wire_protocol(self_ty).is_some() {
                 var facts = Digest.none(alloc)
                 facts.alloc = true
+                facts.class = mut self.encoding(self.ck.operation_class(bound.item, index: method))
                 mut self.site(token, digest: take facts, brought: Brought.Operation)
             } else {
                 mut self.method_site(token, bound, method)
@@ -1615,6 +1617,17 @@ fn DigestWalk.device_access(mut self) -> ty::Class {
     self.premised = true
     return class
 } DigestWalk.device_access
+
+/// The class of an encoding of a call of a class: that class, or its premise's when that is less.
+fn DigestWalk.encoding(mut self, class: ty::Class) -> ty::Class {
+    let Some(stated) = self.premise else {
+        return class
+    }
+    if class.at_most(stated) {
+        return class
+    }
+    return mut self.device_access()
+} DigestWalk.encoding
 
 /// A function argument supplied at a call: a closure's digest, a named function's, or the
 /// declared digest of a function value's type, a parameter of the code walked adding none;

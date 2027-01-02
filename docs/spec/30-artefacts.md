@@ -80,7 +80,7 @@ A **code root** is the reproducible part of an artefact ([reproducibility](36-bu
 | 2 | its kind, a uvar, its row's position from 0 in the ledger table |
 | 3 | the path, as spans write it, of the file holding its line |
 | 4 | its line number |
-| 5 | the texts its row says it holds, in the row's order: each premise, reason and `todo` text as its literal's content; each condition in normalised form; a validator's class as `parsing` or `declassifying`; a waiver's threshold as written and its reason as its literal's content; a grant as `device` or `priv` followed by its modules and aliases; a device premise's class as a digest line writes it; an undoer as its canonical path |
+| 5 | the texts its row says it holds, in the row's order: each premise, reason and `todo` text as its literal's content; each condition in normalised form; a validator's class as `parsing` or `declassifying`; a waiver's threshold as written and its reason as its literal's content; a grant as `device` or `priv` followed by its modules and aliases; a class premise's class as a digest line writes it; an undoer as its canonical path |
 
 - A unit holds its digests and its `example` functions, and the units of [reliance tests](22-testing.md#reliance-tests) are in part 4.
 

@@ -685,9 +685,9 @@ impl Checker<'_> {
         walk
     }
 
-    /// The device premises of a function's text: the class of its own body's, then of each
-    /// closure's whose device accesses take one, with the closure's first token.
-    pub fn device_premises(&self, item: ItemId) -> Vec<(Option<Tok>, Class)> {
+    /// The class premises of a function's text: the class of its own body's, then of each
+    /// closure's whose operations take one, with the closure's first token.
+    pub fn class_premises(&self, item: ItemId) -> Vec<(Option<Tok>, Class)> {
         let Some(body) = self.typed_body(item) else {
             return Vec::new();
         };
@@ -967,9 +967,10 @@ struct Walk<'w, 'c, 'a> {
     body: &'c TBody,
     /// The closure whose code is walked, 0 for the item's own body.
     closure: u32,
-    /// The class its own limits clause holds, which its device accesses take.
+    /// The class its own limits clause holds, which its device accesses take and its encodings of
+    /// calls of a greater class.
     premise: Option<Class>,
-    /// Whether a device access took the premise.
+    /// Whether an operation took the premise.
     premised: bool,
     sites: Vec<Site>,
     /// The sites of each `expect` condition, by the condition's first token.
@@ -1155,12 +1156,17 @@ impl Walk<'_, '_, '_> {
                 self.site(token, facts, Brought::Call(body_owned.then_some(*item)));
             }
             Callee::Method {
-                interface, self_ty, ..
+                interface,
+                method,
+                self_ty,
+                ..
             } if self.ck.is_protocol(interface.interface)
                 && self.ck.wire_protocol(self_ty).is_some() =>
             {
                 let mut facts = Digest::none();
                 facts.alloc = true;
+                let class = self.ck.operation_class(interface.interface, *method);
+                facts.class = self.encoding(class);
                 self.site(token, facts, Brought::Operation);
             }
             Callee::Method {
@@ -1261,6 +1267,15 @@ impl Walk<'_, '_, '_> {
     fn device_access(&mut self) -> Class {
         self.premised |= self.premise.is_some();
         self.premise.unwrap_or(Class::WORST)
+    }
+
+    /// The class of an encoding of a call of a class: that class, or its premise's when that is
+    /// less.
+    fn encoding(&mut self, class: Class) -> Class {
+        match self.premise {
+            Some(premise) if !class.at_most(premise) => self.device_access(),
+            _ => class,
+        }
     }
 
     /// Whether an expression is a function-typed parameter of the code walked.

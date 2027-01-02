@@ -1595,7 +1595,7 @@ On `sys::Wire[P]`, the candidates of method resolution for a name also hold P's 
 
 The **encoding** of a call of `op` is a `mem::wire` variant keyed `op`, without payload when the operation has no parameters, and otherwise with the record of its arguments keyed by their parameters' names, as an enum variant with labelled payloads [encodes](13-text-encode.md#derived-encode-and-decode). The encoding of the **reply** to a request is the variant `Ok` holding its handler's result or `Err` holding its failure, as `Result[R, E]` encodes. A value of a handle type encodes as an unsigned integer: the index of its handle among the handles beside the encoding, which hold them in the order the encoding does. A handle record encodes as a struct deriving Encode would. Decoding an encoding against its handles reads each value of a handle type T as `mem::wire::Codec.decode` reads one ([wire format](13-text-encode.md#wire-format)), and also fails with `Malformed` when an index it reads is not the count of handles read before it, with `Truncated` when no handle has that index, with `Invalid` when that handle's handle hash is not T's, and with `Trailing` when it leaves handles unread.
 
-- `Wire[P].op(mut out, ...)` appends the encoding of its call to `out.bytes` and the handles of its values of handle types to `out.handles`, each index counting the handles `out` held before, trapping when memory is exhausted (`trap.exhausted`). The operation's `requires` is no obligation there, and its class enters no digest.
+- `Wire[P].op(mut out, ...)` appends the encoding of its call to `out.bytes` and the handles of its values of handle types to `out.handles`, each index counting the handles `out` held before, trapping when memory is exhausted (`trap.exhausted`). The operation's `requires` is no obligation there. Its [class](10-effects-digests.md#reversibility), compensated under its `undo` clause, enters the digest, as the call travels encoded to the component that handles it.
 - `Wire[P].serve(out, request, hash, peers, raw, handles, alloc)` serves a call made under the protocol hash `hash`, which the holder serving it numbers `request`, `peers` holding the protocol schemas of the clients the server knows. It decodes the encoding of a call of a `pub` operation of P from `raw` against `handles`, an encoding keyed by another name failing with `UnknownVariant`. When `hash` is not P's protocol hash, it then fails with `UnknownSchema` unless P's protocol schema [serves the call](#protocol-schemas) under `hash` knowing `peers`, the schema drawn and the call judged through `alloc`. It then evaluates the operation's `requires` clauses over the arguments, a false one failing with `Invalid`, each such failure being `CallError.Malformed` holding it. It then calls the operation through `out` with the arguments, a request carrying its number, and gives `Some` of a `sys::Encoded` drawn through `alloc`, trapping when memory is exhausted: without bytes or handles for a one-way operation, and holding the reply for a request, `Err` when its handler failed. It gives `None` when the handler [postponed](#runner-capabilities) the request. The call failing as closed or cancelled, `serve` fails with `CallError.Closed` or `CallError.Cancelled` holding that failure.
 - `Wire[P].encode_message(message, mut out)` appends to `out` the encoding of the call `message` makes, as `Wire[P].op` appends that of a call of its operation with its arguments, and gives `Some` of the position of that operation among the operations of P's protocol schema. It gives `None`, appending nothing, for a message of an operation that is not `pub`.
 - A stepper's holder handles the messages its component sends itself through operations that are not `pub` as well. `Wire[P].operations(alloc)` gives every operation of P, `pub` or not, in declaration order, each with the schema `schema` gives a `pub` one, drawn through `alloc`, trapping when memory is exhausted. `Wire[P].encode_any(message, mut out)` appends to `out` the encoding of the call `message` makes, as `encode_message` does, whatever its operation, and gives that operation's number, its index among P's operations. `Wire[P].step_encoded(mut stepper, mut out)` steps `stepper` as `mut stepper.step()` does, appending to `out`, before the handler runs, the encoding of the call the message it handles makes, as `encode_any` appends it, whoever posted or sent it; it appends nothing when the intake is empty. `Wire[P].decode_any(raw, handles, alloc)` gives the message whose call `raw` encodes against `handles`, of any operation of P, decoding as `Reply.decode` decodes a reply and failing with that decoding's failure. The encoding of a call of an operation that is not `pub` is none other closures exchange.
@@ -1823,6 +1823,37 @@ test probe_calls_tally for carry {
     })
     expect last.total == 0
 } probe_calls_tally
+```
+
+A handler encoding a call for a component held elsewhere does what the call does:
+
+```nan
+pub protocol Disk {
+    pub fn wipe() limits irreversible(erase)
+} Disk
+
+pub protocol Tidying {
+    pub fn tidy() limits traceless
+} Tidying
+
+pub closed struct Env {
+    pub disk: sys::Port[Disk]
+    pub alloc: mem::Alloc
+} Env
+
+pub closed struct Tidier derives Encode {
+    pub calls: u64
+} Tidier
+
+impl Tidier: sys::Component[Env, Tidying]
+
+pub fn Tidier.start(mut env: Env) -> Tidier = Tidier(calls: 0)
+
+pub fn Tidier.tidy(mut self, mut env: Env, mut cx: sys::Cx[Tidying]) {
+    var call = sys::Encoded.empty(env.alloc)
+    sys::Wire[Disk].wipe(mut call) // error: limit.reversibility-exceeded
+    discard attempt mut cx.send_to(env.disk, call)
+} Tidier.tidy
 ```
 
 A handle record carries values and handles together, here a reading with the clock it was taken on:

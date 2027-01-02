@@ -143,10 +143,10 @@ const COUNTED: [&str; 7] = [
     "sys::load::Pin.share",
 ];
 
-/// The supplied operations calling a component's handlers or a job's entry on the calling task,
-/// whose digests hold the declared digest of a call through `sys::Component`, a system interface
-/// or a function type.
-const HANDLING: [&str; 11] = [
+/// The supplied operations calling a component's handlers, its linear Env's abandon method or a
+/// job's entry on the calling task, whose digests hold the declared digest of a call through
+/// `sys::Component`, a system interface or a function type.
+const HANDLING: [&str; 12] = [
     "nanos::call",
     "sys::Stepper.start",
     "sys::Stepper.deliver",
@@ -157,6 +157,7 @@ const HANDLING: [&str; 11] = [
     "sys::Stepper.health",
     "sys::Stepper.suspend",
     "sys::Stepper.wake",
+    "sys::Stepper.finish",
     "sys::Wire.step_encoded",
 ];
 
@@ -248,8 +249,8 @@ impl Checker<'_> {
     }
 
     /// Whether a supplied operation has a trap site: unless its head demands `notrap`, when it
-    /// draws memory and neither is a `try_` form nor fails on exhaustion, or its owning chapter
-    /// names a trap.
+    /// draws memory and neither is a `try_` form nor fails on exhaustion, when it calls a
+    /// component's code or a job's entry, or when its owning chapter names a trap.
     pub fn supplied_traps(&self, item: ItemId) -> bool {
         let Some(head) = self.fn_sig(item) else {
             return true;
@@ -264,7 +265,7 @@ impl Checker<'_> {
         let exhausts = self.draws(item, &path, &head)
             && !member.starts_with("try_")
             && !FAILING_DRAWS.contains(&path.as_str());
-        exhausts || TRAPPING.contains(&path.as_str())
+        exhausts || TRAPPING.contains(&path.as_str()) || HANDLING.contains(&path.as_str())
     }
 
     /// Whether a supplied operation draws memory: a `try_` form, an operation with one, or one

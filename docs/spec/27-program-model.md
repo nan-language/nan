@@ -237,7 +237,7 @@ A rule judging reachable code judges all code of a package declaring its target,
 
 ## Entry
 
-The `entry main` directive names the **entry function**: the function item `main` of the root module, which receives the root grant. On a nanos target, the `entry` directive may instead list **component entries**: structs or enums of the root module, each the state of a component that a kernel holds ([component instances](14-authority.md#component-instances)). A directive naming another identifier, listing `main` beside another name, or listing component entries for another target, and a root module without a function item `main` that the directive names, are errors (`target.entry-missing`). A component entry that is not the state, without generic parameters, of a component serving a [protocol](26-components.md#protocols) whose Env implements `nanos::Environment` and is not linear is an error (`target.component-entry`).
+The `entry main` directive names the **entry function**: the function item `main` of the root module, which receives the root grant. On a nanos target, the `entry` directive may instead list **component entries**: structs or enums of the root module, each the state of a component that a kernel holds ([component instances](14-authority.md#component-instances)). A directive naming another identifier, listing `main` beside another name, or listing component entries for another target, and a root module without a function item `main` that the directive names, are errors (`target.entry-missing`). A component entry that is not the state, without generic parameters, of a component serving a [protocol](26-components.md#protocols) whose Env implements `nanos::Environment` is an error (`target.component-entry`).
 
 | Target | Head |
 | --- | --- |

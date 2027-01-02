@@ -5,7 +5,6 @@ use std::collections::HashSet;
 
 use super::body::Clauses;
 use super::db::{ItemId, ModuleId, PackageId, TypeKey};
-use super::props::Property;
 use super::registry::Contribution;
 use super::ty::{Scalar, Ty};
 use super::{Checker, check_targets, checked_packages, seal};
@@ -173,7 +172,7 @@ impl Checker<'_> {
     }
 
     /// Whether a type item is a component entry: a state without generic parameters of a
-    /// component serving a protocol, whose Env is not linear and implements `nanos::Environment`.
+    /// component serving a protocol, whose Env implements `nanos::Environment`.
     fn is_component_entry(&self, state: ItemId) -> bool {
         if !self.sig(state).generics.is_empty() {
             return false;
@@ -186,7 +185,7 @@ impl Checker<'_> {
             .db
             .std_item("nanos", "Environment")
             .is_some_and(|environment| self.implements(&env, environment));
-        served && built && !self.has(&env, Property::Linear)
+        served && built
     }
 
     /// The head of a program's entry function: one of its target's forms, quoted as expected,

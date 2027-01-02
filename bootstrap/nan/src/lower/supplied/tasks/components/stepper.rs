@@ -200,6 +200,10 @@ pub fn lower(lo: &mut Lowering, fx: &mut Fx, supply: &Supply) {
             let record = record(fx);
             end(lo, fx, supply, record);
         }
+        "finish" => {
+            let record = record(fx);
+            finish(lo, fx, supply, record);
+        }
         "abandon" => {
             let record = record(fx);
             abandon(lo, fx, supply, record);
@@ -494,11 +498,9 @@ fn retire(lo: &mut Lowering, fx: &mut Fx, record: Value) {
     lo.call_routine(fx, Routine::Unhold, &[holding]);
 }
 
-/// `take s.end()`: closes the stepper, then, once every keyed task and timer has ended, retires
-/// it and gives the state and the Env.
-fn end(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, record: Value) {
-    let (state_ty, env_ty, message_ty) = types_of(supply);
-    close(lo, fx, record, &message_ty);
+/// Closes the stepper, then retires it once every keyed task and timer has ended.
+fn close_and_wait(lo: &mut Lowering, fx: &mut Fx, record: Value, message: &Ty) {
+    close(lo, fx, record, message);
     let withdraw = withdraw_stepper(lo);
     let none = fx.ptr(0);
     settle::enter_wait(lo, fx, withdraw, record, none);
@@ -510,6 +512,12 @@ fn end(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, record: Value) {
     });
     settle::leave_wait(lo, fx);
     retire(lo, fx, record);
+}
+
+/// `take s.end()`: closes and retires the stepper and gives the state and the Env.
+fn end(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, record: Value) {
+    let (state_ty, env_ty, message_ty) = types_of(supply);
+    close_and_wait(lo, fx, record, &message_ty);
     let shape = shape(lo, &state_ty, &env_ty, &message_ty);
     let stopped = supply.abi.result.clone();
     if let Some(result) = supply.sret {
@@ -526,6 +534,24 @@ fn end(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, record: Value) {
     }
     unreference(lo, fx, record);
     supply.done(lo, fx);
+}
+
+/// `take s.finish()`: closes and retires the stepper, releases the Env and gives the state.
+fn finish(lo: &mut Lowering, fx: &mut Fx, supply: &Supply, record: Value) {
+    let (state_ty, env_ty, message_ty) = types_of(supply);
+    close_and_wait(lo, fx, record, &message_ty);
+    let shape = shape(lo, &state_ty, &env_ty, &message_ty);
+    let env_at = fx.offset(record, shape.env_at);
+    release_env(lo, fx, &env_ty, Held::Address(env_at));
+    let state_at = fx.offset(record, shape.state_at);
+    let mut state = lo.held_at(fx, &state_ty, state_at);
+    if let (Held::Address(source), Some(result)) = (state, supply.sret) {
+        let layout = lo.layout(&state_ty);
+        lo.copy(fx, result, source, layout.size, layout.align);
+        state = Held::Address(result);
+    }
+    unreference(lo, fx, record);
+    supply.ret(lo, fx, state);
 }
 
 /// `take s.abandon()`: closes and retires the stepper at once and releases the state and the

@@ -702,6 +702,8 @@ pub proj fn Stepper.state(self) -> S
 
 pub fn Stepper.end(take self) -> Stopped[S, Env] fails task::Cancelled uses wait
 
+pub fn Stepper.finish(take self) -> S fails task::Cancelled uses wait
+
 pub fn Stepper.abandon(take self)
 ```
 
@@ -719,8 +721,9 @@ pub fn Stepper.abandon(take self)
 - `s.waker()` returns the stepper's waker, the same on every call. `sys::Waker` is a base type: Copy and Send, and never linear, a view, Inert or AnyBits; it names its stepper as its outbox does. `w.wake()` wakes the stepper, so that another task gets the attention of a holder waiting for work: a pending `incoming` or `ready` returns, and with none pending the next one returns at once. A wake of a stepper that has ended does nothing.
 - `s.state()` gives the state. Handlers run only within `start`, `deliver`, `step`, `step_told`, `Wire.step_encoded` and the operations of the [system interfaces](#system-interfaces), so the holder reads the state of a quiescent component, and the [encoding](13-text-encode.md#encode) of it is a **checkpoint** of the component, which `resume` takes back once decoded. A checkpoint holds the state alone: the intake, the delayed messages and the keyed tasks are the holder's to drain first, until the stepper is idle.
 - `take s.end()` stops the intake: the posts waiting in it fail with `task::SendError.Closed`, its other messages and every delayed message are released, and no message enters it afterwards. It then supersedes the key of every keyed task and waits until every keyed task has ended. It makes the stepper's outbox stale and returns the state and the Env in a `sys::Stopped`. It is an [exempt primitive](17-suspension-io.md#acknowledged-cancellation): no cancellation point, and it never fails.
+- `take s.finish()` ends the stepper as `take s.end()` does, then releases the Env as `abandon` does and returns the state.
 - `take s.abandon()` is the stepper's [abandon method](17-suspension-io.md#abandoning-resources): it stops the intake and supersedes the keys of keyed tasks as `end` does, without waiting for them, makes the outbox stale, and releases the state and the Env, a linear Env through its type's abandon method.
-- `start`, `deliver`, `step`, `step_told`, `Wire.step_encoded` and the operations of the [system interfaces](#system-interfaces) call handlers on the calling task: the digest of each holds the [declared digest](10-effects-digests.md#indirect-calls) of a call through the methods of `sys::Component` or of a system interface, and a trap in a handler abandons the domain of the calling task. A keyed task belongs to the domain of the task whose handler spawned it, and lies in the region of no cancelling construct but its own ([origin and absorption](11-errors-domains.md#origin-and-absorption)), so that only superseding its key cancels it.
+- `start`, `deliver`, `step`, `step_told`, `Wire.step_encoded` and the operations of the [system interfaces](#system-interfaces) call handlers on the calling task, and `finish` the abandon method of a linear Env: the digest of each holds the [declared digest](10-effects-digests.md#indirect-calls) of a call through the methods of `sys::Component` or of a system interface, and a trap in a handler abandons the domain of the calling task. A keyed task belongs to the domain of the task whose handler spawned it, and lies in the region of no cancelling construct but its own ([origin and absorption](11-errors-domains.md#origin-and-absorption)), so that only superseding its key cancels it.
 - A stepper belongs to the domain of the task that started it. When that domain is abandoned, the stepper ends with it: its intake stops, the posts waiting in it fail with `task::SendError.Closed`, a request whose handler was running fails as closed, its delayed messages are released, and its outboxes become stale.
 
 ```nan

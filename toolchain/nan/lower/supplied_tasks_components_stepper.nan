@@ -63,6 +63,10 @@ fn stepper_lower(mut lo: Lowering, mut fx: Fx, supply: Supply) {
             let record = stepper_record(mut fx, supply)
             stepper_end(mut lo, mut fx, supply, record)
         }
+        "finish" => {
+            let record = stepper_record(mut fx, supply)
+            stepper_finish(mut lo, mut fx, supply, record)
+        }
         "abandon" => {
             let record = stepper_record(mut fx, supply)
             stepper_abandon(mut lo, mut fx, supply, record)
@@ -556,11 +560,9 @@ fn stepper_retire(mut lo: Lowering, mut fx: Fx, record: clif::Value) {
     discard mut lo.call_routine(mut fx, routine: Routine.Unhold, args: Array[clif::Value, 1].filled(holding).view())
 } stepper_retire
 
-/// `take s.end()`: closes the stepper, then, once every keyed task and timer has ended, retires
-/// it and gives the state and the Env.
-fn stepper_end(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value) {
-    let types = stepper_types(lo, supply)
-    stepper_close(mut lo, mut fx, record, message: types.message)
+/// Closes the stepper, then retires it once every keyed task and timer has ended.
+fn stepper_close_and_wait(mut lo: Lowering, mut fx: Fx, record: clif::Value, message: ty::Ty) {
+    stepper_close(mut lo, mut fx, record, message)
     let withdraw = withdraw_stepper(mut lo)
     let none = mut fx.ptr(0)
     enter_wait(mut lo, mut fx, glue: withdraw, object: record, node: none)
@@ -572,6 +574,12 @@ fn stepper_end(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value
     })
     leave_wait(mut lo, mut fx)
     stepper_retire(mut lo, mut fx, record)
+} stepper_close_and_wait
+
+/// `take s.end()`: closes and retires the stepper and gives the state and the Env.
+fn stepper_end(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value) {
+    let types = stepper_types(lo, supply)
+    stepper_close_and_wait(mut lo, mut fx, record, message: types.message)
     let shape = components_shape(mut lo, state: types.state, env: types.env, message: types.message)
     let stopped = supply.abi.result
     match supply.sret {
@@ -592,6 +600,32 @@ fn stepper_end(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value
     components_unreference(mut lo, mut fx, record)
     supply.done(mut lo, mut fx)
 } stepper_end
+
+/// `take s.finish()`: closes and retires the stepper, releases the Env and gives the state.
+fn stepper_finish(mut lo: Lowering, mut fx: Fx, supply: Supply, record: clif::Value) {
+    let types = stepper_types(lo, supply)
+    stepper_close_and_wait(mut lo, mut fx, record, message: types.message)
+    let shape = components_shape(mut lo, state: types.state, env: types.env, message: types.message)
+    let env_at = mut fx.offset(record, offset: shape.env_at)
+    release_env(mut lo, mut fx, env: types.env, held: Held.Address(env_at))
+    let state_at = mut fx.offset(record, offset: shape.state_at)
+    var state = mut lo.held_at(mut fx, ty: types.state, address: state_at)
+    match state {
+        Held.Address(source) => {
+            match supply.sret {
+                Some(result) => {
+                    let laid = mut lo.layout_of(types.state)
+                    mut lo.copy(mut fx, dst: result, src: source, size: laid.contents().size, align: laid.contents().align)
+                    state = Held.Address(result)
+                }
+                None => {}
+            }
+        }
+        else => {}
+    }
+    components_unreference(mut lo, mut fx, record)
+    supply.ret(mut lo, mut fx, held: state)
+} stepper_finish
 
 /// `take s.abandon()`: closes and retires the stepper at once and releases the state and the
 /// Env; its keyed tasks and timers end on their own.

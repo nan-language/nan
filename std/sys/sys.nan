@@ -572,6 +572,8 @@ pub proj fn Stepper.state(self) -> S
 
 pub fn Stepper.end(take self) -> Stopped[S, Env] fails task::Cancelled uses wait
 
+pub fn Stepper.finish(take self) -> S fails task::Cancelled uses wait
+
 pub fn Stepper.abandon(take self)
 
 pub fn Stepper.resumed(mut self, reason: ResumeReason)
@@ -885,6 +887,19 @@ struct Lingered {
 } Lingered
 
 impl Linger: Component[Lingered, ProbeMessage]
+
+/// A component whose linear Env adds 10 to `ended` once abandoned, times 2 when the task its
+/// component spawns has ended by then, which adds 1.
+struct Leaver derives Encode {
+    left: u64
+} Leaver
+
+linear struct Leaving {
+    clock: Clock
+    ended: mem::Shared[core::atomic::AtomicU64]
+} Leaving
+
+impl Leaver: Component[Leaving, ProbeMessage]
 
 /// A component that spawns under key 1 a task adding 1 to `ran`, and under key 2 one adding 10
 /// whose closure owns a linear value.
@@ -1490,6 +1505,24 @@ fn Linger.on(mut self, take message: ProbeMessage, mut env: Lingered, mut cx: Cx
         discard slept
     })
 } Linger.on
+
+fn Leaving.abandon(take self) {
+    let Leaving(clock: _, ended: ended) = self
+    let before = ended.contents().load()
+    discard ended.contents().fetch_add(10 * (before + 1))
+} Leaving.abandon
+
+fn Leaver.start(mut env: Leaving) -> Leaver = Leaver(left: 7)
+
+fn Leaver.on(mut self, take message: ProbeMessage, mut env: Leaving, mut cx: Cx[ProbeMessage]) {
+    let clock = env.clock
+    let ended = env.ended.share()
+    mut cx.spawn(key: 1, run: fn[take ended](out: Outbox[ProbeMessage]) fails task::Cancelled uses wait {
+        let slept = attempt await clock.sleep(1_000)
+        discard ended.contents().fetch_add(1)
+        discard slept
+    })
+} Leaver.on
 
 fn Spender.start(mut env: Spent) -> Spender = Spender()
 
@@ -2254,6 +2287,20 @@ test end_gives_the_env_back for Stepper.end {
     expect last.state.handled == 1
     expect last.env.counted == 1
 } end_gives_the_env_back
+
+test finish_releases_the_env_once_its_tasks_have_ended for Stepper.finish {
+    let world = testing::world()
+    let ended = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    var stepper = try Stepper[Leaver, Leaving, ProbeMessage].start(Leaving(clock: world.clock, ended: ended.share()), exec: world.exec, alloc: world.alloc)
+    defer take stepper.abandon()
+    mut stepper.deliver(ProbeMessage.Count)
+    discard mut stepper.start_keyed()
+    try await world.clock.sleep(10)
+    undefer stepper
+    let last = try await take stepper.finish()
+    let count = ended.contents().load()
+    expect last.left == 7 and count == 21
+} finish_releases_the_env_once_its_tasks_have_ended
 
 test keyed_task_waits_until_started for Stepper.start_keyed {
     let world = testing::world()

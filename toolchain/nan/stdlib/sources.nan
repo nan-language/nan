@@ -27411,7 +27411,7 @@ const TEXT_NANOS_NANOS: Str =
     \\} hosted_unit
     \\
     \\/// The task of the instances of a component of state S serving P.
-    \\struct Hosted[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send] {
+    \\struct Hosted[S: sys::Component[Env, P] and Encode, Env: Any and Environment and Send, P: sys::Protocol and Send] {
     \\} Hosted
     \\
     \\/// Runs a component instance for the kernel holding it: decodes its checkpoint through the
@@ -27447,8 +27447,8 @@ const TEXT_NANOS_NANOS: Str =
     \\    }
     \\    mut stepper.attach(runner)
     \\    discard attempt await serving(mut stepper, take requests, take calls, answers, pace, exec, alloc)
-    \\    match attempt await take stepper.end() {
-    \\        Ok(stopped) => return returned(stopped.state, alloc)
+    \\    match attempt await take stepper.finish() {
+    \\        Ok(state) => return returned(state, alloc)
     \\        Err(cancelled) => return failed(take cancelled, alloc)
     \\    }
     \\} Hosted.run
@@ -27456,7 +27456,7 @@ const TEXT_NANOS_NANOS: Str =
     \\/// Serves the encoded calls `calls` carries, each on a task of its own, while carrying out the
     \\/// requests `requests` carries, each under its deadline on `pace`, until every sender of `requests`
     \\/// is released, sending each answer through `answers`.
-    \\fn serving[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take requests: task::Receiver[Asked], take calls: task::Receiver[Called], answers: task::Sender[Routed], pace: sys::Clock, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
+    \\fn serving[S: sys::Component[Env, P] and Encode, Env: Any and Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], take requests: task::Receiver[Asked], take calls: task::Receiver[Called], answers: task::Sender[Routed], pace: sys::Clock, exec: task::Executor, alloc: mem::Alloc) fails task::Cancelled uses wait {
     \\    var asked = requests
     \\    var waiting = Some(take calls)
     \\    let out = stepper.outbox()
@@ -27543,7 +27543,7 @@ const TEXT_NANOS_NANOS: Str =
     \\/// Carries out the request numbered `id` of an instance's holder on its stepper, giving the answer,
     \\/// `Done` when the holder ended the wait it asked for. An encoded step sends through `answers` the
     \\/// message it took, and runs its handler once the holder has it or the request is cancelled.
-    \\fn carried[S: sys::Component[Env, P] and Encode, Env: Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], id: u64, take request: Request, answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
+    \\fn carried[S: sys::Component[Env, P] and Encode, Env: Any and Environment and Send, P: sys::Protocol and Send](mut stepper: sys::Stepper[S, Env, P], id: u64, take request: Request, answers: task::Sender[Routed], exec: task::Executor, alloc: mem::Alloc) -> Answer fails task::Cancelled uses wait {
     \\    match request {
     \\        Request.Step => return Answer.Handled(mut stepper.step())
     \\        Request.StepEncoded(known) => {
@@ -32073,6 +32073,8 @@ const TEXT_SYS_SYS: Str =
     \\
     \\pub fn Stepper.end(take self) -> Stopped[S, Env] fails task::Cancelled uses wait
     \\
+    \\pub fn Stepper.finish(take self) -> S fails task::Cancelled uses wait
+    \\
     \\pub fn Stepper.abandon(take self)
     \\
     \\pub fn Stepper.resumed(mut self, reason: ResumeReason)
@@ -32386,6 +32388,19 @@ const TEXT_SYS_SYS: Str =
     \\} Lingered
     \\
     \\impl Linger: Component[Lingered, ProbeMessage]
+    \\
+    \\/// A component whose linear Env adds 10 to `ended` once abandoned, times 2 when the task its
+    \\/// component spawns has ended by then, which adds 1.
+    \\struct Leaver derives Encode {
+    \\    left: u64
+    \\} Leaver
+    \\
+    \\linear struct Leaving {
+    \\    clock: Clock
+    \\    ended: mem::Shared[core::atomic::AtomicU64]
+    \\} Leaving
+    \\
+    \\impl Leaver: Component[Leaving, ProbeMessage]
     \\
     \\/// A component that spawns under key 1 a task adding 1 to `ran`, and under key 2 one adding 10
     \\/// whose closure owns a linear value.
@@ -32991,6 +33006,24 @@ const TEXT_SYS_SYS: Str =
     \\        discard slept
     \\    })
     \\} Linger.on
+    \\
+    \\fn Leaving.abandon(take self) {
+    \\    let Leaving(clock: _, ended: ended) = self
+    \\    let before = ended.contents().load()
+    \\    discard ended.contents().fetch_add(10 * (before + 1))
+    \\} Leaving.abandon
+    \\
+    \\fn Leaver.start(mut env: Leaving) -> Leaver = Leaver(left: 7)
+    \\
+    \\fn Leaver.on(mut self, take message: ProbeMessage, mut env: Leaving, mut cx: Cx[ProbeMessage]) {
+    \\    let clock = env.clock
+    \\    let ended = env.ended.share()
+    \\    mut cx.spawn(key: 1, run: fn[take ended](out: Outbox[ProbeMessage]) fails task::Cancelled uses wait {
+    \\        let slept = attempt await clock.sleep(1_000)
+    \\        discard ended.contents().fetch_add(1)
+    \\        discard slept
+    \\    })
+    \\} Leaver.on
     \\
     \\fn Spender.start(mut env: Spent) -> Spender = Spender()
     \\
@@ -33755,6 +33788,20 @@ const TEXT_SYS_SYS: Str =
     \\    expect last.state.handled == 1
     \\    expect last.env.counted == 1
     \\} end_gives_the_env_back
+    \\
+    \\test finish_releases_the_env_once_its_tasks_have_ended for Stepper.finish {
+    \\    let world = testing::world()
+    \\    let ended = mem::Shared.of(core::atomic::AtomicU64.of(0), alloc: world.alloc)
+    \\    var stepper = try Stepper[Leaver, Leaving, ProbeMessage].start(Leaving(clock: world.clock, ended: ended.share()), exec: world.exec, alloc: world.alloc)
+    \\    defer take stepper.abandon()
+    \\    mut stepper.deliver(ProbeMessage.Count)
+    \\    discard mut stepper.start_keyed()
+    \\    try await world.clock.sleep(10)
+    \\    undefer stepper
+    \\    let last = try await take stepper.finish()
+    \\    let count = ended.contents().load()
+    \\    expect last.left == 7 and count == 21
+    \\} finish_releases_the_env_once_its_tasks_have_ended
     \\
     \\test keyed_task_waits_until_started for Stepper.start_keyed {
     \\    let world = testing::world()
